@@ -1,6 +1,6 @@
 """Prepare frontend build tools and the presentation-test adapter.
 
-Application routes, events, state and component bindings are model-owned code.
+Business routes, events, state and component bindings are model-owned; template session routing is shared infrastructure.
 """
 
 import json
@@ -12,7 +12,7 @@ from infrastructure.utils.files import save_text
 from infrastructure.stages.frontend.arco import configure_arco
 
 PLAYWRIGHT_VERSION = "1.64.1"
-APPLICATION_ENTRYPOINTS = ("frontend/src/main.tsx", "frontend/src/App.tsx")
+APPLICATION_ENTRYPOINTS = ("frontend/src/main.tsx", "frontend/src/App.tsx", "frontend/src/application.tsx", "frontend/src/pages/HomePage.tsx", "frontend/src/public-routes.tsx", "frontend/src/auth-options.ts")
 
 UI_RUNTIME = '''// Presentation-test adapter only; application behavior is implemented by the model.
 
@@ -99,7 +99,8 @@ def prepare_frontend(output: Path) -> None:
         if not (output / relative).is_file():
             raise ValueError(f"Missing {relative}; run main.py --stage project_initialization first")
     template = Path(__file__).resolve().parents[3] / 'shared/project/templates/frontend/src/auth/RegisterPage.tsx'
-    save_text(output / 'frontend/src/auth/RegisterPage.tsx', template.read_text())
+    if not (output / 'frontend/src/auth/RegisterPage.tsx').is_file():
+        save_text(output / 'frontend/src/auth/RegisterPage.tsx', template.read_text())
     accessibility = template.parents[1] / 'components/accessibility.tsx'
     save_text(output / 'frontend/src/components/accessibility.tsx', accessibility.read_text())
     configure_arco(output)

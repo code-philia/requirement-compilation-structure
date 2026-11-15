@@ -23,7 +23,9 @@ from infrastructure.utils.files import read_source, normalize_newlines
 from infrastructure.utils.presentation.console import DemoConsole
 
 
-RULES = """Implement and maintain the REAL application database using native tools.
+from infrastructure.shared.project.authentication import POLICY as TEMPLATE_AUTH_POLICY
+
+RULES = TEMPLATE_AUTH_POLICY + "\n" + """Implement and maintain the REAL application database using native tools.
 Implementation task: request next_schema_batch, implement all supplied table DDL in
 dependency order (batch independent edits), continue until batches are exhausted,
 then call read_root_data and implement its startup data as per-table INSERT SQL.
@@ -75,7 +77,7 @@ After a repeated unchanged error, change repair strategy and inspect the exact c
 if blocked, report that cause instead of repeating the same edit indefinitely.
 """
 
-GLOBAL_IMPLEMENTATION_RULES = '''Implement the complete reviewed database in ONE conversation.
+GLOBAL_IMPLEMENTATION_RULES = TEMPLATE_AUTH_POLICY + '\n' + '''Implement the complete reviewed database in ONE conversation.
 The schema already considers the full ER, all requirements, authorization/process evidence
 and source startup facts. Use next_schema_batch to obtain complete definitions; implement
 the supplied DDL files in dependency order, batching independent writes. Then read_root_data
@@ -139,11 +141,20 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         self.correction, self.batch_index, self.root_read = correction, 0, correction
         self.frozen_schema = frozen_schema
         from infrastructure.pipeline.database import table_batches
+        from infrastructure.shared.project.authentication import contract
+        self.authentication = contract(arc_dir.parent)
         self.batches = table_batches(schema)
         paths = set(WIRING) | {f'backend/src/db/{kind}/{name}.sql'
             for name in schema['entities'] for kind in ('tables', 'seeds')}
-        paths -= {'backend/src/app.ts', 'backend/src/api/register.ts'}
-        files = FileTools(arc_dir.parent, ['backend/src/db', 'backend/scripts', 'backend/src/server.ts',
+        # Auth is editable application code: SQL implementation may need to adapt its
+        # bootstrap/queries to the canonical schema selected by global design.
+        auth_paths = {p.relative_to(arc_dir.parent).as_posix()
+            for p in (arc_dir.parent/'backend/src/auth').glob('*.ts')}
+        paths.update(auth_paths)
+        if self.authentication['enabled']:
+            paths.add('backend/src/app.ts')
+        paths.discard('backend/src/api/register.ts')
+        files = FileTools(arc_dir.parent, ['backend/src/db', 'backend/src/auth', 'backend/src/app.ts', 'backend/scripts', 'backend/src/server.ts',
             'package.json', 'backend/package.json', 'backend/tsconfig.json'],
             stage='database', files=sorted(paths), writable=paths, readable=paths)
         files.defer_context_files = True
@@ -290,8 +301,8 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         if not self.correction:
             inspect_ddl(self.arc_dir.parent, self.schema, names)
         self.root_read = True
-        return {'data': deepcopy(self.raw.get('data', [])),
-            'instruction': 'Preserve original SEED records. Use write_sql(entity, kind="seed", sql=COMPLETE_INSERT_SQL), '
+        return {'template_auth': self.authentication, 'data': deepcopy(self.raw.get('data', [])),
+            'instruction': 'The template bootstrap is only a starting example. Inspect and adapt it to the final canonical schema: preserve all source credentials and memberships, avoid duplicate seed mechanisms, and update auth runtime queries/initialization if table names or fields changed. Accounts in other source shapes must also be resolved from source evidence. Preserve other original SEED records. Use write_sql(entity, kind="seed", sql=COMPLETE_INSERT_SQL), '
                 'even when a seed placeholder already exists. For a table without startup rows, write a comment. '
                 'No operation or old_content. Future CREATED/DERIVED rows are not startup data.'}
 
@@ -301,7 +312,8 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         self.design.ensure_complete()
         data = self.raw.get('data', [])
         seeds = [row for row in data if isinstance(row, dict) and row.get('lifecycle', 'SEED') == 'SEED'] if isinstance(data, list) else []
-        if seeds and not any(re.search(r'\bINSERT\b', path.read_text(encoding='utf-8-sig'), re.I)
+        business_seeds = [row for row in seeds if row.get('entity') != 'test account']
+        if business_seeds and not any(re.search(r'\bINSERT\b', path.read_text(encoding='utf-8-sig'), re.I)
                 for path in (self.arc_dir.parent / 'backend/src/db/seeds').glob('*.sql')):
             raise ValueError('Root data declares startup rows; implement their INSERT SQL before finishing')
         synchronize_loaders(self.arc_dir, self.schema)
@@ -320,7 +332,7 @@ def implement_database(arc_dir, pause=False, max_turns=60, *, frozen_schema=Fals
     install_dependencies(arc_dir.parent)
     try:
         agent = DatabaseBuildAgent(arc_dir, schema, raw, frozen_schema=frozen_schema, model=TextModel(json_mode=False))
-        result = agent.run({'task': 'Implement schema batches, then original root data.',
+        result = agent.run({'task': 'Implement schema batches, then original root data.', 'template_auth':agent.authentication,
             'schema_inventory': {name: list(entity['fields']) for name, entity in schema['entities'].items()},
             'schema_batches': agent.batches}, max_turns=max_turns, console=console, label='Implement database')
         report = {'status': 'GREEN', 'entities': len(schema['entities']), 'turns': result['turns']}

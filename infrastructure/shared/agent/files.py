@@ -4,7 +4,7 @@ from pathlib import Path
 import os
 
 
-SHARED_SOURCES = {"backend/src/api/register.ts", "backend/src/app.ts", "backend/src/server.ts",
+SHARED_SOURCES = {"backend/src/api/register.ts", "backend/src/app.ts", "backend/src/server.ts", "backend/src/auth-extensions.ts",
     "frontend/src/main.tsx", "frontend/src/App.tsx", "frontend/src/ui-api.ts"}
 
 EXCLUDED = {"node_modules", ".git", ".arc", "dist", "build", "coverage", "__pycache__", ".venv"}
@@ -34,9 +34,9 @@ def editable_application_path(output, relative):
             "backend/src/db/initialize.ts", "backend/src/db/seed.ts"}):
         return False
     if relative.startswith("frontend/src/"):
-        return relative not in {"frontend/src/ui-runtime.ts", "frontend/src/design-system.tsx", "frontend/src/auth/RegisterPage.tsx", "frontend/src/components/accessibility.tsx"}
+        return relative not in {"frontend/src/ui-runtime.ts", "frontend/src/design-system.tsx", "frontend/src/components/accessibility.tsx"}
     if relative.startswith("backend/src/"):
-        return (relative in SHARED_SOURCES or (not (templates / relative).is_file()
+        return (relative in SHARED_SOURCES or relative.startswith('backend/src/auth/') or (not (templates / relative).is_file()
             and not relative.startswith("backend/src/db/")))
     return (relative.startswith(("backend/tests/", "frontend/tests/"))
         and relative.endswith((".test.ts", ".spec.ts"))

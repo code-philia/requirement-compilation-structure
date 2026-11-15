@@ -20,7 +20,8 @@ class DatabaseFileAgent(BaseAgent):
         self.last_feedback = None
 
     def build_system_prompt(self):
-        return self.instructions + """
+        from infrastructure.stages.database.runtime import SQLITE_SEED_RULES
+        return self.instructions + "\n" + SQLITE_SEED_RULES + """
 Use the advertised NATIVE function tools; do not serialize tool calls in response text.
 Implement promptly from supplied files, schema and evidence. Batch independent reads;
 do not reread unchanged supplied files or search without a named missing dependency.
@@ -114,6 +115,10 @@ native function arguments, never wrapped in an arguments/tool_calls JSON text ob
         except (ValueError, RuntimeError) as error:
             self._turn_failed = True
             feedback = self.feedback_filter(getattr(error, "feedback", {"error": str(error)}))
+            from infrastructure.stages.database.runtime import sqlite_repair_hint
+            hint = sqlite_repair_hint(getattr(error, 'feedback', str(error)))
+            if hint:
+                feedback = {**feedback, 'repair_hint':hint}
             self.last_feedback = feedback
             self.accepted = None
             return {"status": "NEEDS_REPAIR", "feedback": feedback,

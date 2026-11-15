@@ -50,8 +50,10 @@ are your choice. Screenshots illustrate appearance, not runtime rows or preset d
 Backend APIs and database are already implemented. get_backend_apis batches exact
 contracts for selected IDs before wiring requests. Inspect actual handlers only for a
 named missing fact. Derive authentication/registration, user types, permissions and
-workflow behavior from these actual contracts and source; never assume fixed auth URLs,
-session bodies, identity tables or a generic registration template is compatible.
+workflow behavior from the actual contracts and source. When template_auth.enabled, its provided
+editable login/session reference is available; adapt its pages, routes and session interfaces to the
+source and actual backend. It is not a fixed contract. Otherwise inspect actual auth URLs/session
+bodies; do not assume an unavailable generic identity platform.
 Do not modify backend, schema, DDL or startup seeds. If backend behavior is missing or
 contradicts source, report a precise upstream blocker with endpoint/source evidence.
 Never simulate success, store domain truth in localStorage, mock requests, hardcode fixture
@@ -146,7 +148,8 @@ class FrontendBuildAgent(BaseAgent):
             'test_iterations':self.test_iterations,'test_iteration_limit':self.max_test_iterations}
 
     def build_system_prompt(self):
-        return RULES + ARCO_RULES.replace(
+        from infrastructure.shared.project.authentication import POLICY
+        return POLICY + '\n' + RULES + ARCO_RULES.replace(
             'Do not add API mutations during stage 08; stage 10 extends the same component handlers.',
             'During implementation wire actual API mutations into the same components; there is no later trigger stage.')
 

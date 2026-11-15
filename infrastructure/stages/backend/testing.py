@@ -3,6 +3,7 @@
 from infrastructure.shared.agent.feedback import CheckFailure
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -36,6 +37,19 @@ class BackendChecks:
         """Build the backend, including publication of its SQL runtime assets."""
         command = npm_command()
         return self.execute([*command[1:], "run", "build", "--workspace", "@arc/backend"], executable=command[0])
+
+    def initialize_database(self, _files=None) -> dict:
+        """Check compiled bootstrap/seed SQL on a fresh disposable DB, never the app DB."""
+        from infrastructure.stages.database.runtime import sqlite_repair_hint
+        with tempfile.TemporaryDirectory(prefix='arc-backend-db-') as temporary:
+            environment = {**os.environ, 'DATABASE_URL':str(Path(temporary)/'startup.db')}
+            try:
+                result = capture_process([self.node, 'backend/dist/db/setup.js'],
+                    cwd=self.output, env=environment, timeout=min(self.timeout,120))
+            except subprocess.TimeoutExpired as error:
+                return {'returncode':1, 'phase':'database initialization', 'output':str(error)}
+        hint = sqlite_repair_hint(result)
+        return {**result, 'phase':'database initialization', **({'repair_hint':hint} if hint else {})}
 
     def typecheck(self, files: list[str] | None = None) -> dict:
         """Compile selected backend tests with TypeScript, using and cleaning a temporary test configuration."""

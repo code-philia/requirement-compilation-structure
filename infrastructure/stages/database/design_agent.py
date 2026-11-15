@@ -32,7 +32,9 @@ RECORD = {"type": "object", "properties": {
     for key in ("read", "write", "observation_read")},
     "required": ["read", "write"], "additionalProperties": False}
 
-SCHEMA_RULES = """Maintain one logical database schema, NOT SQL or application code.
+from infrastructure.shared.project.authentication import POLICY as TEMPLATE_AUTH_POLICY
+
+SCHEMA_RULES = TEMPLATE_AUTH_POLICY + "\n" + """Maintain one logical database schema, NOT SQL or application code.
 The COMPLETE original ER Mermaid source is supplied directly in each er_sources entry's content.
 Use it as evidence, not an executable contract. No file lookup, path arguments or
 paginated reads are needed. Source paths are citation labels only.

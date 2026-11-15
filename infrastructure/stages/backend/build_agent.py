@@ -95,7 +95,10 @@ implement an appropriate migration, fallback or rejection consistent with the so
 Apply that decision consistently to the actual exposed operations. Determine whether
 administrator permissions include cross-team scope from the source, not from a fixed role catalog.
 Reuse existing guards/session modules across APIs and register the real source-required
-login/session/logout/password handlers. Do not publish a pure helper as if it served HTTP.
+password or registration extensions. When template_auth.enabled, login/me/logout are already
+provided as editable examples. Adapt their schema, handlers and callers to the source; keep one
+coherent implementation rather than duplicate routes or credential stores. Do not publish
+a pure helper as if it served HTTP.
 Choose persistence, caches and session transport according to required durability,
 revocation, deployment and actual interfaces. In-memory state is a valid implementation
 choice when it satisfies those requirements; it cannot substitute for required persistent
@@ -175,7 +178,9 @@ class BackendBuildAgent(BaseAgent):
         self.database_revision = 0
 
     def build_system_prompt(self):
-        return RULES
+        from infrastructure.shared.project.authentication import POLICY
+        from infrastructure.stages.database.runtime import SQLITE_SEED_RULES
+        return POLICY + '\n' + RULES + '\n' + SQLITE_SEED_RULES
 
     def build_user_prompt(self, input):
         return {**input, 'agent_budget':self.budget.state()}

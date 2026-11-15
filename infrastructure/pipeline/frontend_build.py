@@ -182,6 +182,8 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
                 'test_accounts':test_accounts(raw),
                 'application_entrypoints':list(APPLICATION_ENTRYPOINTS),
                 'previous_failure':{key:previous.get('requirements',{}).get(rid,{}).get(key) for key in ('error','feedback','archive')}}
+            from infrastructure.shared.project.authentication import contract
+            task['template_auth'] = contract(output)
             task['accessibility_reference'] = {'path':'frontend/src/components/accessibility.tsx',
                 'usage':'Import selectAriaLabel/requiredLabel from the shared helper. Spread selectAriaLabel(originalLabel) '
                     'on Arco Select; do not add a second input/label association. Preserve this helper across features.'}

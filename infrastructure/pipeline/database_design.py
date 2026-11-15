@@ -32,6 +32,8 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     """One agent reads original ER and incrementally creates logical definitions."""
     sources = er_sources(input_dir)
     raw = read_artifact(arc_dir,'requirements.json')
+    from infrastructure.shared.project.authentication import contract
+    authentication = contract(arc_dir.parent)
     from infrastructure.stages.backend.evidence import compile_evidence
     evidence = compile_evidence(raw,input_dir)
     nodes = []
@@ -40,7 +42,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
         for child in node.get('children',[]) or []:
             visit(child,node['id'])
     visit(raw)
-    design_input = {'requirements':nodes,'source_data':raw.get('data',[]),
+    design_input = {'template_auth':authentication,'requirements':nodes,'source_data':raw.get('data',[]),
         'authorization':evidence.get('authorization',{}),'processes':evidence.get('processes',{})}
     startup_signature = source_fingerprint({'version':'global_requirements_v1','evidence':design_input})
     previous_path = arc_dir / "db_schema.json"

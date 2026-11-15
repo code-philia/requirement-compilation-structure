@@ -139,7 +139,10 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
                 built = checks.build()
                 if built['returncode']:
                     raise CheckFailure('Backend build failed',built)
-                return {'typecheck':typed,'build':built}
+                initialized = cached.run('initialize_database',[])
+                if initialized['returncode']:
+                    raise CheckFailure('Database startup failed after backend changes; repair SQL/bootstrap code',initialized)
+                return {'typecheck':typed,'build':built,'database_initialization':initialized}
             draft_path = arc_dir/'backend_node_drafts'/(hashlib.sha256(rid.encode()).hexdigest()[:20]+'.json')
             agent = BackendBuildAgent(graph,schema,rid,files,acceptance,model=TextModel(json_mode=False),
                 acceptance_fingerprint=cached.fingerprint,
@@ -157,6 +160,8 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
                 'schema_inventory':{name:{'description':entity['description'],'fields':list(entity['fields'])} for name,entity in schema['entities'].items()},
                 'registry':group['registry'],
                 'previous_failure':{key:previous.get('requirements',{}).get(rid,{}).get(key) for key in ('error','feedback','archive')}}
+            from infrastructure.shared.project.authentication import contract
+            task['template_auth'] = contract(output)
             task['landing_files'] = startup_references(output,group['registry'])
             for path,record in task['landing_files'].items():
                 if isinstance(record.get('content'),str):
@@ -200,7 +205,8 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
             built = last_agent.completed['checks']['build'] if repair['status']=='GREEN' else None
     verification = final_checks(console,
         typecheck=(lambda:cached.run('typecheck',[]),None),
-        build=(lambda:built if built is not None else checks.build(),None))
+        build=(lambda:built if built is not None else checks.build(),None),
+        database_initialization=(lambda:cached.run('initialize_database',[]),None))
     if all(item['status']=='GREEN' for item in verification.values()):
         resume.refresh_accepted(report['requirements'],lambda rid:[])
     publish_graph(arc_dir,graph)

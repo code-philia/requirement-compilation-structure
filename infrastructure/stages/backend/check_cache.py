@@ -30,9 +30,25 @@ class BackendCheckCache:
                 digest.update(hashlib.sha256(data).digest())
         return digest.hexdigest()
 
+    def database_fingerprint(self):
+        """Only persistence/bootstrap inputs invalidate successful startup checks."""
+        paths = set(source_paths(self.output, 'backend/src/db'))
+        paths.update(source_paths(self.output, 'backend/src/auth'))
+        paths.update(source_paths(self.output, 'backend/scripts'))
+        paths.update({'package.json','package-lock.json','backend/package.json','backend/tsconfig.json'})
+        value = hashlib.sha256()
+        for relative in sorted(paths):
+            path = self.output/relative
+            if path.is_file():
+                value.update(relative.encode())
+                value.update(b'\0')
+                value.update(hashlib.sha256(path.read_bytes()).digest())
+        return value.hexdigest()
+
     def run(self, kind, files=None):
         selected = None if files is None else tuple(sorted(set(files)))
-        key = (kind, selected, self.fingerprint())
+        fingerprint = self.database_fingerprint if kind=='initialize_database' else self.fingerprint
+        key = (kind, selected, fingerprint())
         if key in self.results:
             self.stats['reused'] += 1
             return {**self.results[key], 'reused_unchanged_sources': True}
@@ -41,6 +57,6 @@ class BackendCheckCache:
         # Capture before execution; the check must not mutate its own source inputs.
         if (result.get('returncode') == 0 and (kind != 'tests' or result.get('pass', 0) > 0)
                 and not any(result.get(k) for k in ('fail', 'skipped', 'todo'))):
-            if key[2] == self.fingerprint():
+            if key[2] == fingerprint():
                 self.results[key] = dict(result)
         return result
