@@ -1,9 +1,10 @@
 import type Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
 import { seedDatabase } from "./seed.js";
+import { initializeAuth } from "../auth/runtime.js";
 
 // Step 05 replaces this ordered list with the published SQL filenames.
-export const tableFiles: readonly string[] = [];
+export const tableFiles: readonly string[] = ["auth_account.sql", "auth_session.sql"];
 
 export function initializeDatabase(connection: Database.Database): void {
   connection.pragma("foreign_keys = ON");
@@ -15,6 +16,8 @@ export function initializeDatabase(connection: Database.Database): void {
         throw new Error(`Database initialization failed for ${filename}`, { cause });
       }
     }
+    // Adapt this bootstrap to the selected canonical auth schema, or remove it for a public app.
+    initializeAuth(connection);
     try {
       seedDatabase(connection);
     } catch (cause) {

@@ -1,0 +1,1 @@
+-- Sessions are created only by a successful login, never seeded.

@@ -1,4 +1,4 @@
-// Compiler-owned registration form. User types are published by the server from source rules.
+// Editable registration reference. User types are published by the server from source rules.
 import { useEffect, useState, useRef } from 'react';
 import { Alert, Button, Card, Form, Input, Select } from '@arco-design/web-react';
 interface Props {

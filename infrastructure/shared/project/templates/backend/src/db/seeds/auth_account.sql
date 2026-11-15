@@ -1,0 +1,1 @@
+-- Initial account example is initialized by auth/runtime.ts from auth/bootstrap.ts.

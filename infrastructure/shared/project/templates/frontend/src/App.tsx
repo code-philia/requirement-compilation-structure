@@ -1,3 +1,5 @@
-export function App() {
-  return <main><h1>Application</h1><p>The project is ready for requirement implementation.</p></main>;
-}
+// Editable entry composition: use application.tsx/pages/ as the starting points; adapt to source navigation.
+import { BrowserRouter } from 'react-router-dom';
+import { SessionProvider } from './auth/SessionProvider';
+import { ApplicationRoot } from './auth/ApplicationRoot';
+export function App() { return <BrowserRouter><SessionProvider><ApplicationRoot/></SessionProvider></BrowserRouter>; }
