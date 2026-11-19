@@ -21,7 +21,7 @@ const plan = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const Database = createRequire(join(process.cwd(), "package.json"))("better-sqlite3");
 const quote = name => '"' + name.replaceAll('"', '""') + '"';
 const affinity = value => {const type=value.toUpperCase();return type.includes('INT')?'INTEGER':/CHAR|CLOB|TEXT/.test(type)?'TEXT':!type||type.includes('BLOB')?'BLOB':/REAL|FLOA|DOUB/.test(type)?'REAL':'NUMERIC';};
-let phase = "setup", server;
+let phase = "setup", server, insertFailure;
 const completed = [];
 const canonicalJson = value => JSON.stringify(normalizeJson(value));
 function normalizeJson(value) {
@@ -70,12 +70,18 @@ function inspect(filename, marker = false) {
       if(record.lifecycle!=="SEED") {
         if(row)throw new Error("Non-SEED validation record was preloaded: "+record.id);
       } else {
-        if(!row)throw new Error("Missing source SEED record: "+record.id);
+        if(!row) {
+          insertFailure = {id: record.id, entity: record.entity, kind: "missing_row"};
+          throw new Error("Missing source SEED record: "+record.id);
+        }
         for(const [key,value] of Object.entries(record.fields)) {
           const json=plan.schema[record.entity].fields[key]?.type==='json';
           const matches=json&&row[key]!=null&&value!=null
             ? canonicalJson(JSON.parse(row[key]))===canonicalJson(JSON.parse(value)) : row[key]===value;
-          if(!matches)throw new Error("Source SEED value mismatch: "+record.id+"."+key);
+          if(!matches) {
+            insertFailure = {id: record.id, entity: record.entity, field: key, kind: "value_mismatch"};
+            throw new Error("Source SEED value mismatch: "+record.id+"."+key);
+          }
         }
         for(const [key,password] of Object.entries(record.password_hashes??{})) {
           const [algorithm,salt,digest,...extra]=String(row[key]??'').split('$');
@@ -168,7 +174,7 @@ try {
   phase = "output database initialization"; setup(plan.setup, plan.database);
   console.log(JSON.stringify({ status: "GREEN", completed, database_path: plan.database }));
 } catch (error) {
-  console.error(JSON.stringify({ phase, completed, error: error.stack ?? String(error) }));
+  console.error(JSON.stringify({ phase, completed, insert_failure: insertFailure, error: error.stack ?? String(error) }));
   process.exitCode = 1;
 } finally { await stopServer(); }
 '''
@@ -177,9 +183,10 @@ try {
 class DatabaseChecks:
     """Probe disposable databases before initializing the output's persistent database."""
 
-    def __init__(self, output, schema):
+    def __init__(self, output, schema, *, validation_data=()):
         self.output = Path(output).resolve()
         self.schema = schema
+        self.validation_data = list(validation_data)
         self.node = shutil.which("node")
         if not self.node:
             raise ValueError("Node.js is required for database initialization checks")
@@ -201,7 +208,7 @@ class DatabaseChecks:
                 plan = {"directory": temporary, "database": str(self.output / "backend/data/app.db"),
                     "tables": {name: list(entity["fields"]) for name, entity in self.schema["entities"].items()},
                     "schema":self.schema["entities"],
-                    "validation_data": [],  # SQL-first flow does not require a seed-binding manifest.
+                    "validation_data": self.validation_data,
                     "setup": [*npm_command(), "run", "db:init", "--workspace", "@arc/backend"]}
                 runner = Path(temporary) / "check-database.mjs"
                 arguments = Path(temporary) / "plan.json"
@@ -216,7 +223,7 @@ class DatabaseChecks:
                     except ValueError:
                         continue
                     if isinstance(detail, dict):
-                        result.update({key: detail[key] for key in ("phase", "completed", "error", "status", "database_path") if key in detail})
+                        result.update({key: detail[key] for key in ("phase", "completed", "error", "status", "database_path", "insert_failure") if key in detail})
             return result
         except subprocess.TimeoutExpired as error:
             return {"returncode": 1, "phase": "database initialization", "output": str(error), "error": "Database checks timed out"}

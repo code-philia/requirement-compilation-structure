@@ -1,0 +1,147 @@
+"""Evidence-backed startup rows, independent of SQL implementation."""
+
+import json
+
+from infrastructure.shared.agent import AgentTool
+from infrastructure.utils.files import save_json
+
+RULES = """
+Maintain database insertion IR alongside the logical schema. IR is data, never SQL.
+Each row has a stable id, canonical entity, values, locator, source_refs and reason.
+values maps canonical columns to final persisted values. Use real primary/foreign key
+values shared across related rows; omit columns only when DDL can supply them. JSON
+columns may use JSON objects/arrays. Use numbers for numeric SQLite storage and strings
+for TEXT, including exact decimals stored as TEXT. Preserve exact business identifiers.
+locator is a non-null primary/unique key (possibly composite), repeated in values.
+source_refs cites root SEED IDs or requirement/scenario IDs and specific test/evidence
+locations. reason explains the semantic mapping, derived FK/support rows and any
+assumptions. Reuse the same row ID to replace its complete definition; use remove
+only to consolidate or retract a row with a documented reason.
+Account secrets must stay in the dedicated authentication bootstrap, never in IR.
+Map every explicit root business SEED by its ID, including noncanonical labels.
+Then review each requirement's prose, Given/When/Then, ER refs and supplied spec.
+A spec selecting an existing business key before any setup is evidence of a Given
+prerequisite. Materialize the minimum coherent pre-existing records, including required
+parents/details. Partial evidence is expected: retain known identifiers, values and
+states, reuse existing compatible records, and infer only the minimum missing keys,
+required fields and relationships from the schema and business rules. Reconcile any
+necessary totals, quantities and related state. Document assumptions in the rationale
+and cite the evidence establishing the prerequisite rather than claiming inferred
+values were observed. Use defaults or NULL for unconstrained values when suitable.
+Never leave a known prerequisite as a warning instead of completing it. Do not seed
+records created by a When or by the test's own setup, copy DOM-only values such as a
+row ordinal into a field, or infer unrelated history.
+"""
+
+STRING = {"type": "string"}
+STRINGS = {"type": "array", "items": STRING}
+ROW = {
+    "type": "object",
+    "properties": {
+        "id": {**STRING, "description": "Stable IR row ID. Reusing it replaces the complete row."},
+        "entity": {**STRING, "description": "Canonical schema table name."},
+        "values": {"type": "object", "description": "Canonical column keys to final persisted JSON values. Never SQL expressions or credentials."},
+        "locator": {"type": "object", "description": "Non-null unique column values, exactly duplicated in values, for SQLite verification."},
+        "source_refs": {**STRINGS, "description": "Root SEED IDs and/or requirement, scenario and concrete source-test locations."},
+        "reason": {**STRING, "description": "Why this startup row is needed and how its values and relationships follow from evidence."},
+    },
+    "required": ["id", "entity", "values", "locator", "source_refs", "reason"],
+    "additionalProperties": False,
+}
+
+
+def stored_value(field, value):
+    if value is None:
+        return None
+    if field["type"] == "json" and not isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if isinstance(value, (dict, list)):
+        raise ValueError("Use structured values only for JSON columns")
+    if not isinstance(value, (str, int, float)):
+        raise ValueError("Expected a SQLite scalar")
+    json.dumps(value, allow_nan=False)
+    return int(value) if isinstance(value, bool) else value
+
+
+class InsertIR:
+    def __init__(self, arc_dir, schema, raw, document=None):
+        self.arc_dir, self.schema = arc_dir, schema
+        self.document = document if document is not None else {
+            "version": 1, "rows": {}, "requirement_reviews": {}, "changes": []}
+        self.source_ids = {
+            row["id"] for row in raw.get("data", [])
+            if row.get("lifecycle", "SEED") == "SEED" and row.get("entity") != "test account"
+        }
+
+    def save(self):
+        save_json(self.arc_dir / "db_insert_ir.json", self.document)
+
+    def select(self, entities=(), ids=()):
+        return {"rows": {key: row for key, row in self.document["rows"].items()
+            if key in ids or row["entity"] in entities}}
+
+    def upsert(self, id, entity, values, locator, source_refs, reason):
+        if not id.strip() or not reason.strip() or not source_refs or any(not ref.strip() for ref in source_refs):
+            raise ValueError("Supply a stable ID, evidence and a concrete mapping rationale")
+        row = dict(id=id, entity=entity, values=values, locator=locator, source_refs=source_refs, reason=reason)
+        self.assertion(row)
+        self.document["rows"][id] = row
+        self.save()
+        return {"saved": id, "entity": entity}
+
+    def remove(self, id, reason):
+        if id not in self.document["rows"] or not reason.strip():
+            raise ValueError("Supply an existing row ID and a removal rationale")
+        del self.document["rows"][id]
+        self.document["changes"].append({"removed": id, "reason": reason})
+        self.save()
+        return {"removed": id}
+
+    def assertion(self, row):
+        id, entity = row["id"], row["entity"]
+        table = self.schema["entities"].get(entity)
+        if table is None:
+            raise ValueError(f"{id}: unknown table {entity}")
+        fields, values, locator = table["fields"], row["values"], row["locator"]
+        if not values or not locator or set(values) - fields.keys():
+            raise ValueError(f"{id}: use canonical fields and a nonempty unique locator")
+        keys = [{key for key, field in fields.items() if field["primary_key"]}]
+        keys += [{key} for key, field in fields.items() if field["unique"] and not field["primary_key"]]
+        keys += [set(group) for group in table.get("unique_constraints", [])]
+        if set(locator) not in keys or any(not isinstance(value, (str, int, float)) or key not in values or values[key] != value
+                                            for key, value in locator.items()):
+            raise ValueError(f"{id}: locator must match a non-null primary or unique key in values")
+        for key, value in values.items():
+            if value is None and not fields[key]["nullable"]:
+                raise ValueError(f"{id}: {entity}.{key} cannot be null")
+        return {"id": id, "entity": entity, "lifecycle": "SEED",
+            "locator": {key: stored_value(fields[key], value) for key, value in locator.items()},
+            "fields": {key: stored_value(fields[key], value) for key, value in values.items()}}
+
+    def validate(self):
+        rows = list(self.document["rows"].values())
+        missing = self.source_ids - {ref for row in rows for ref in row["source_refs"]}
+        if missing:
+            raise ValueError(f"Root SEED IDs missing from insertion IR: {sorted(missing)}")
+        assertions = [self.assertion(row) for row in rows]
+        seen = set()
+        for item in assertions:
+            key = (item["entity"], json.dumps(item["locator"], sort_keys=True))
+            if key in seen:
+                raise ValueError(f"{item['id']}: consolidate duplicate startup row locators")
+            seen.add(key)
+        for rid, review in self.document["requirement_reviews"].items():
+            if set(review["rows"]) - self.document["rows"].keys():
+                raise ValueError(f"{rid}: review references removed IR rows")
+        return assertions
+
+    def tools(self):
+        def tool(name, description, properties, handler):
+            return AgentTool(name, description, {"type": "object", "properties": properties,
+                "required": list(properties), "additionalProperties": False}, handler)
+        return [
+            tool("read_insert_rows", "Read existing rows by canonical tables or stable IR IDs. Pass [] for unused selectors.",
+                {"entities": STRINGS, "ids": STRINGS}, self.select),
+            tool("upsert_insert_row", "Create or fully replace one evidence-backed IR row.", ROW["properties"], self.upsert),
+            tool("remove_insert_row", "Remove a superseded IR row and record the reason.", {"id": STRING, "reason": STRING}, self.remove),
+        ]

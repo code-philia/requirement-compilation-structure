@@ -10,7 +10,7 @@ from infrastructure.shared.models.streaming import IncompleteModelStreamError
 
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 FIELD = {"type": "object", "properties": {
-    "description": {"type": "string"},
+    "description": {"type": "string", "description": "Business meaning and value semantics of this persisted column."},
     "type": {"type": "string", "enum": ["string", "uuid", "integer", "number", "boolean", "date", "datetime", "json"]},
     "nullable": {"type": "boolean"}, "primary_key": {"type": "boolean"},
     "unique": {"type": "boolean"}, "references": {"anyOf": [
@@ -18,9 +18,9 @@ FIELD = {"type": "object", "properties": {
         {"type":"object","properties":{"entity":{"type":"string"},"field":{"type":"string"}},
             "required":["entity"],"additionalProperties":False}],
         "description":"Prefer {entity: targetTable, field: actualKey} or targetTable.actualKey. A bare table is resolved only when it has exactly one PK column; otherwise deferred, never guessed as id."},
-    "constraints": {"type": "array", "items": {"type": "string"}},
-    "sqlite_type": {"type": "string", "enum": ["TEXT", "INTEGER", "REAL", "BLOB", "NUMERIC"]},
-    "source_type": {"type": "string"}},
+    "constraints": {"type": "array", "items": {"type": "string"}, "description": "Column value constraints supported by evidence. Cross-row behavior belongs to application logic."},
+    "sqlite_type": {"type": "string", "enum": ["TEXT", "INTEGER", "REAL", "BLOB", "NUMERIC"], "description": "Chosen SQLite storage type when logical type alone is insufficient."},
+    "source_type": {"type": "string", "description": "Original ER spelling, retained as provenance where useful."}},
     "required": ["description", "type", "nullable", "primary_key", "unique", "references", "constraints"],
     "additionalProperties": False}
 ENTITY = {"type": "object", "properties": {"description": {"type": "string"},
