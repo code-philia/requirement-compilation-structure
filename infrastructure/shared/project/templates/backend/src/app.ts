@@ -13,6 +13,8 @@ export function createApp(connection?: Database.Database) {
   if (connection) {
     registerAuthRoutes(app, connection);
     registerPublicApis(app, connection);
+    // Business APIs are private by default. Protected route helpers reuse this session.
+    // Source-required anonymous endpoints belong in registerPublicApis above.
     app.use('/api', requireSession(connection));
     registerApis(app, connection);
   }

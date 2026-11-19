@@ -33,7 +33,7 @@ def traversal(tree):
 
 def implementation_inputs(graph, schema, rid):
     records = closure(graph, roots(graph,rid))
-    return {'version':'native_joint_backend_v7_authorization_actions', 'schema':schema['entities'],
+    return {'version':'native_joint_backend_v8_protected_api', 'schema':schema['entities'],
         'database_design':schema['requirement_support'][rid],
         'capabilities':{key:{k:v for k,v in record.items() if k not in {'callers','status'}} for key,record in records.items()} or {'source_backend':True}}
 
@@ -41,7 +41,8 @@ def implementation_inputs(graph, schema, rid):
 def startup_references(output, registry):
     """Supply small stable landing points once, without dumping the application."""
     files = {}
-    for relative in (registry,'backend/src/api/types.ts'):
+    for relative in (registry,'backend/src/api/types.ts','backend/src/api/protected.ts',
+            'backend/src/auth/authorization.ts'):
         path = output / relative
         if not path.is_file():
             files[relative] = {'exists':False}

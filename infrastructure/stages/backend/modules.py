@@ -53,8 +53,16 @@ def publish_registries(output, groups):
     for group in unique.values():
         path = output / group['registry']
         if not path.is_file():
-            save_text(path, 'import type { Express } from "express";\nimport type Database from "better-sqlite3";\n'
-                'export function registerModuleApis(app: Express, connection: Database.Database): void {}\n')
+            helper = output / 'backend/src/api/protected.ts'
+            imports = 'import type { Express } from "express";\nimport type Database from "better-sqlite3";\n'
+            body = ''
+            if helper.is_file():
+                imports += 'import { createProtectedApi } from "../../protected.js";\n'
+                body = ('\n  const api = createProtectedApi(app, connection);\n'
+                    '  // api.get/post/... require a session and pass { principal } to the handler.\n'
+                    '  // For permissions use api.authorized(method, path, { resource, action, resolve }, handler).\n'
+                    '  // Its handler receives { principal, scope }; enforce scope in real queries/commands.\n')
+            save_text(path, imports + 'export function registerModuleApis(app: Express, connection: Database.Database): void {' + body + '}\n')
     imports, calls = [], []
     for index, (mid, group) in enumerate(unique.items()):
         imports.append(f'import {{ registerModuleApis as m{index} }} from "./modules/{mid}/register.js";')

@@ -123,7 +123,22 @@ IMPLEMENTATION
 Register APIs in task.registry via registerModuleApis(app,connection), already connected
 by the host. Preserve earlier registrations/callers; don't rewrite host aggregators or
 create duplicate APIs. Use parameterized SQL, exact decimal arithmetic where required,
-trusted authorization and atomic rejection/rollback. require_dependency declares a
+trusted authorization and atomic rejection/rollback.
+When template_auth.protected_api.enabled, keep the registry's createProtectedApi entry.
+Use api.get/post/put/patch/delete for login-only routes; handlers receive the trusted
+{principal} from session middleware, never request.body user/role/tenant claims.
+For source resource/action permissions use api.authorized(method, path,
+{resource, action, resolve: sharedResolver}, handler). The handler receives {principal,
+scope}; enforce the returned scope in real reads/writes and record ownership checks.
+Implement the sharedResolver against database_design.authorization using the supplied
+AuthorizationResolver/AuthorizationDecision protocol. It has no default allow policy.
+Do not silently downgrade authorization to login-only. Add resolver/guard effects and
+callee links to the design. Public routes are explicitly registered through
+backend/src/auth-extensions.ts before the host guard, only for source-required anonymous
+access. Never remove the global guard to make one endpoint public. Reuse supplied
+landing_files helper contents without rereading them. Older outputs may lack the helper;
+follow their actual published session contract without importing nonexistent files.
+require_dependency declares a
 necessary library; host manages installation/scripts. No production fixture shortcuts,
 WHEN pre-execution, mocks or test-sensitive code. Preserve source facts and existing data.
 edit_file requires path, operation, new_content. create only for exists=false; for existing

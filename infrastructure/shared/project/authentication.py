@@ -29,6 +29,17 @@ BACKEND: design before implementation. Inspect actual auth code, not just these 
 You may edit app.ts, auth/, public registration extensions, guards and session handlers. Keep one
 coherent authentication path and propagate interface changes to callers. Login verifies identity;
 resolve business scope separately unless source explicitly requires a login-context selection.
+When protected_api.enabled, use createProtectedApi(app, connection) from its helper file.
+api.get/post/put/patch/delete(path, handler) supplies the trusted {principal} and requires
+login. Resource/action restrictions use api.authorized(method, path, policy, handler),
+which resolves the shared authorization policy first and passes {principal, scope} only
+when allowed. Apply that scope in actual queries/commands. This helper is plumbing,
+not an authorization engine: implement/reuse policy.resolve from database_design.authorization.
+Never replace a required authorization call with a session-only route. Public endpoints
+go in backend/src/auth-extensions.ts, mounted before the default business session guard,
+only when source explicitly requires anonymous access. Do not remove the guard globally.
+Session/account queries remain adaptable to the canonical source schema; helper interfaces
+do not impose business tables, role names, organization fields or a permissions store.
 FRONTEND: design before implementation, then use the supplied tests. You may edit App.tsx, main.tsx,
 auth/, labels, shell and routes. Start with application.tsx/pages/ for normal additions; change
 entry composition when needed. Inspect actual backend contracts rather than assuming example URLs.
@@ -55,13 +66,28 @@ def contract(output):
     if path.is_file():
         value = json.loads(path.read_text())
         # Never revive an older immutable policy when continuing an earlier output.
-        return {**value, 'version':2, 'reference_only':True, 'editable':True, 'policy':POLICY,
+        return {**value, 'version':3, 'reference_only':True, 'editable':True, 'policy':POLICY,
+            'protected_api':protected_api_contract(output),
             'authority':'Current requirements and actual implementation override these starter examples.'}
-    return base_contract() if installed(output) else {'enabled': False, 'reference_only': True}
+    return {**base_contract(), 'protected_api':protected_api_contract(output)} if installed(output) else {'enabled': False, 'reference_only': True}
+
+
+def protected_api_contract(output=None):
+    files = ['backend/src/api/protected.ts', 'backend/src/auth/authorization.ts']
+    if output is not None and not all((Path(output)/path).is_file() for path in files):
+        return {'enabled':False, 'instruction':'Older output: inspect actual session helpers; do not import absent template files.'}
+    return {'enabled':True, 'helper':files[0], 'authorization_protocol':files[1],
+        'factory':'createProtectedApi(app, connection)',
+        'session_example':"api.get('/api/account', (_req, res, {principal}) => { res.json({id: principal.id}); });",
+        'authorized_example':"api.authorized('get', '/api/<resource>', {resource: '<source resource>', action: '<source action>', resolve: authorize}, async (req, res, {principal, scope}) => { res.json(await repository.list({principal, scope, query: req.query})); });",
+        'resolver':'Implement authorize/repository from the DB handoff. Resolver returns {allowed:true, scope} or {allowed:false}; scope type and predicates are application-defined. No default grants or business policy table is supplied.',
+        'public_entry':'backend/src/auth-extensions.ts: registerPublicApis(app, connection)',
+        'default_boundary':'app.ts session guard protects business /api routes; login and explicit public extensions mount first.'}
 
 
 def base_contract():
-    return {'enabled':True, 'version':2, 'reference_only':True, 'editable':True, 'policy':POLICY,
+    return {'enabled':True, 'version':3, 'reference_only':True, 'editable':True, 'policy':POLICY,
+        'protected_api':protected_api_contract(),
         'authority':'Current requirements and actual implementation override these starter examples.',
         'reference_schema':schema_entities(),
         'tables':sorted(ENTITIES),
