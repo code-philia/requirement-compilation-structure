@@ -22,9 +22,12 @@ STRINGS = {'type':'array','items':{'type':'string'}}
 READ_TOOLS = {'read_file','list_files','search_files','get_backend_apis','get_ui_design','retrieve_schema'}
 
 RULES = '''Complete ONE leaf requirement in this SAME conversation, in order:
-1. DESIGN: read the supplied source scenarios/UI evidence and related backend inventory.
+1. DESIGN: read the current requirement text/scenarios and related_backend_contracts first.
+   Assume the completed backend provides all required server actions, ready to call.
+   Map EVERY current requirement action to its real API or an explicitly UI-only action.
    Reuse accepted pages, shell and components. Call save_design with a SHORT description
    of pages/components, main actions/states, routes, API IDs and actual file locations.
+   In notes record concise action -> API ID -> parameter source -> visible result lines.
    No component tree, trigger DSL or detailed UI contract. Then begin_implementation.
 2. IMPLEMENT FIRST: inspect the supplied tests/helpers, then use edit_file for a complete
    initial version of real components, state, routing and HTTP integration. Reuse actual
@@ -55,9 +58,22 @@ Do not delegate an action to a parent/sibling by assumption. Account for each ac
 save_design and wire its real controls, state and existing API; a menu or placeholder is
 not implementation. Preserve explicit source authorization and workflow constraints.
 Follow task.database_design.reason for persistent, derived, external and UI-only
-state. Wire the leaf to task.related_backend_contracts using their real HTTP shape
-and implementation paths. Use get_backend_apis for other existing shared endpoint
-contracts when necessary. The read/write obligation describes server persistence;
+state. The backend is complete: frontend work integrates its existing capabilities.
+Treat task.related_backend_contracts as the PRIMARY integration input for this leaf:
+description/purpose, exact method/path, input params/query/body/headers, response envelope,
+errors, preconditions and implementation locations. The source defines required behavior;
+published backend contracts define HOW to request it. Do not infer HTTP contracts from
+DB fields, obligation symbols, UI labels or API names. Do not invent frontend-only
+response types and assume the server conforms. Parse its real response shape.
+The initial related set is a starting selection, not an exhaustive capability boundary.
+For an unmapped action, inspect backend_inventory and batch selected get_backend_apis
+IDs, including shared options/lookups, detail, permissions, workflow and refresh APIs.
+Names or owners may differ from UI terminology; one API may serve multiple actions or
+one action may require several APIs. A retrieval miss, absent same-name endpoint or
+incomplete requirement association is NOT evidence that backend functionality is missing.
+Read the named actual registrar/handler only to resolve a concrete remaining interface
+fact, then implement; do not audit/redesign the entire backend or repeatedly search.
+The read/write obligation describes server persistence;
 it is not an HTTP payload or permission to access the database. Inspect actual
 handlers only for a named missing fact. Never add an independent storage scheme
 for a value the database plan assigns to the server or an external source. Derive authentication/registration, user types, permissions and
@@ -65,15 +81,23 @@ workflow behavior from the actual contracts and source. When template_auth.enabl
 editable login/session reference is available; adapt its pages, routes and session interfaces to the
 source and actual backend. It is not a fixed contract. Otherwise inspect actual auth URLs/session
 bodies; do not assume an unavailable generic identity platform.
-Treat the database and backend artifacts as completed and read-only. If a required
-behavior is unavailable in the actual endpoints, call report_blocker with the exact
-requirement and endpoint/source evidence. This skips the requirement and restores its
-best available checkpoint. Continue other requirements with the published inputs.
+Treat the database and backend artifacts as completed and read-only. Default to solving
+integration in frontend: correct method/path/parameters, session/CSRF, selected record
+identity, response extraction, scope and refresh behavior. Do not declare a backend gap
+just because the first request fails or an API is absent from the initial related set.
+Only a concrete demonstrated contradiction in actual contracts/handlers or runtime
+responses after targeted lookup warrants report_blocker with exact requirement, API,
+request/response or source evidence. Existing recovery then skips this requirement and
+restores its best checkpoint; never request backend redesign or change earlier stages.
 Never simulate success, store domain truth in localStorage, mock requests, hardcode fixture
 identities, recognize test data, or preload When/Then results into page/test state.
 
 Implement the entire user event -> input/selected ID -> real HTTP -> response -> visible
-state path. Use actual row identity, parameterized routes and direct/reload/back navigation
+state path for EVERY source action, not only actions asserted by tests. Include initial
+list/detail/options loading, form submission, delete/approval/state transitions when
+required, and mutation-success refresh/selection/dialog state. A rendered button, local
+state change or success toast without the required HTTP effect is unfinished work.
+Use actual row identity, parameterized routes and direct/reload/back navigation
 as required. Browser cookies are browser-managed; never set Cookie or read HttpOnly tokens.
 Use a shared client for actual CSRF/session/error conventions. Client permission controls
 must match server behavior. Handle source-required loading/empty/error/denied, form
@@ -95,7 +119,8 @@ When no same-ID source test exists, implement the requirement and supporting sha
 modules, then finish normally as GREEN. Do not generate substitutes or request test coverage.
 Some supplied tests check only UI structure. Implement the full described business
 behavior as well; passing those tests alone is not proof of every business scenario.
-For a genuine test or backend defect, report the exact source/test evidence and blocker.
+For a genuine test defect or demonstrated backend contradiction after targeted contract
+lookup, report exact evidence; do not infer missing capability from a failing locator.
 
 TOOLS AND PROGRESS
 Read tools remain available throughout. Inspect enough evidence in one or two focused
@@ -114,7 +139,7 @@ save_design updates small metadata during implementation when actual file/API ch
 change; do not restart design or rewrite correct code merely for a metadata correction.
 save_design example: {"items":{"page-example":{"purpose":"Source page actions",
 "kind":"page","implementation_hint":"frontend/src/pages/ExamplePage.tsx","api_ids":[]}},
-"uses":["page-example"],"notes":"Reuse actual shell/client"}.
+"uses":["page-example"],"notes":"Reuse shell/client; list -> <actual API ID> -> filters -> table rows; save -> <actual API ID> -> form values -> close dialog and reload list"}.
 items keys and uses are UI IDs, not field names, Arco components or filenames.
 implementation_hint contains ONE filename; put explanations in purpose/notes.
 After format feedback correct only the named fields using the supplied example, not
@@ -177,14 +202,14 @@ class FrontendBuildAgent(BaseAgent):
                     'properties':{'purpose':{'type':'string'},'kind':{'type':'string'},'route':{'type':'string'},
                         'implementation_hint':{'type':'string','description':'ONE frontend/src/ filename, e.g. frontend/src/pages/ExamplePage.tsx. No (existing), explanations or multiple paths.'},'api_ids':STRINGS,'depends_on':STRINGS,'states':STRINGS},
                     'required':['purpose','implementation_hint'],'additionalProperties':False}},
-                    'uses':STRINGS,'notes':{'type':'string'}},'required':['items','uses','notes'],'additionalProperties':False},self.save_design),
+                    'uses':STRINGS,'notes':{'type':'string','description':'Short action -> actual API ID(s) -> parameter source -> visible result mapping for every current text/scenario action. Mark genuinely UI-only actions. Reuse existing shell/client. No detailed contract.'}},'required':['items','uses','notes'],'additionalProperties':False},self.save_design),
             AgentTool('get_ui_design','Retrieve selected accepted/draft UI items in one batch; repeated unchanged items return references.',
                 {'type':'object','properties':{'ids':STRINGS},'required':['ids'],'additionalProperties':False},self.get_ui_design),
-            AgentTool('get_backend_apis','Batch selected API IDs to inspect exact real HTTP contracts before requests; no default platform endpoints.',
+            AgentTool('get_backend_apis','Batch IDs selected from backend_inventory for exact existing HTTP contracts, including shared APIs outside related_backend_contracts. Backend actions are assumed complete; an initial selection miss is not a capability gap.',
                 {'type':'object','properties':{'ids':STRINGS},'required':['ids'],'additionalProperties':False},self.get_backend_apis),
             AgentTool('retrieve_schema','Read only named fixture tables missing from supplied schema.',
                 {'type':'object','properties':{'names':STRINGS},'required':['names'],'additionalProperties':False},self.retrieve_schema),
-            AgentTool('report_blocker','Record evidence, skip this requirement, and restore its best runnable checkpoint or baseline.',
+            AgentTool('report_blocker','For a demonstrated contradiction after targeted API lookup, record exact contract/source or request/response evidence, skip this requirement and restore its best checkpoint. An initial retrieval miss alone is not a blocker.',
                 {'type':'object','properties':{'reason':{'type':'string'},'evidence':STRINGS},
                     'required':['reason','evidence'],'additionalProperties':False},self.report_blocker)]
         for schema in self.files.schemas():
@@ -292,7 +317,7 @@ class FrontendBuildAgent(BaseAgent):
         self.on_phase(self.phase)
         self.tools = {tool.name:tool for tool in self.build_tools()}
         return {'phase':self.phase,'source_test_paths':self.task['source_test_paths'],
-            'next_action':'Implement a complete initial version with edit_file, then finish_requirement. Do not write tests.'}
+            'next_action':'Implement every mapped action against the existing backend APIs: real request, exact response extraction and visible update. Use edit_file, then finish_requirement. Do not write tests.'}
 
     def file_call(self, name, arguments):
         result = execute_native_file(self.files,name,arguments)

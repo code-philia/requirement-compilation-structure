@@ -100,7 +100,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v5_leaf_actions','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'version':'native_frontend_v6_backend_integration','source_tests':catalog.fingerprints(rid),'schema':schema,
         'backend':backend,'source_context':contexts[rid],'design':selected_design(plan,rid)})
     references = arco_references()
     if (output/'reference').is_dir():
@@ -201,7 +201,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
                     for key,api in backend['apis'].items()},
                 'related_api_ids':related_apis,
                 'related_backend_contracts':{key:{field: api[field] for field in
-                    ('signature','input','output','errors','implementation') if field in api}
+                    ('description','signature','input','output','errors','precondition','postcondition','implementation') if field in api}
                     for key in related_apis if (api := backend['apis'].get(key)) is not None},
                 'provided_schema':requirement_schema(schema,rid),
                 'schema_inventory':{name:list(entity['fields']) for name,entity in schema['entities'].items()},
