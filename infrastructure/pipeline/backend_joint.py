@@ -33,7 +33,7 @@ def traversal(tree):
 
 def implementation_inputs(graph, schema, rid):
     records = closure(graph, roots(graph,rid))
-    return {'version':'native_joint_backend_v6_frozen_database', 'schema':schema['entities'],
+    return {'version':'native_joint_backend_v7_authorization_actions', 'schema':schema['entities'],
         'database_design':schema['requirement_support'][rid],
         'capabilities':{key:{k:v for k,v in record.items() if k not in {'callers','status'}} for key,record in records.items()} or {'source_backend':True}}
 
@@ -58,6 +58,8 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
     design_backend_foundation(output, arc_dir, pause=pause)
     tree, schema = load_context(arc_dir)
     raw = read_artifact(arc_dir,'requirements.json')
+    insert_ir_path = arc_dir / 'db_insert_ir.json'
+    startup_rows = read_artifact(arc_dir, insert_ir_path.name).get('rows', {}) if insert_ir_path.is_file() else {}
     obligations = tree.db_obligations['requirements']
     order = traversal(tree)
     readonly = {AGGREGATOR, ROOT, 'backend/src/api/endpoints.json', 'backend/src/server.ts',
@@ -166,10 +168,12 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
             context.pop('db_obligation',None)
             ancestors, parent = [], tree.parents.get(rid)
             while parent:
-                ancestors.append(tree.requirements[parent])
+                ancestors.append({key:tree.requirements[parent][key] for key in ('id','name')})
                 parent = tree.parents.get(parent)
             task = {'requirement':context, 'database_design':database_design,
-                'ancestor_rules':list(reversed(ancestors)),
+                'module_context':list(reversed(ancestors)),
+                'authorization_startup_rows':{key:startup_rows[key] for key in
+                    database_design.get('authorization', {}).get('startup_rows', []) if key in startup_rows},
                 'retrieved':retrieved, 'provided_schema':provided_schema,
                 'schema_inventory':{name:{'description':entity['description'],'fields':list(entity['fields'])} for name,entity in schema['entities'].items()},
                 'registry':group['registry'],

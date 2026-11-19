@@ -88,6 +88,12 @@ with read_insert_rows and write idempotent startup INSERTs. Implement every IR r
 required pre-existing test data. Preserve source values, all accounts and memberships;
 hash credentials securely using actual code or explicitly supplied helpers. Scenario-created
 records are not startup seeds. Keep the reviewed design unless initialization proves a defect.
+Before adapting authentication bootstrap/memberships, use read_database_review for the
+relevant authorization_requirements. Preserve its subject/role/resource/action/scope and
+policy key mappings. Implement all referenced authorization IR rows; existing source grants
+are not 'configure later'. Do not introduce a second policy source or request-time grants.
+Keep resolver file/function hints for the backend stage; implement only database and
+authentication startup wiring here, not business authorization APIs.
 Use one clean canonical definition per SQL file. These SQL files are task-owned and may
 be replaced as complete files; do not accumulate duplicate fragments or hide them in comments.
 Use the reviewed exact numeric storage, keys, FKs, uniqueness and required fields. Never
@@ -212,11 +218,13 @@ class DatabaseBuildAgent(DatabaseFileAgent):
                         self._turn_progress = True
                         return _handler(**arguments)
                     tools.append(AgentTool(tool.name, tool.description, tool.parameters, revise))
+        if self.inserts:
+            tools.append(
+                AgentTool('read_database_review', 'Read persistence, authorization mappings, startup dependencies and effects for requirement IDs, or list IDs with [].',
+                    {'type':'object','properties':{'ids':REVIEW_FIELDS['rows'] | {'description':'Requirement IDs'}},
+                        'required':['ids'],'additionalProperties':False}, self.read_database_review))
         if self.inserts and self.design_repair_allowed:
             tools.extend([
-                AgentTool('read_database_review', 'Read the persistence decisions and effects of affected requirement IDs, or list IDs with [].',
-                    {'type':'object','properties':{'ids':REVIEW_FIELDS['rows'] | {'description':'Requirement IDs'}},
-                        'required':['ids'],'additionalProperties':False}, self.read_database_review),
                 AgentTool('revise_database_review', 'Update a reviewed requirement when a SQL repair changes its persistence decisions or effects.',
                     {'type':'object','properties':REVIEW_FIELDS,'required':list(REVIEW_FIELDS),'additionalProperties':False},
                     self.revise_database_review),
@@ -346,9 +354,12 @@ class DatabaseBuildAgent(DatabaseFileAgent):
             accounts = [row for row in self.raw.get('data', [])
                 if row.get('entity') == 'test account' and row.get('lifecycle', 'SEED') == 'SEED']
             return {'template_auth': self.authentication, 'source_accounts': accounts,
+                'authorization_requirements': [rid for rid, review in self.inserts.document['requirement_reviews'].items()
+                    if review.get('authorization', {}).get('required')],
                 'insert_inventory': {row['id']: row['entity'] for row in self.inserts.document['rows'].values()},
                 'instruction': 'Read IR rows by table with read_insert_rows. Implement their exact values. '
-                    'Use source accounts only for secure auth bootstrap.'}
+                    'Use source accounts only for secure auth bootstrap. Read relevant authorization reviews '
+                    'with read_database_review before adapting account/role/membership mappings.'}
         return {'template_auth': self.authentication, 'data': deepcopy(self.raw.get('data', [])),
             'instruction': 'The template bootstrap is only a starting example. Inspect and adapt it to the final canonical schema: preserve all source credentials and memberships, avoid duplicate seed mechanisms, and update auth runtime queries/initialization if table names or fields changed. Accounts in other source shapes must also be resolved from source evidence. Preserve other original SEED records. Use write_sql(entity, kind="seed", sql=COMPLETE_INSERT_SQL), '
                 'even when a seed placeholder already exists. For a table without startup rows, write a comment. '

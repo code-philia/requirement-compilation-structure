@@ -39,7 +39,17 @@ Each phase has its main tools. Read/search stay available for concrete missing f
 There are NO separate discovery or model-call budgets. Normally inspect enough evidence
 in one or two focused batches, then advance. Repeated reads/searches cause soft progress
 reminders; reuse retained results instead of browsing the whole application. Do not
-implement siblings. ancestor_rules constrain the current leaf and do not expand scope.
+implement siblings. module_context contains only parent IDs/names for module placement;
+it does not assign this leaf's actions to another requirement or narrow its scope.
+Implement ALL actions described in the current requirement's description.text (or text
+description) AND scenarios, including actions not exercised by supplied tests. Before
+begin_implementation, account for each action in the API/module descriptions and
+associations, reusing a real accepted capability when suitable. A module title, lifecycle
+rule or permission declaration is not an implemented action. Field-effect coverage alone
+does not prove action coverage: create/update/delete may touch the same fields. Do not
+omit deletion, editing, approval or supporting lookups because a parent/sibling might
+handle them. Pure UI actions belong to frontend, but implement their actual server
+dependencies. Preserve explicit source authorization and workflow evidence.
 The only budget is up to 10 implementation compile/fix iterations (configurable).
 Publishing cached GREEN does not consume it. Repeated
 unchanged failures reuse diagnostics but still count as retries. Source
@@ -91,6 +101,19 @@ report_blocker with the requirement ID, scenario, missing decision or canonical 
 and evidence. This skips the requirement, restores the best available checkpoint, and
 allows independent work to continue. The database stage is already complete.
 No test generation, fixture construction or source assertions are needed in this stage.
+AUTHORIZATION INHERITANCE
+Follow database_design.authorization, not a new locally invented permission scheme.
+Use its subject/role/resource/action/scope mappings, policy_resolution, policy_refs and
+enforcement_entry. authorization_startup_rows supplies the relevant persisted IR values;
+verify keys match the resolver rather than assuming a table's existence means it has
+grants. Reuse the published shared resolver if implemented; otherwise implement its
+planned entry once and publish it as a reusable module. Include it as a real callee of
+every affected API, with all persistent guard and scope reads in the obligation.
+Do not create parallel role-name checks, query an unrelated empty policy table, insert
+grants during requests, or weaken deny/default/scope behavior to fix authorization.
+Trusted session identity and row-scope predicates must agree with the DB handoff.
+If completed inputs genuinely cannot support this decision, report concrete evidence
+and skip through the existing recovery mechanism; do not revise schema or startup data.
 Old generated backend/tests files are not requirement authority or acceptance inputs.
 Enforce scope in the real business queries/commands, not an invented public permission-
 check endpoint whose only consumer would be a self-test. Compiler progress/compilation

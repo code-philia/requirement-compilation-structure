@@ -100,7 +100,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v4_database_handoff','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'version':'native_frontend_v5_leaf_actions','source_tests':catalog.fingerprints(rid),'schema':schema,
         'backend':backend,'source_context':contexts[rid],'design':selected_design(plan,rid)})
     references = arco_references()
     if (output/'reference').is_dir():
@@ -188,14 +188,14 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
             related = set(plan['requirements'].get(rid,[])) | {match['symbol'] for match in matches}
             ancestors, parent = [], tree.parents.get(rid)
             while parent:
-                ancestors.append(tree.requirements[parent])
+                ancestors.append({key:tree.requirements[parent][key] for key in ('id','name')})
                 parent = tree.parents.get(parent)
             components = retrieve_components(contexts[rid])
             record_retrieval(arc_dir,STAGE,rid,components)
             related_apis = backend.get('requirements',{}).get(rid,[])
             task = {'requirement':contexts[rid], 'database_design':reviewed_design[rid], 'source_test_paths':test_paths,'source_test_root':SOURCE_TEST_ROOT,
                 'source_test_support':[path for path in catalog.files if '/support/' in path],
-                'ancestor_rules':list(reversed(ancestors)),
+                'module_context':list(reversed(ancestors)),
                 'ui_candidates':{key:plan['items'][key] for key in sorted(related) if key in plan['items']},
                 'backend_inventory':{key:{field:api[field] for field in ('description','signature','implementation') if field in api}
                     for key,api in backend['apis'].items()},

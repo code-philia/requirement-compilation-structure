@@ -45,9 +45,15 @@ create empty layers, a generated UI interpreter, or one file per button/trigger.
 Keep original exports/callers and all accepted routes/behaviors working incrementally.
 
 EVIDENCE AND REAL INTEGRATION
-Source descriptions, scenarios, ancestor rules, UI states and screenshot analysis are
+Source descriptions, scenarios, UI states and screenshot analysis are
 authority. Preserve explicit names, labels, roles and source routes; unspecified details
 are your choice. Screenshots illustrate appearance, not runtime rows or preset data.
+module_context supplies parent IDs/names ONLY to identify the containing module and
+navigation placement. Implement ALL actions in the current requirement's description.text
+(or text description) AND scenarios, including actions absent from the supplied tests.
+Do not delegate an action to a parent/sibling by assumption. Account for each action in
+save_design and wire its real controls, state and existing API; a menu or placeholder is
+not implementation. Preserve explicit source authorization and workflow constraints.
 Follow task.database_design.reason for persistent, derived, external and UI-only
 state. Wire the leaf to task.related_backend_contracts using their real HTTP shape
 and implementation paths. Use get_backend_apis for other existing shared endpoint

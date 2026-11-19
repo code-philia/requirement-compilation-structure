@@ -31,6 +31,18 @@ def source_fingerprint(sources):
     return hashlib.sha256(json.dumps(sources, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+AUTHORIZATION_FIELDS = {
+    "required": {"type": "boolean", "description": "Whether this requirement needs authentication, authorization or scoped ownership checks."},
+    "subject_mapping": {**STRING, "description": "Trusted session subject/account and organization membership resolution, with canonical tables/fields and relationships. Never trust client-supplied identity."},
+    "role_mapping": {**STRING, "description": "How source role IDs map to persisted role IDs/memberships, including any source-defined inheritance or administrator semantics."},
+    "resource_action_mapping": {**STRING, "description": "Source resource/action IDs for ALL described actions and their runtime keys, including list/read, create, update, delete and workflow actions when required."},
+    "scope_mapping": {**STRING, "description": "Meaning and enforcement of each applicable scope: owner/unit/descendants/assignee/all, source precedence and allow/deny/default behavior. Name canonical predicate fields and hierarchy dependencies."},
+    "policy_resolution": {**STRING, "description": "Single authoritative runtime policy source and resolution algorithm. State whether source policies are seeded into existing canonical tables or loaded as immutable policy evidence, and how roles/resources/actions/effects are joined. Do not rely on an uninitialized parallel policy table."},
+    "enforcement_entry": {**STRING, "description": "Shared authorization module/function to reuse or implement, with concrete backend file hint, trusted inputs and decision/scope output. Reuse the SAME entry for requirements sharing one policy model; a planned location is not proof of implemented code."},
+    "policy_refs": {**STRINGS, "description": "Applicable policy.csv rows (p, role, resource, action, scope, effect) and other precise source references. Preserve source IDs/effects; explain explicit normalization in the mappings."},
+    "startup_rows": {**STRINGS, "description": "Existing insertion-IR IDs establishing roles, memberships, policy grants and organization hierarchy required by this resolver. Empty only when no persisted startup prerequisite is needed, explained in policy_resolution."},
+}
+
 REVIEW_FIELDS = {
     "requirement_id": {**STRING, "description": "Exact requirement ID."},
     "entities": {**STRINGS, "description": "Canonical tables supporting this requirement, including startup-only tables when relevant."},
@@ -39,6 +51,9 @@ REVIEW_FIELDS = {
     "write": {**STRINGS, "description": "All table.field symbols the production backend inserts, updates or deletes for this requirement, including through other modules."},
     "reason": {**STRING, "description": "Feature-level design. State what is persisted (and where), computed, externally supplied, or kept only in UI state, plus how startup prerequisites are met."},
     "assumptions": {**STRINGS, "description": "Values or relationships inferred from evidence. Empty when directly supported."},
+    "authorization": {"type": "object", "properties": AUTHORIZATION_FIELDS,
+        "required": list(AUTHORIZATION_FIELDS), "additionalProperties": False,
+        "description": "Executable authorization handoff, not just field effects. For a public requirement use required=false, empty mappings/references/rows and explain why in policy_resolution."},
 }
 
 
@@ -59,6 +74,7 @@ def validate_review(schema, rid, review):
 
 
 def save_review(inserts, requirement_id, **review):
+    review["rows"] = list(dict.fromkeys([*review["rows"], *review.get("authorization", {}).get("startup_rows", [])]))
     missing = set(review["rows"]) - inserts.document["rows"].keys()
     if missing:
         raise ValueError(f"{requirement_id}: unknown startup IR row IDs {sorted(missing)}")
@@ -72,16 +88,18 @@ def sync_requirement_support(schema, inserts):
     for rid, review in inserts.document["requirement_reviews"].items():
         obligation = validate_review(schema, rid, review)
         support[rid] = {"entities": review["entities"], "reason": review["reason"],
-            "startup_rows": review["rows"], "obligation": obligation}
+            "startup_rows": review["rows"], "obligation": obligation,
+            "authorization": review.get("authorization", {})}
     schema["requirement_support"] = support
 
 
 class DatabasePlanAgent(DatabaseDesignAgent):
     """One shared design context, with an explicit sequential review cursor."""
 
-    def __init__(self, schema, sources, inserts, nodes, tests, visuals, **options):
+    def __init__(self, schema, sources, inserts, nodes, tests, visuals, authorization_by_requirement=None, **options):
         super().__init__(schema, sources, **options)
         self.inserts, self.nodes, self.tests, self.visuals = inserts, nodes, tests, visuals
+        self.authorization_by_requirement = authorization_by_requirement or {}
         self.cursor = 0
         self.initialized = False
         self.completion_tool_name = "finish_initial_plan"
@@ -98,6 +116,29 @@ and IR as needed. Declare the complete production backend read/write obligation 
 this requirement as exact table.field symbols, including guards, session/role checks,
 FK lookups, predicates, joins, uniqueness checks, HTTP middleware, and effects of
 shared modules. Use consistent persistence decisions and effects for shared behavior.
+AUTHORIZATION HANDOFF
+Read the current authorization_evidence and the initial authorization catalog/model,
+policy.csv policies and hierarchy. Source p rows express role, resource, action, scope
+and effect; they are required behavior, not optional examples. For every protected
+requirement record authorization: trusted subject/session and membership resolution,
+source-to-runtime role/resource/action mapping, scope predicates/hierarchy, policy
+resolution, one shared enforcement_entry, precise policy_refs and startup_rows IR IDs.
+Cover every action in this requirement's description.text and scenarios, not only CRUD
+names or tested actions. Resolve policy/prose scope differences explicitly using source
+evidence. Preserve source deny/default and administrator semantics; never grant roles
+merely to make a scenario pass. All requirements sharing a policy model must reuse the
+same authoritative resolver and key mappings, rather than inventing a second table or
+local role-name guard. Choose its concrete module/function hint once and reuse it.
+If the resolver queries persisted policies, create the actual grants, roles, memberships
+and hierarchy IR rows now, with consistent keys and FKs. Do not mark an existing source
+grant as 'configure later'. If the resolver reads immutable source policy instead,
+specify exactly how that evidence reaches runtime; no fallback to an empty policy table.
+Include all runtime guard/session/scope/policy reads in the obligation, but exclude
+startup writes. List supporting IR IDs in authorization.startup_rows and rows.
+For public requirements explicitly record required=false with empty mappings/refs/rows.
+Parent context identifies the containing module. Review ALL actions in the current
+node's own text and scenarios; never assume an action belongs to a parent or sibling
+just because its name resembles another module. Pure UI actions need no DB effects.
 List fields actually changed by inserts/updates; for deletes include fields removed
 by the operation (including required cascades). Keep SELECT projections narrow;
 include fields needed for the result and all supporting reads. Exclude startup,
@@ -141,6 +182,7 @@ design. Once traversal finishes, call finish_database_plan.
             return {"next_action": "Call finish_database_plan"}
         node = self.nodes[self.cursor]
         return {"position": self.cursor + 1, "total": len(self.nodes), "requirement": node,
+            "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
             "source_tests": self.tests.get(node["id"], [])}
 
     def finish_initial_plan(self):
@@ -178,7 +220,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     sources = er_sources(input_dir)
     raw = read_artifact(arc_dir, "requirements.json")
     from infrastructure.shared.project.authentication import contract
-    from infrastructure.stages.backend.evidence import compile_evidence
+    from infrastructure.stages.backend.evidence import compile_evidence, scoped_evidence
     from infrastructure.stages.frontend.source_tests import ROOT, SourceTests
 
     nodes = []
@@ -207,7 +249,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     evidence = compile_evidence(raw, input_dir)
     design_input = {"template_auth": contract(arc_dir.parent), "source_data": raw.get("data", []),
         "authorization": evidence.get("authorization", {}), "processes": evidence.get("processes", {})}
-    signature = source_fingerprint({"version": "schema_insert_ir_v3_effects", "evidence": design_input,
+    signature = source_fingerprint({"version": "schema_insert_ir_v4_authorization_handoff", "evidence": design_input,
         "requirements": nodes, "test_files": source_tests.files, "er": sources, "visuals": visuals})
     save_json(arc_dir / "backend_evidence.json", evidence)
     schema_path, ir_path = arc_dir / "db_schema.json", arc_dir / "db_insert_ir.json"
@@ -230,7 +272,13 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     inserts = InsertIR(arc_dir, schema, raw)
     inserts.save()
     DemoConsole(pause).show("Database | Schema and insertion IR", f"Review {len(nodes)} requirement nodes before generating SQL.")
-    agent = DatabasePlanAgent(schema, sources, inserts, nodes, tests, visuals, persist=lambda: save_json(schema_path, schema))
+    authorization_by_requirement = {}
+    for node in nodes:
+        authorization = scoped_evidence(evidence, node["id"]).get("authorization", {})
+        authorization_by_requirement[node["id"]] = {
+            key: authorization[key] for key in ("policies", "hierarchy") if key in authorization}
+    agent = DatabasePlanAgent(schema, sources, inserts, nodes, tests, visuals,
+        authorization_by_requirement=authorization_by_requirement, persist=lambda: save_json(schema_path, schema))
     result = agent.run({"task": "Build initial schema and insertion IR, then review each requirement.", **design_input},
         max_turns=max_turns + 5 * len(nodes))
     save_json(arc_dir / "db_requirement_support.json", schema["requirement_support"])
