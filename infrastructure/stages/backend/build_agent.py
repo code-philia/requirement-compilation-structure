@@ -6,11 +6,12 @@ import json
 import re
 
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
+from infrastructure.shared.agent.recovery import RequirementSkipped, VerificationBudgetExhausted
 from infrastructure.shared.agent.feedback import compact_feedback, failure_signature
 from infrastructure.shared.agent.native_files import native_file_definition, execute_native_file
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.rag.backend import BackendRetriever
-from infrastructure.stages.backend.graph import refresh_graph, coverage, roots, closure
+from infrastructure.stages.backend.graph import refresh_graph, obligation_mismatches, roots, closure
 from infrastructure.stages.backend.budget import BackendBudget, READ_TOOLS
 
 STRINGS = {'type': 'array', 'items': {'type': 'string'}}
@@ -55,7 +56,7 @@ errors. Database handles and trusted identity are internal dependencies, never c
 claims. Modules may have no API. Do not invent an endpoint just to test internal code.
 
 RAG combines BM25 with SAME-MODE read/write coverage. Inspect input/output, source meaning,
-guards and extra_write before reuse; overlap is not semantic equivalence or permission
+guards and extra_read/extra_write before reuse; overlap is not semantic equivalence or permission
 to mutate unrelated data. Initial retrieval supplies candidate summaries, not full I/O.
 Batch selected IDs in get_capabilities for exact contracts and their callee closure before
 reuse. Do not fetch every candidate. Full definitions are returned once per changed record.
@@ -68,45 +69,27 @@ definitions. Keep each native call small and valid JSON; successful batch calls 
 even if another call fails. Do not resend successful registrations.
 
 SOURCE AUTHORITY
-The existing DB schema, DDL and startup data are the starting implementation, not a
-permanent whitelist. When source behavior cannot be represented, reason about the gap
-and repair the actual responsible schema/DDL/initialization/migration in this SAME
-conversation. upsert_database_entity maintains logical metadata; edit_file implements
-the actual SQL/code; sync_database publishes metadata and loader filenames. Names,
-relationships, ownership paths, storage and migration choices are YOUR source-grounded
-design decisions. No fixed identity-table catalog or business repair template is imposed.
-Preserve existing data and unrelated behavior; describe consequential changes and evidence.
-Use read_startup_data for actual supplied records instead of guessing seed accounts.
-Implement source-required identity, user types, permissions, features, workflows and
-transactions from actual evidence and schema. Empty policy/config lists never waive
-source behavior. Capture actual persisted IDs rather than treating catalog codes as IDs.
-Use source codes/decimal storage exactly. Materialize initially absent aggregates when
-source defines absence as zero/empty; never rely on fixtures to create operation results.
+Use database_design.reason and the supplied schema as the authoritative persistence
+decision for this leaf. Persist only fields in the write obligation; implement derived,
+external or UI-only values using the agreed approach and do not materialize them as new
+database columns. The union of actual effects declared by associated API/module roots
+and all their callees must equal the read and write obligations independently, even for
+empty arrays. Include guards, session lookups, joins, predicates, implicit mutations and
+shared helpers and implicit HTTP middleware before handlers. Represent persistent
+middleware as a callee for each affected API. Select only the needed columns. Record actual effects; do not remove a
+declaration while keeping the corresponding operation in code.
 
-IDENTITY AND OWNERSHIP
-Derive the required capabilities from this system, not a universal platform checklist.
-Authentication does not by itself require teams/tenancy; add memberships, roles and
-ownership structures only when source behavior needs them. When isolation is required,
-choose a representation that can distinguish the actual actors and their owned records.
-Current seeds may share one team without making all future actors share it. Resolve data
-scope from trusted identity and actual ownership relationships, rather than arbitrary row
-ordering or untrusted client assertions. Reason about incomplete legacy ownership and
-implement an appropriate migration, fallback or rejection consistent with the source.
-Apply that decision consistently to the actual exposed operations. Determine whether
-administrator permissions include cross-team scope from the source, not from a fixed role catalog.
-Reuse existing guards/session modules across APIs and register the real source-required
-password or registration extensions. When template_auth.enabled, login/me/logout are already
-provided as editable examples. Adapt their schema, handlers and callers to the source; keep one
-coherent implementation rather than duplicate routes or credential stores. Do not publish
-a pure helper as if it served HTTP.
-Choose persistence, caches and session transport according to required durability,
-revocation, deployment and actual interfaces. In-memory state is a valid implementation
-choice when it satisfies those requirements; it cannot substitute for required persistent
-facts. Explain ownership/migration decisions from evidence, then implement them rather
-than stopping solely because a new table or field is needed. Reads should not silently
-assign unrelated data to an actor. An explicitly justified migration is different from
-guessing ownership. Report a blocker only when genuinely essential information/access is
-unavailable, after exhausting the authorized local implementation choices.
+Database schema, DDL, startup data, migrations and initialization are read-only in this
+stage, including after a failed check. Ordinary business DML within the obligation is
+allowed. Use the existing tables and implementation for identity, ownership, permission
+and workflow behavior. Template authentication handlers may be adapted to the published
+schema and effects. Reuse one real shared guard/session path. Use trusted ownership and
+parameterized queries. If a candidate performs extra effects, use an existing narrower
+capability or implement one while preserving accepted callers. When the required behavior
+cannot fit the completed database plan after trying viable implementations, call
+report_blocker with the requirement ID, scenario, missing decision or canonical symbol,
+and evidence. This skips the requirement, restores the best available checkpoint, and
+allows independent work to continue. The database stage is already complete.
 No test generation, fixture construction or source assertions are needed in this stage.
 Old generated backend/tests files are not requirement authority or acceptance inputs.
 Enforce scope in the real business queries/commands, not an invented public permission-
@@ -119,8 +102,7 @@ by the host. Preserve earlier registrations/callers; don't rewrite host aggregat
 create duplicate APIs. Use parameterized SQL, exact decimal arithmetic where required,
 trusted authorization and atomic rejection/rollback. require_dependency declares a
 necessary library; host manages installation/scripts. No production fixture shortcuts,
-WHEN pre-execution, mocks or test-sensitive code. Source-backed schema/seed corrections
-are normal implementation work; preserve source facts and existing data.
+WHEN pre-execution, mocks or test-sensitive code. Preserve source facts and existing data.
 edit_file requires path, operation, new_content. create only for exists=false; for existing
 files use replace with unique exact old_content, or append/prepend. Compiler registrars
 already exist. No new_path/rename or tool/arguments/changes wrappers. Batch independent
@@ -135,10 +117,11 @@ Report a specific blocker with evidence when progress is genuinely impossible.
 
 class BackendBuildAgent(BaseAgent):
     def __init__(self, graph, schema, rid, files, gate, *, persist=None,
-            acceptance_fingerprint=None, **options):
+            acceptance_fingerprint=None, accepted_obligations=None, **options):
         super().__init__(**options)
         self.graph, self.schema, self.rid, self.files, self.gate = deepcopy(graph), schema, rid, files, gate
         self.accepted_graph = deepcopy(graph)
+        self.accepted_obligations = dict(accepted_obligations or {})
         self.logger.name = type(self).__name__ + ':' + rid
         self.persist = persist or (lambda graph: None)
         self.phase = 'design'
@@ -155,6 +138,7 @@ class BackendBuildAgent(BaseAgent):
         self.last_feedback = None
         self.budget = BackendBudget.from_environment()
         self.acceptance_fingerprint = acceptance_fingerprint
+        self.record_compiled = None
         self.acceptance_attempted = False
         self.last_check_state = None
         self.last_failure_signature = None
@@ -169,18 +153,9 @@ class BackendBuildAgent(BaseAgent):
         self.last_compile_result = None
         self.stop_reason = None
         self.no_progress_rounds = 0
-        from infrastructure.stages.database.design_agent import DatabaseDesignAgent
-        self.database_editor = DatabaseDesignAgent(self.schema,{},mode='implementation',model=self.model)
-        # Reuse only the metadata tool handlers; this helper never runs a model loop.
-        self.model.logger = self.logger
-        self.database_editor.input = {'requirement':{'id':rid}}
-        self.database_dirty = False
-        self.database_revision = 0
 
     def build_system_prompt(self):
-        from infrastructure.shared.project.authentication import POLICY
-        from infrastructure.stages.database.runtime import SQLITE_SEED_RULES
-        return POLICY + '\n' + RULES + '\n' + SQLITE_SEED_RULES
+        return RULES
 
     def build_user_prompt(self, input):
         return {**input, 'agent_budget':self.budget.state()}
@@ -220,7 +195,7 @@ class BackendBuildAgent(BaseAgent):
                 {'type':'object','properties':{'ids':STRINGS},'required':['ids'],'additionalProperties':False},self.discard_draft),
             AgentTool('change_repair_strategy','Record a new evidence-based diagnosis and concrete different actions after repeated failure.',
                 {'type':'object','properties':{'diagnosis':{'type':'string'},'evidence':STRINGS,'actions':STRINGS},'required':['diagnosis','evidence','actions'],'additionalProperties':False},self.change_repair_strategy),
-            AgentTool('report_blocker','Report a specific evidenced blocker, ending only this leaf attempt.',
+            AgentTool('report_blocker','Record the issue, skip this requirement and restore its verified checkpoint or baseline.',
                 {'type':'object','properties':{'reason':{'type':'string'},'evidence':STRINGS},'required':['reason','evidence'],'additionalProperties':False},self.report_blocker)]
         if self.accepted_graph['apis'] or self.accepted_graph['modules']:
             tools.append(AgentTool('search_capabilities','Hybrid search of accepted APIs/modules for a named missing reuse candidate.',
@@ -240,23 +215,16 @@ class BackendBuildAgent(BaseAgent):
                     result = execute_native_file(self.files,selected,arguments)
                     if selected == 'edit_file' and any(c['before'] != c['after'] for c in self.files.last_changes):
                         self.code_revision += 1
-                        if arguments.get('path','').startswith('backend/src/db/'):
-                            self.database_dirty = True
                     return result
                 return invoke
             tools.append(AgentTool(name,description,parameters,bind_file(name)))
         empty = {'type':'object','properties':{},'additionalProperties':False}
-        schema_tool = next(tool for tool in self.database_editor.build_tools() if tool.name=='upsert_entity')
-        tools += [AgentTool('upsert_database_entity','Add/repair a source-backed logical table definition, then implement matching SQL/code yourself. No preset entity names or migration strategy.',
-                schema_tool.parameters,self.upsert_database_entity),
-            AgentTool('read_startup_data','Read original source startup facts, accounts and memberships on demand; never invent them.',empty,self.read_startup_data)]
         if self.phase == 'design':
             tools += [AgentTool('begin_implementation','Finish API/module design and start real implementation directly, without generating tests.',empty,self.begin_implementation),
                 AgentTool('skip_backend','Explain a source-backed backend-free requirement with empty effects.',
                     {'type':'object','properties':{'reason':{'type':'string'}},'required':['reason'],'additionalProperties':False},self.skip_backend)]
         else:
-            tools += [AgentTool('sync_database','Publish agent-edited schema and ordered SQL loader filenames; does not generate business SQL or choose a repair strategy.',empty,self.sync_database),
-                AgentTool('check_compilation','Compile the actual backend sources/build; no business tests or generated fixtures.',empty,self.check_compilation),
+            tools += [AgentTool('check_compilation','Compile the actual backend sources/build; no business tests or generated fixtures.',empty,self.check_compilation),
                 AgentTool('finish_requirement','Publish the actual implemented graph after successful TypeScript/build checks.',empty,self.finish),
                 AgentTool('require_dependency','Declare a necessary npm dependency; host installs before compilation.',
                     {'type':'object','properties':{'name':{'type':'string'},'version':{'type':'string'},'reason':{'type':'string'}},
@@ -335,18 +303,24 @@ class BackendBuildAgent(BaseAgent):
             'next_action':'Metadata is updated. Reuse unchanged passing verification; only edit source if actual behavior needs repair.'}
 
     def design_feedback(self):
-        gaps = coverage(self.graph,self.rid,self.task['obligation'])
-        candidates = []
-        for identity,record in self.graph['modules'].items():
-            shared = {mode:sorted(set(gaps[mode]) & set(record.get(mode,[]))) for mode in ('read','write')}
-            if any(shared.values()):
-                candidates.append({'id':identity,'implementation':record['implementation'],**shared})
-        candidates.sort(key=lambda item:-(len(item['read'])+len(item['write'])))
-        return {'coverage_gaps':gaps,'possible_module_owners':candidates[:4],
-            'repair_target':'design_metadata',
-            'instruction':'Check actual direct effects and called modules against the source. Add only real callee links '
-                'or source-backed effects using patch_capabilities. Candidates are hints, not proof of reuse. '
-                'Do not modify correct code or rerun passing tests merely to fix a design declaration.'}
+        obligations = {**self.accepted_obligations, self.rid: self.task['database_design']['obligation']}
+        mismatches = obligation_mismatches(self.graph, obligations)
+        extra_owners = {}
+        for rid, effects in mismatches.items():
+            extra = {mode: set(delta['extra']) for mode, delta in effects.items()}
+            owners = {}
+            for identity, record in closure(self.graph, roots(self.graph, rid)).items():
+                direct_extra = {mode: sorted(fields.intersection(record.get('direct_' + mode, [])))
+                    for mode, fields in extra.items()}
+                if any(direct_extra.values()):
+                    owners[identity] = direct_extra
+            if owners:
+                extra_owners[rid] = owners
+        return {'obligation_mismatches':mismatches, 'extra_effect_owners':extra_owners,
+            'instruction':'Cover missing effects with real code and callee links. Remove extra effects from both '
+                'the proposed implementation and its metadata, or use a narrower capability. Preserve earlier '
+                'requirements when editing shared owners. If the reviewed DB plan cannot express the behavior, '
+                'call report_blocker with evidence to skip the requirement.'}
 
     def discard_draft(self, ids):
         if set(ids) & self.initial_ids:
@@ -385,7 +359,7 @@ class BackendBuildAgent(BaseAgent):
         cache_id = hashlib.sha256((query + ':' + str(self.revision)).encode()).hexdigest()[:12]
         if cache_id in self.retrieval_cache:
             return {'cached':True,'cache_id':cache_id,'context_reference':'Earlier search_capabilities result with this cache_id in the retained conversation'}
-        result = self.retriever.retrieve(query, self.task['obligation'], self.accepted_graph)
+        result = self.retriever.retrieve(query, self.task['database_design']['obligation'], self.accepted_graph)
         self.retrieval_cache[cache_id] = result
         return {'cache_id':cache_id, **result}
 
@@ -407,6 +381,9 @@ class BackendBuildAgent(BaseAgent):
                 'example_arguments':{'patches':[{'id':issue['id'],'changes':{
                     'name':'actualCallableName','description':'Source-backed responsibility'}} for issue in issues]},
                 'next_action':'Use patch_capabilities to correct all listed items in one batch, then begin_implementation. Do not redesign or inspect unrelated files.'}
+        feedback = self.design_feedback()
+        if feedback['obligation_mismatches']:
+            return {'status':'DESIGN_CORRECTION_NEEDED', **feedback}
         self.phase = 'implementation'
         owners = [record['implementation'] for record in closure(self.graph, roots(self.graph,self.rid)).values()]
         self.files.files.update(owners)
@@ -422,7 +399,7 @@ class BackendBuildAgent(BaseAgent):
                 'context_reference':'Initial landing_files or earlier read_file; read only if content is missing/changed.'}
         return {'phase':self.phase,'design_completed':True,
             'design_reference':'Earlier saved upsert/patch calls in this conversation; get_capabilities for a named missing contract.',
-            'design_feedback':self.design_feedback(),'implementation_targets':targets,
+            'implementation_targets':targets,
             'next_action':'Implement actual API/modules, then finish_requirement to compile and publish. Do not write tests.'}
 
     def require_dependency(self, name, version, reason):
@@ -440,7 +417,7 @@ class BackendBuildAgent(BaseAgent):
         return {'dependency':name,'version':version,'note':'Host installs dependencies before the next real acceptance check'}
 
     def skip_backend(self, reason):
-        if not reason.strip() or any(self.task['obligation'].get(mode,[]) for mode in ('read','write')):
+        if not reason.strip() or any(self.task['database_design']['obligation'].get(mode,[]) for mode in ('read','write')):
             raise ValueError('Cannot skip nonempty DB behavior; supply a source-based backend-free reason')
         if self.changed_capabilities:
             raise ValueError('Proposed capability changes must be implemented, not published by skipping')
@@ -466,38 +443,7 @@ class BackendBuildAgent(BaseAgent):
         if not reason.strip() or not evidence:
             raise ValueError('Report the concrete unresolved gap and observed evidence, not a generic inability to continue')
         self.blocker = {'reason':reason,'evidence':evidence}
-        return {'status':'BLOCKED','blocker':self.blocker}
-
-    def upsert_database_entity(self, **arguments):
-        result = self.database_editor.upsert_entity(**arguments)
-        name = arguments['name']
-        if not result.get('unchanged'):
-            self.database_dirty = True
-            self.database_revision += 1
-            self.revision += 1
-            self.completed = None
-            self.task.get('provided_schema',{}).pop(name,None)
-        for kind in ('tables','seeds'):
-            path = f'backend/src/db/{kind}/{name}.sql'
-            self.files.files.add(path)
-            self.files.available_paths.add(path)
-        from infrastructure.utils.files import save_json
-        save_json(self.files.output/'.arc/db_schema.json',self.schema)
-        return {**result,'next_action':'Implement the chosen DDL, migration/initialization and source-backed startup values with edit_file; then sync_database/compile.'}
-
-    def read_startup_data(self):
-        from infrastructure.utils.files import read_artifact
-        return {'data':read_artifact(self.files.output/'.arc','requirements.json').get('data',[]),
-            'instruction':'Use actual SEED facts. Scenario-created records are not automatic production presets.'}
-
-    def sync_database(self):
-        from infrastructure.pipeline.database_build import synchronize_loaders
-        synchronize_loaders(self.files.output/'.arc',self.schema)
-        self.database_dirty = False
-        return {'status':'SYNCHRONIZED','entities':list(self.schema['entities']),
-            'table_files_to_implement':[f'backend/src/db/tables/{name}.sql' for name in self.schema['entities']
-                if not (self.files.output/f'backend/src/db/tables/{name}.sql').is_file()],
-            'instruction':'Only metadata/loader names were synchronized. Actual SQL, migrations and business behavior remain agent-owned.'}
+        return {'status':'SKIPPED','blocker':self.blocker}
 
     def _failed(self, feedback):
         self.last_feedback = compact_feedback(feedback)
@@ -537,7 +483,7 @@ class BackendBuildAgent(BaseAgent):
 
     def _observation_state(self):
         return (self.acceptance_fingerprint() if self.acceptance_fingerprint else self.code_revision,
-            self.require_build,self.database_revision)
+            self.require_build)
 
     def check_compilation(self):
         if self.phase != 'implementation':
@@ -565,6 +511,14 @@ class BackendBuildAgent(BaseAgent):
             self.compilation_ok = False
             result = self._failed(getattr(error,'feedback',{'error':str(error)}))
         self.budget.test_iterations += 1
+        if self.compilation_ok and self.record_compiled:
+            try:
+                feedback = self.validate_implementation()
+            except (ValueError, RuntimeError):
+                pass  # A compilation with an invalid graph is not a recovery point.
+            else:
+                if not feedback['obligation_mismatches']:
+                    self.record_compiled(checks, self.budget.test_iterations, deepcopy(self.graph))
         self.last_check_state = self._observation_state()
         self.last_compile_result = result
         if not self.compilation_ok and self.budget.test_iterations >= self.budget.max_test_iterations:
@@ -572,23 +526,26 @@ class BackendBuildAgent(BaseAgent):
         result['budget'] = self.budget.state()
         return self.verification_feedback(result)
 
+    def validate_implementation(self):
+        refresh_graph(self.graph,self.schema)
+        associated = [key for ids in self.graph['requirements'].values() for key in ids]
+        associated += [key for ids in self.graph['requirement_modules'].values() for key in ids]
+        unattached = self.changed_capabilities - closure(self.graph,associated).keys()
+        if unattached:
+            raise ValueError(f'Connect or discard unattached capabilities: {sorted(unattached)}')
+        for identity,record in closure(self.graph,roots(self.graph,self.rid)).items():
+            if not self.files.path(record['implementation']).is_file():
+                raise ValueError(f'{identity}: implement {record["implementation"]}')
+        return self.design_feedback()
+
     def finish(self):
         self.completed = None
         if self.phase != 'implementation':
             return {'status':'IMPLEMENTATION_REQUIRED','next_action':'Follow design -> begin_implementation -> actual code -> compilation.'}
         try:
-            refresh_graph(self.graph,self.schema)
-            associated = [key for ids in self.graph['requirements'].values() for key in ids]
-            associated += [key for ids in self.graph['requirement_modules'].values() for key in ids]
-            unattached = self.changed_capabilities - closure(self.graph,associated).keys()
-            if unattached:
-                return self._failed({'unattached_capabilities':sorted(unattached),'instruction':'Connect real capabilities or discard unneeded drafts.'})
-            gaps = coverage(self.graph,self.rid,self.task['obligation'])
-            if any(gaps.values()):
-                return self._failed(self.design_feedback())
-            for identity,record in closure(self.graph,roots(self.graph,self.rid)).items():
-                if not self.files.path(record['implementation']).is_file():
-                    return self._failed({'error':f'{identity}: implement {record["implementation"]}'})
+            feedback = self.validate_implementation()
+            if feedback['obligation_mismatches']:
+                return self._failed(feedback)
         except (ValueError,RuntimeError) as error:
             return self._failed({'error':str(error)})
         result = self.check_compilation()
@@ -598,7 +555,9 @@ class BackendBuildAgent(BaseAgent):
         return self.verification_feedback(self.completed)
 
     def _exhausted(self, reason):
-        error = AgentLoopExhausted(f'Backend {self.rid}: {reason}; node draft and logs retain diagnostics')
+        error_type = (RequirementSkipped if self.blocker else
+            VerificationBudgetExhausted if self.stop_reason else AgentLoopExhausted)
+        error = error_type(f'Backend {self.rid}: {reason}; node draft and logs retain diagnostics')
         error.turns = self.budget.calls
         error.feedback = {'last_failure':self.last_feedback,'budget':self.budget.state(),'blocker':self.blocker}
         return error

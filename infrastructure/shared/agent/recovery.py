@@ -29,6 +29,10 @@ class VerificationBudgetExhausted(AgentLoopExhausted):
     """The task used its verification retries without passing acceptance."""
 
 
+class RequirementSkipped(AgentLoopExhausted):
+    """A requirement cannot be implemented against the published inputs."""
+
+
 class TaskRecovery:
     def __init__(self, output, extra_paths):
         self.output = output
@@ -36,8 +40,9 @@ class TaskRecovery:
         self.best_runnable = None
         self.best_score = None
         self.evidence = None
+        self.metadata = None
 
-    def record_runnable(self, checks, iteration):
+    def record_runnable(self, checks, iteration, metadata=None):
         """Keep the source state with the strongest browser test result."""
         e2e = {key: checks["e2e"].get(key, 0) for key in ("passed", "failed", "skipped", "flaky")}
         total = sum(e2e.values())
@@ -47,6 +52,7 @@ class TaskRecovery:
             return
         self.best_runnable = _snapshot(self.output, self.extra_paths)
         self.best_score = score
+        self.metadata = metadata
         self.evidence = {
             "iteration": iteration,
             "typecheck": "GREEN",
@@ -54,6 +60,14 @@ class TaskRecovery:
         }
         if "build" in checks:
             self.evidence["build"] = "GREEN"
+
+    def record_compiled(self, checks, iteration, metadata):
+        """Keep the latest backend checkpoint whose compile and startup checks pass."""
+        self.best_runnable = _snapshot(self.output, self.extra_paths)
+        self.metadata = metadata
+        self.evidence = {"iteration": iteration,
+            **{name: "GREEN" for name in ("typecheck", "build", "database_initialization")
+               if checks.get(name, {}).get("returncode") == 0}}
 
 
 @contextmanager
@@ -77,11 +91,15 @@ def implementation_task(output, entry, console, label, *, extra_paths=()):
                 if path in after:
                     save_bytes(directory / "files" / path, after[path])
             failure = {"status": "FAILED", "task": label, "phase": entry.get("status"),
+                "requirements": entry.get("requirements", []),
                 "error": str(error), "error_type": type(error).__name__, "turns": getattr(error, "turns", 0),
                 "feedback": getattr(error, "feedback", None), "changed_files": sorted(changed),
                 "deleted_files": sorted(changed - after.keys()),
                 "archive": directory.relative_to(output).as_posix()}
-            keep_runnable = isinstance(error, VerificationBudgetExhausted) and recovery.best_runnable is not None
+            skipped = isinstance(error, (RequirementSkipped, VerificationBudgetExhausted))
+            if skipped:
+                failure["disposition"] = "skipped"
+            keep_runnable = skipped and recovery.best_runnable is not None
             restored = recovery.best_runnable if keep_runnable else before
             restored_paths = sorted(path for path in restored.keys() | after.keys()
                 if restored.get(path) != after.get(path))
@@ -98,7 +116,10 @@ def implementation_task(output, entry, console, label, *, extra_paths=()):
                 else:
                     (output / path).unlink(missing_ok=True)
             entry.update(failure)
-            target = "runnable checkpoint with the highest test pass rate" if keep_runnable else "task baseline"
+            target = "task baseline"
+            if keep_runnable:
+                target = ("runnable checkpoint with the highest test pass rate" if "e2e" in recovery.evidence
+                    else "last verified backend checkpoint")
             console.show(label + " | FAILED; continuing", str(error) + f"\nRestored {target}. Failure archive: " + failure["archive"])
             checkpoint(output, task=label, action=f"Archive failed attempt and restore {target}",
                 status="FAILED", details=failure)

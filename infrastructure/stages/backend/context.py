@@ -3,6 +3,7 @@
 from pathlib import Path
 from infrastructure.stages.backend.evidence import load_evidence, scoped_evidence
 
+from infrastructure.stages.database.obligations.records import check_symbols
 from infrastructure.utils.files import read_artifact
 
 from infrastructure.stages.requirements.tree import RequirementTree
@@ -27,8 +28,29 @@ def load_context(arc_dir: Path, *, validate_seeds=True):
     foundation_path = arc_dir / "backend_foundation.json"
     tree.backend_foundation = read_artifact(arc_dir, foundation_path.name) if foundation_path.is_file() else {"enabled":False}
     schema = read_artifact(arc_dir, "db_schema.json")
-    tree.db_obligations = {}  # Reads/writes are designed by the backend agent, not a database analysis pass.
+    tree.database_designs, tree.database_design_errors = database_design(schema, tree.requirements)
+    tree.db_obligations = {"requirements": {rid: entry["obligation"] for rid, entry in tree.database_designs.items()}}
     return tree, schema
+
+
+def database_design(schema, requirement_ids):
+    support = schema.get("requirement_support")
+    if not isinstance(support, dict):
+        support = {}
+    selected, errors = {}, {}
+    for rid in requirement_ids:
+        entry = support.get(rid, {})
+        obligation = entry.get("obligation") if isinstance(entry, dict) else None
+        if not isinstance(obligation, dict) or not {"read", "write"} <= obligation.keys() or not entry.get("reason"):
+            errors[rid] = f"{rid}: completed database artifacts lack a reviewed persistence decision or obligation"
+            continue
+        try:
+            check_symbols([obligation], schema)
+        except ValueError as error:
+            errors[rid] = f"{rid}: invalid reviewed database obligation: {error}"
+        else:
+            selected[rid] = entry
+    return selected, errors
 
 
 
@@ -84,6 +106,7 @@ def requirement_schema(schema, rid):
     """Source-linked tables and FK parents, without unrelated system table definitions."""
     names = {symbol.split('.', 1)[0] for symbol in schema.get('requirements', {}).get(rid, [])
         if schema['entities'].get(symbol.split('.', 1)[0], {}).get('origin') not in {'backend_platform', 'reference_target'}}
+    names.update(schema.get("requirement_support", {}).get(rid, {}).get("entities", []))
     pending = list(names)
     while pending:
         for field in schema['entities'].get(pending.pop(), {}).get('fields', {}).values():

@@ -48,8 +48,10 @@ def verify_frontend(arc_dir, tree, backend, ui, console, report, *, checks=None,
     checks = checks if checks is not None else E2EChecks(output)
     ui_checks = FrontendChecks(output)
     console.show("Final frontend verification", "Run requirement acceptance suites, UI regression, backend checks and builds against current sources.")
-    files = source_tests.specs if source_tests is not None else [test_path(rid) for rid in tree.leaves
-        if (output / test_path(rid)).is_file()]
+    skipped = {rid for rid, entry in report['requirements'].items() if entry.get('disposition') == 'skipped'}
+    files = (source_tests.selected(rid for rid in tree.leaves if rid not in skipped)
+        if source_tests is not None else [test_path(rid) for rid in tree.leaves
+            if rid not in skipped and (output / test_path(rid)).is_file()])
     ui_files = [] if ui.get("outline") else [ui_test_path(pid) for pid in ui["pages"] if (output / ui_test_path(pid)).is_file()]
     api_checks = BackendChecks(output)
     verification = final_checks(console,
@@ -65,6 +67,9 @@ def verify_frontend(arc_dir, tree, backend, ui, console, report, *, checks=None,
     executed = verification.get('e2e', {}).get('result') or {}
     report['navigation_evidence'] = navigation_evidence(ui,executed)
     coverage = source_tests.coverage(executed) if source_tests is not None else source_coverage(tree, raw, report, output, test_path, executed)
+    if skipped and source_tests is not None:
+        coverage['skipped_requirements'] = sorted(skipped)
+        coverage['skipped_test_files'] = sorted(set(source_tests.selected(skipped)) - set(files))
     verification['source_coverage'] = coverage
     failed_requirements = [rid for rid in tree.leaves
         if report['requirements'].get(rid, {}).get('status') not in {'GREEN', 'NO_UI'}]

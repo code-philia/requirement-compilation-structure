@@ -21,7 +21,7 @@ Choose ONE coherent canonical credential/session model, including source ER user
 appropriate. Include the chosen auth persistence in the final schema. Do not retain a duplicate
 credential store just to satisfy the starter template. Model roles, profiles and memberships
 from source evidence. Business foreign keys must target the chosen canonical identity model.
-DATABASE IMPLEMENTATION: SQL and the starter backend/src/auth/runtime.ts/bootstrap.ts must agree
+DATABASE IMPLEMENTATION: SQL and the starter backend/src/auth/initialize.ts, bootstrap.ts and runtime.ts must agree
 with that final schema. Adapt bootstrap columns, account IDs, SQL queries and initialization
 ordering together; do not silently initialize an undeclared fallback auth table. Source credentials
 must remain usable, hashed appropriately, with source-required memberships initialized consistently.

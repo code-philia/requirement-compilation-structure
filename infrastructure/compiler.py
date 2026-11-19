@@ -107,8 +107,7 @@ class Compiler:
             result = self.report['stages'].get(owner, {})
             if (owner == 'build_backend' and result.get('status') == 'COMPLETED_WITH_FAILURES'
                     and result.get('usable_artifacts', {}).get('backend_endpoints')):
-                # Preserve independent frontend progress after merging old 05/06.
-                # Backend failures remain in the final report and repair queue.
+                # Preserve independent frontend progress. Backend failures remain in the report.
                 continue
             if result.get('status') in {'FAILED', 'COMPLETED_WITH_FAILURES', 'BLOCKED'}:
                 missing.append('prerequisite stage ' + owner + ' needs repair')
@@ -170,14 +169,19 @@ class Compiler:
                 if function is not build_frontend:
                     continue
                 entries = result.get('requirements', {}) if isinstance(result, dict) else {}
-                outcomes = [entry for entry in entries.values() if isinstance(entry, dict)] if isinstance(entries, dict) else []
-                failed = any(entry.get('status') == 'FAILED' for entry in outcomes)
+                if not isinstance(entries, dict):
+                    continue
+                outcomes = [entry for entry in entries.values() if isinstance(entry, dict)]
+                skipped = {rid: entry for rid, entry in entries.items()
+                    if isinstance(entry, dict) and entry.get('disposition') == 'skipped'}
+                failed = any(entry.get('status') == 'FAILED' and entry.get('disposition') != 'skipped'
+                    for entry in outcomes)
                 progressed = any(entry.get('status') == 'GREEN' for entry in outcomes)
                 if failed and progressed:
                     previous = dict(self.report['stages'][name])
                     show_panel('Incremental recovery | ' + name,
                         'Retry unresolved requirements once using new shared implementations and saved failure feedback. Accepted checkpoints are reused.')
-                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
+                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause, skipped=skipped)
                     self.artifacts[artifact] = result
                     self.report['stages'][name]['recovery_attempts'] = [previous]
                     save_json(self.arc_dir / 'compilation.json', self.report)
@@ -185,15 +189,6 @@ class Compiler:
             incomplete = [name for name, result in self.report["stages"].items()
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED"}]
             self.report['attempted_all_stages'] = len(self.report['stages']) == len(passes)
-            queue = [{'stage': name, 'status': self.report['stages'][name]['status'],
-                'error': self.report['stages'][name].get('error'),
-                'missing_prerequisites': self.report['stages'][name].get('missing_prerequisites', []),
-                'failures': self.report['stages'][name].get('failures', []),
-                'verification': self.report['stages'][name].get('verification', {}),
-                'resume': '--stage ' + name} for name in incomplete]
-            save_json(self.arc_dir / 'repair_queue.json', {'pending': queue,
-                'instruction': 'Repair prerequisites before blocked stages; reuse accepted requirement checkpoints. Never waive source acceptance.'})
-            self.report['repair_queue'] = '.arc/repair_queue.json'
             self.report["status"] = "COMPLETED_WITH_FAILURES" if incomplete else "GREEN"
             save_json(self.arc_dir / "compilation.json", self.report)
             show_panel("[DONE] Requirement compilation | " + self.report["status"],

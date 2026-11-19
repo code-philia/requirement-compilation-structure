@@ -7,7 +7,7 @@ import os
 import re
 
 from infrastructure.shared.agent import BaseAgent, AgentTool, AgentLoopExhausted
-from infrastructure.shared.agent.recovery import VerificationBudgetExhausted
+from infrastructure.shared.agent.recovery import RequirementSkipped, VerificationBudgetExhausted
 from infrastructure.shared.agent.feedback import compact_feedback, failure_signature
 from infrastructure.shared.agent.files import editable_application_path
 from infrastructure.shared.agent.native_files import native_file_definition, execute_native_file
@@ -48,15 +48,21 @@ EVIDENCE AND REAL INTEGRATION
 Source descriptions, scenarios, ancestor rules, UI states and screenshot analysis are
 authority. Preserve explicit names, labels, roles and source routes; unspecified details
 are your choice. Screenshots illustrate appearance, not runtime rows or preset data.
-Backend APIs and database are already implemented. get_backend_apis batches exact
-contracts for selected IDs before wiring requests. Inspect actual handlers only for a
-named missing fact. Derive authentication/registration, user types, permissions and
+Follow task.database_design.reason for persistent, derived, external and UI-only
+state. Wire the leaf to task.related_backend_contracts using their real HTTP shape
+and implementation paths. Use get_backend_apis for other existing shared endpoint
+contracts when necessary. The read/write obligation describes server persistence;
+it is not an HTTP payload or permission to access the database. Inspect actual
+handlers only for a named missing fact. Never add an independent storage scheme
+for a value the database plan assigns to the server or an external source. Derive authentication/registration, user types, permissions and
 workflow behavior from the actual contracts and source. When template_auth.enabled, its provided
 editable login/session reference is available; adapt its pages, routes and session interfaces to the
 source and actual backend. It is not a fixed contract. Otherwise inspect actual auth URLs/session
 bodies; do not assume an unavailable generic identity platform.
-Do not modify backend, schema, DDL or startup seeds. If backend behavior is missing or
-contradicts source, report a precise upstream blocker with endpoint/source evidence.
+Treat the database and backend artifacts as completed and read-only. If a required
+behavior is unavailable in the actual endpoints, call report_blocker with the exact
+requirement and endpoint/source evidence. This skips the requirement and restores its
+best available checkpoint. Continue other requirements with the published inputs.
 Never simulate success, store domain truth in localStorage, mock requests, hardcode fixture
 identities, recognize test data, or preload When/Then results into page/test state.
 
@@ -172,7 +178,7 @@ class FrontendBuildAgent(BaseAgent):
                 {'type':'object','properties':{'ids':STRINGS},'required':['ids'],'additionalProperties':False},self.get_backend_apis),
             AgentTool('retrieve_schema','Read only named fixture tables missing from supplied schema.',
                 {'type':'object','properties':{'names':STRINGS},'required':['names'],'additionalProperties':False},self.retrieve_schema),
-            AgentTool('report_blocker','Report a precise evidenced upstream/environment/source blocker; ends only this leaf attempt.',
+            AgentTool('report_blocker','Record evidence, skip this requirement, and restore its best runnable checkpoint or baseline.',
                 {'type':'object','properties':{'reason':{'type':'string'},'evidence':STRINGS},
                     'required':['reason','evidence'],'additionalProperties':False},self.report_blocker)]
         for schema in self.files.schemas():
@@ -304,7 +310,7 @@ class FrontendBuildAgent(BaseAgent):
         if not reason.strip() or not evidence:
             raise ValueError('Supply a precise blocker with observed source/endpoint/error evidence')
         self.blocker = {'reason':reason,'evidence':evidence}
-        return {'status':'BLOCKED','blocker':self.blocker}
+        return {'status':'SKIPPED','blocker':self.blocker}
 
     def skip_frontend(self, reason, source_refs):
         if not reason.strip() or not source_refs:
@@ -390,7 +396,7 @@ class FrontendBuildAgent(BaseAgent):
         return result
 
     def exhausted(self, reason):
-        error_type = (VerificationBudgetExhausted
+        error_type = (RequirementSkipped if self.blocker else VerificationBudgetExhausted
             if self.stop_reason and self.test_iterations >= self.max_test_iterations else AgentLoopExhausted)
         error = error_type('Frontend '+self.rid+': '+reason)
         error.turns = self.calls

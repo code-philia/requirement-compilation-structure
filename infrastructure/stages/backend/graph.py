@@ -28,7 +28,7 @@ def closure(graph, identities):
 
 
 def refresh_graph(graph, schema):
-    """Resolve actual symbols/edges and derive inclusive effects without exact-write gates."""
+    """Resolve actual symbols/edges and derive inclusive effects for obligation checks."""
     if set(graph['apis']) & set(graph['modules']):
         raise ValueError('API and module IDs must be distinct')
     records = {**graph['apis'], **graph['modules']}
@@ -80,9 +80,21 @@ def refresh_graph(graph, schema):
 
 def coverage(graph, rid, required):
     records = closure(graph, roots(graph, rid)).values()
-    records = list(records)
-    return {mode: sorted(set(required.get(mode, [])) - {field for record in records for field in record.get(mode, [])})
-        for mode in ('read', 'write')}
+    differences = {}
+    for mode in ('read', 'write'):
+        expected = set(required[mode])
+        actual = {field for record in records for field in record.get('direct_' + mode, [])}
+        differences[mode] = {'missing': sorted(expected - actual), 'extra': sorted(actual - expected)}
+    return differences
+
+
+def obligation_mismatches(graph, obligations):
+    mismatches = {}
+    for rid, required in obligations.items():
+        effects = coverage(graph, rid, required)
+        if any(delta['missing'] or delta['extra'] for delta in effects.values()):
+            mismatches[rid] = effects
+    return mismatches
 
 
 def publish_graph(arc_dir, graph):

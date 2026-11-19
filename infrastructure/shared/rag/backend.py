@@ -29,11 +29,12 @@ class BackendRetriever:
                 shared = {mode: sorted(wanted[mode] & set(record.get(mode, []))) for mode in wanted}
                 count = sum(map(len, shared.values()))
                 if count:
-                    extra_writes = sorted(set(record.get('write', [])) - wanted['write'])
+                    extra = {mode: sorted(set(record.get(mode, [])) - wanted[mode]) for mode in wanted}
                     effects.append({'symbol': key, 'coverage': round(count / denominator, 4),
                         'shared_read': shared['read'], 'shared_write': shared['write'],
-                        'extra_write': extra_writes, 'covers_required': count == denominator})
-            effects.sort(key=lambda item: (-item['coverage'], len(item['extra_write']), item['symbol']))
+                        'extra_read': extra['read'], 'extra_write': extra['write'],
+                        'covers_required': count == denominator})
+            effects.sort(key=lambda item: (-item['coverage'], len(item['extra_write']), len(item['extra_read']), item['symbol']))
             selected = list(dict.fromkeys([match['symbol'] for match in effects[:top_k]] + [match['symbol'] for match in lexical]))
             result[kind] = {key: self.summary(records[key]) for key in selected}
             result['matches'][kind] = {'bm25': lexical, 'obligation': effects[:top_k]}

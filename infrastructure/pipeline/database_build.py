@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 
+from infrastructure.pipeline.database_design import REVIEW_FIELDS, save_review, sync_requirement_support, build_er_schema
 from infrastructure.shared.agent import AgentTool, AgentLoopExhausted
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.agent.feedback import CheckFailure
@@ -211,6 +212,15 @@ class DatabaseBuildAgent(DatabaseFileAgent):
                         self._turn_progress = True
                         return _handler(**arguments)
                     tools.append(AgentTool(tool.name, tool.description, tool.parameters, revise))
+        if self.inserts and self.design_repair_allowed:
+            tools.extend([
+                AgentTool('read_database_review', 'Read the persistence decisions and effects of affected requirement IDs, or list IDs with [].',
+                    {'type':'object','properties':{'ids':REVIEW_FIELDS['rows'] | {'description':'Requirement IDs'}},
+                        'required':['ids'],'additionalProperties':False}, self.read_database_review),
+                AgentTool('revise_database_review', 'Update a reviewed requirement when a SQL repair changes its persistence decisions or effects.',
+                    {'type':'object','properties':REVIEW_FIELDS,'required':list(REVIEW_FIELDS),'additionalProperties':False},
+                    self.revise_database_review),
+            ])
         if not self.correction:
             tools.extend([
                 AgentTool('next_schema_batch', 'Get the next dependency-ordered schema batch; implement it before requesting the next.',
@@ -301,6 +311,18 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         self._turn_progress = not bool(result.get('unchanged')) or self._turn_progress
         return {**result, 'next_action': 'Update matching DDL/INSERTs before finish_implementation.'}
 
+    def read_database_review(self, ids):
+        reviews = self.inserts.document['requirement_reviews']
+        return {'reviews': {rid: reviews[rid] for rid in ids if rid in reviews}} if ids else {'ids': list(reviews)}
+
+    def revise_database_review(self, requirement_id, **review):
+        if requirement_id not in self.inserts.document['requirement_reviews']:
+            raise ValueError('Use a requirement ID from read_database_review')
+        save_review(self.inserts, requirement_id, **review)
+        self.accepted = None
+        self._turn_progress = True
+        return {'updated': requirement_id}
+
     def next_schema_batch(self):
         if self.batch_index >= len(self.batches):
             return {'status': 'ALL_BATCHES_SUPPLIED', 'next_action': 'read_root_data'}
@@ -338,7 +360,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
             self.design_repair_allowed = True
             result['design_repair'] = ('If the diagnosis warrants changing the reviewed design, '
                 'use upsert_entity or the insertion IR tools next, then regenerate matching SQL. '
-                'Preserve all source prerequisites.')
+                'Use read_database_review and revise_database_review if a repair changes affected requirements. Preserve all source prerequisites.')
         return result
 
     def check_database(self):
@@ -352,6 +374,8 @@ class DatabaseBuildAgent(DatabaseFileAgent):
                 for path in (self.arc_dir.parent / 'backend/src/db/seeds').glob('*.sql')):
             raise ValueError('Root data declares startup rows; implement their INSERT SQL before finishing')
         assertions = self.inserts.validate() if self.inserts else []
+        if self.inserts:
+            sync_requirement_support(self.schema, self.inserts)
         synchronize_loaders(self.arc_dir, self.schema)
         result = DatabaseChecks(self.arc_dir.parent, self.schema, validation_data=assertions).run()
         save_json(self.arc_dir / 'db_checks.json',
@@ -380,6 +404,9 @@ def implement_database(arc_dir, pause=False, max_turns=60, *, frozen_schema=Fals
         result = agent.run({'task': 'Implement schema batches, then the reviewed insertion IR.' if frozen_schema else 'Implement schema batches, then original root data.', 'template_auth':agent.authentication,
             'schema_inventory': {name: list(entity['fields']) for name, entity in schema['entities'].items()},
             'schema_batches': agent.batches}, max_turns=max_turns, console=console, label='Implement database')
+        if frozen_schema:
+            save_json(arc_dir / 'db_schema.json', schema)
+            save_json(arc_dir / 'db_requirement_support.json', schema['requirement_support'])
         report = {'status': 'GREEN', 'entities': len(schema['entities']), 'turns': result['turns']}
     except Exception as error:
         report = {'status': 'FAILED', 'error': str(error)}
@@ -391,9 +418,9 @@ def implement_database(arc_dir, pause=False, max_turns=60, *, frozen_schema=Fals
 
 def build_database(input_dir, arc_dir, pause=False):
     """One public stage: global design, SQL/seed implementation, final acceptance."""
-    from infrastructure.pipeline.database_design import build_er_schema
-    schema = build_er_schema(input_dir,arc_dir,pause=pause)
-    implemented = implement_database(arc_dir,pause=pause,frozen_schema=True)
+    build_er_schema(input_dir, arc_dir, pause=pause)
+    implemented = implement_database(arc_dir, pause=pause, frozen_schema=True)
+    schema = read_artifact(arc_dir, 'db_schema.json')
     report = {**implemented,'mode':'schema_and_insert_ir_then_implementation',
         'insert_ir':'db_insert_ir.json',
         'requirements_considered':len(schema['requirement_support']),

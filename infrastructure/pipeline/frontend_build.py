@@ -7,13 +7,13 @@ import json
 from infrastructure.shared.agent.files import editable_application_path
 from infrastructure.shared.agent.feedback import CheckFailure
 from infrastructure.shared.agent.incremental import RequirementCheckpoints
-from infrastructure.shared.agent.recovery import implementation_task
+from infrastructure.shared.agent.recovery import RequirementSkipped, implementation_task
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.shared.project.preparation import prepare_with_recovery
 from infrastructure.shared.rag.bm25 import rank
-from infrastructure.stages.backend.context import requirement_schema
+from infrastructure.stages.backend.context import database_design, requirement_schema
 from infrastructure.stages.frontend.arco import arco_references, stack_context, PROVIDER_PATH, validate_component_types
 from infrastructure.stages.frontend.arco_knowledge import retrieve_components, record_retrieval
 from infrastructure.stages.frontend.build_agent import FrontendBuildAgent
@@ -64,12 +64,13 @@ def publish_plan(arc_dir, plan):
     save_json(arc_dir/'frontend_implementation_files.json',locations)
 
 
-def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
+def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *, skipped=None):
     output = arc_dir.parent.resolve()
     _, schema, backend, images, contexts = load_frontend_context(arc_dir,input_dir)
     tree = original_requirements(input_dir)
     raw = read_artifact(arc_dir,'requirements.json')
     order = list(tree.leaves)
+    reviewed_design, design_errors = database_design(schema, order)
     catalog = SourceTests(input_dir,output,order)
     console = DemoConsole(pause)
     runtime = {}
@@ -99,16 +100,27 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v3_supplied_tests','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'version':'native_frontend_v4_database_handoff','source_tests':catalog.fingerprints(rid),'schema':schema,
         'backend':backend,'source_context':contexts[rid],'design':selected_design(plan,rid)})
     references = arco_references()
     if (output/'reference').is_dir():
         references['references/source'] = output/'reference'
     accepted, last_agent = [], None
     dependency_paths = ('frontend/package.json','package-lock.json','npm-shrinkwrap.json','frontend/package-lock.json')
+    integration_specs = catalog.specs
     fixture_paths = [CONFIG,VITE_CONFIG,'frontend/src/components/accessibility.tsx',*catalog.files]
+    skipped = skipped or {}
     for rid in order:
         test_paths = catalog.bindings[rid]
+        if rid in skipped:
+            report['requirements'][rid] = skipped[rid]
+            continue
+        if rid in design_errors:
+            entry = report['requirements'][rid] = {'status':'DESIGNING','requirements':[rid],'test_paths':test_paths}
+            with implementation_task(output,entry,console,'Frontend design/implementation/source acceptance '+rid):
+                raise RequirementSkipped(design_errors[rid])
+            save_json(arc_dir/'frontend_e2e.json',report)
+            continue
         reused = resume.reuse(rid)
         if reused:
             report['requirements'][rid] = reused
@@ -136,7 +148,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
             def acceptance(owner, _current=tuple(current)):
                 ensure_dependencies(owner)
                 catalog.verify()
-                selected = catalog.specs if owner.require_build else list(_current)
+                selected = integration_specs if owner.require_build else list(_current)
                 result = {'typecheck':cached.typecheck(selected)}
                 if result['typecheck']['returncode']:
                     raise CheckFailure('Frontend source/test compilation failed',result)
@@ -168,7 +180,8 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
                 fingerprint=cached.fingerprint,model=TextModel(json_mode=False),max_test_iterations=max_test_iterations,
                 on_phase=publish_phase,
                 persist=lambda value,_path=draft_path:save_json(_path,value))
-            agent.record_runnable = recovery.record_runnable
+            agent.record_runnable = lambda checks, iteration: recovery.record_runnable(
+                checks, iteration, deepcopy(agent.plan))
             holder['agent'] = agent
             query = json.dumps({key:contexts[rid].get(key) for key in ('name','description','steps')},ensure_ascii=False)
             matches = rank(query,{key:json.dumps(item,ensure_ascii=False) for key,item in plan['items'].items()},6)
@@ -179,13 +192,17 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
                 parent = tree.parents.get(parent)
             components = retrieve_components(contexts[rid])
             record_retrieval(arc_dir,STAGE,rid,components)
-            task = {'requirement':contexts[rid], 'source_test_paths':test_paths,'source_test_root':SOURCE_TEST_ROOT,
+            related_apis = backend.get('requirements',{}).get(rid,[])
+            task = {'requirement':contexts[rid], 'database_design':reviewed_design[rid], 'source_test_paths':test_paths,'source_test_root':SOURCE_TEST_ROOT,
                 'source_test_support':[path for path in catalog.files if '/support/' in path],
                 'ancestor_rules':list(reversed(ancestors)),
                 'ui_candidates':{key:plan['items'][key] for key in sorted(related) if key in plan['items']},
                 'backend_inventory':{key:{field:api[field] for field in ('description','signature','implementation') if field in api}
                     for key,api in backend['apis'].items()},
-                'related_api_ids':backend.get('requirements',{}).get(rid,[]),
+                'related_api_ids':related_apis,
+                'related_backend_contracts':{key:{field: api[field] for field in
+                    ('signature','input','output','errors','implementation') if field in api}
+                    for key in related_apis if (api := backend['apis'].get(key)) is not None},
                 'provided_schema':requirement_schema(schema,rid),
                 'schema_inventory':{name:list(entity['fields']) for name,entity in schema['entities'].items()},
                 'frontend_stack':stack_context(),'component_knowledge':components,
@@ -225,10 +242,15 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
                 resume.accept(rid,entry,[*catalog.bindings[rid],*fixture_paths,
                     *[item['implementation_hint'] for item in selected_design(plan,rid).values()
                         if item.get('implementation_hint') and (output/item['implementation_hint']).is_file()]])
+        elif entry.get('rollback', {}).get('target') == 'best_runnable':
+            plan = recovery.metadata
+            publish_plan(arc_dir,plan)
         save_json(arc_dir/'frontend_e2e.json',report)
-    integrated = {'typecheck':cached.typecheck(catalog.specs)}
-    if integrated['typecheck']['returncode']==0 and catalog.specs:
-        integrated['e2e'] = cached.tests(catalog.specs)
+    integration_specs = catalog.selected([rid for rid in order
+        if report['requirements'][rid].get('disposition') != 'skipped'])
+    integrated = {'typecheck':cached.typecheck(integration_specs)}
+    if integrated['typecheck']['returncode']==0 and integration_specs:
+        integrated['e2e'] = cached.tests(integration_specs)
     integrated['build'] = cached.build()
     integration_failed = any(value.get('returncode') for value in integrated.values())
     if integrated.get('e2e'):
@@ -240,12 +262,16 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
         last_agent.plan = deepcopy(plan)
         repair = report['integration_repair'] = {'status':'IMPLEMENTING','requirements':[last_agent.rid]}
         with implementation_task(output,repair,console,'Frontend integration repair in retained context',extra_paths=dependency_paths) as recovery:
-            last_agent.record_runnable = recovery.record_runnable
+            last_agent.record_runnable = lambda checks, iteration: recovery.record_runnable(
+                checks, iteration, deepcopy(last_agent.plan))
             last_agent.repair_integration(integrated,console)
             repair['status'] = 'GREEN'
             plan = last_agent.plan
             publish_plan(arc_dir,plan)
         last_agent.record_runnable = None
+        if repair.get('rollback', {}).get('target') == 'best_runnable':
+            plan = recovery.metadata
+            publish_plan(arc_dir,plan)
     plan['status'] = 'COMPLETED_WITH_FAILURES' if any(entry['status']=='FAILED' for entry in report['requirements'].values()) else 'GREEN'
     publish_plan(arc_dir,plan)
     # Keep the established frontend_e2e report and dashboard acceptance translation.
