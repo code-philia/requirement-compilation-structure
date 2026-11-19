@@ -7,6 +7,7 @@ import os
 import re
 
 from infrastructure.shared.agent import BaseAgent, AgentTool, AgentLoopExhausted
+from infrastructure.shared.agent.recovery import VerificationBudgetExhausted
 from infrastructure.shared.agent.feedback import compact_feedback, failure_signature
 from infrastructure.shared.agent.files import editable_application_path
 from infrastructure.shared.agent.native_files import native_file_definition, execute_native_file
@@ -142,6 +143,7 @@ class FrontendBuildAgent(BaseAgent):
         self.last_check_state, self.last_test_result, self.last_feedback = None, None, None
         self.failure_counts, self.read_observations, self.contract_observations = {}, set(), {}
         self.stop_reason = None
+        self.record_runnable = None
 
     def budget(self):
         return {'model_calls':self.calls,'read_batches':self.read_batches,
@@ -388,7 +390,9 @@ class FrontendBuildAgent(BaseAgent):
         return result
 
     def exhausted(self, reason):
-        error = AgentLoopExhausted('Frontend '+self.rid+': '+reason)
+        error_type = (VerificationBudgetExhausted
+            if self.stop_reason and self.test_iterations >= self.max_test_iterations else AgentLoopExhausted)
+        error = error_type('Frontend '+self.rid+': '+reason)
         error.turns = self.calls
         error.feedback = {'budget':self.budget(),'last_failure':self.last_feedback,'blocker':self.blocker}
         return error

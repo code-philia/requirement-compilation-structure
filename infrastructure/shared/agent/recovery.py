@@ -1,9 +1,11 @@
 """Isolate failed implementation tasks and complete independent final checks."""
 
 from contextlib import contextmanager
+from fractions import Fraction
 import re
 from uuid import uuid4
 
+from infrastructure.shared.agent.agent import AgentLoopExhausted
 from infrastructure.shared.agent.files import EXCLUDED
 from infrastructure.utils.files import save_bytes, save_json
 from infrastructure.shared.project.git import checkpoint
@@ -23,17 +25,49 @@ def _snapshot(output, extra_paths=()):
     return {path: (output / path).read_bytes() for path in paths}
 
 
+class VerificationBudgetExhausted(AgentLoopExhausted):
+    """The task used its verification retries without passing acceptance."""
+
+
+class TaskRecovery:
+    def __init__(self, output, extra_paths):
+        self.output = output
+        self.extra_paths = extra_paths
+        self.best_runnable = None
+        self.best_score = None
+        self.evidence = None
+
+    def record_runnable(self, checks, iteration):
+        """Keep the source state with the strongest browser test result."""
+        e2e = {key: checks["e2e"].get(key, 0) for key in ("passed", "failed", "skipped", "flaky")}
+        total = sum(e2e.values())
+        pass_rate = Fraction(e2e["passed"], total) if total else Fraction(0)
+        score = (pass_rate, e2e["passed"], -e2e["failed"], -e2e["skipped"], -e2e["flaky"])
+        if self.best_score is not None and score < self.best_score:
+            return
+        self.best_runnable = _snapshot(self.output, self.extra_paths)
+        self.best_score = score
+        self.evidence = {
+            "iteration": iteration,
+            "typecheck": "GREEN",
+            "e2e": {**e2e, "total": total, "pass_rate": float(pass_rate)},
+        }
+        if "build" in checks:
+            self.evidence["build"] = "GREEN"
+
+
 @contextmanager
 def implementation_task(output, entry, console, label, *, extra_paths=()):
-    """Archive rejected files, restore the task baseline, and continue on acceptance failure.
+    """Archive the failed attempt and restore a task-local recovery point.
 
     Missing prerequisites are checked before this boundary. Disk errors, interrupts,
     and unexpected compiler exceptions propagate; they are not business failures.
     """
     with task_scope(label, entry.get("requirements"), result=entry):
         before = _snapshot(output, extra_paths)
+        recovery = TaskRecovery(output, extra_paths)
         try:
-            yield
+            yield recovery
         except (ValueError, RuntimeError, TypeError, KeyError, AttributeError, IndexError) as error:
             after = _snapshot(output, extra_paths)
             changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
@@ -47,15 +81,26 @@ def implementation_task(output, entry, console, label, *, extra_paths=()):
                 "feedback": getattr(error, "feedback", None), "changed_files": sorted(changed),
                 "deleted_files": sorted(changed - after.keys()),
                 "archive": directory.relative_to(output).as_posix()}
+            keep_runnable = isinstance(error, VerificationBudgetExhausted) and recovery.best_runnable is not None
+            restored = recovery.best_runnable if keep_runnable else before
+            restored_paths = sorted(path for path in restored.keys() | after.keys()
+                if restored.get(path) != after.get(path))
+            failure["rollback"] = {"target": "best_runnable" if keep_runnable else "task_baseline",
+                "restored_files": restored_paths}
+            if keep_runnable:
+                failure["rollback"]["checkpoint"] = recovery.evidence
+                failure["rollback"]["retained_files"] = sorted(path for path in before.keys() | restored.keys()
+                    if before.get(path) != restored.get(path))
             save_json(directory / "failure.json", failure)
-            for path in sorted(changed):
-                if path in before:
-                    save_bytes(output / path, before[path])
+            for path in restored_paths:
+                if path in restored:
+                    save_bytes(output / path, restored[path])
                 else:
                     (output / path).unlink(missing_ok=True)
             entry.update(failure)
-            console.show(label + " | FAILED; continuing", str(error) + "\nBaseline restored. Failure archive: " + failure["archive"])
-            checkpoint(output, task=label, action="Archive failed attempt and restore task baseline",
+            target = "runnable checkpoint with the highest test pass rate" if keep_runnable else "task baseline"
+            console.show(label + " | FAILED; continuing", str(error) + f"\nRestored {target}. Failure archive: " + failure["archive"])
+            checkpoint(output, task=label, action=f"Archive failed attempt and restore {target}",
                 status="FAILED", details=failure)
         except BaseException as error:
             checkpoint(output, task=label, action="Record interrupted implementation task",

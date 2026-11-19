@@ -121,7 +121,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
             entry['test_path'] = test_paths[0]
         save_json(arc_dir/'frontend_e2e.json',report)
         agent = None
-        with implementation_task(output,entry,console,'Frontend design/implementation/source acceptance '+rid,extra_paths=dependency_paths):
+        with implementation_task(output,entry,console,'Frontend design/implementation/source acceptance '+rid,extra_paths=dependency_paths) as recovery:
             holder = {}
             def writable(path, _holder=holder):
                 owner = _holder['agent']
@@ -142,12 +142,21 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
                     raise CheckFailure('Frontend source/test compilation failed',result)
                 result['e2e'] = cached.tests(selected) if selected else None
                 if selected:
+                    e2e = result['e2e']
+                    browser_observed = e2e.get('passed', 0) > 0 or any(
+                        '# Page snapshot' in context.get('content', '') for context in e2e.get('failure_contexts', []))
+                    if owner.record_runnable and browser_observed and not e2e.get('errors'):
+                        if owner.require_build:
+                            result['build'] = cached.build()
+                        if not result.get('build', {}).get('returncode'):
+                            owner.record_runnable(result, owner.test_iterations)
                     try:
-                        require_stable_acceptance(result['e2e'])
+                        require_stable_acceptance(e2e)
                     except ValueError as error:
                         raise CheckFailure('Supplied source-test acceptance or cumulative regression failed',result) from error
                 if owner.require_build:
-                    result['build'] = cached.build()
+                    if 'build' not in result:
+                        result['build'] = cached.build()
                     if result['build']['returncode']:
                         raise CheckFailure('Final application build failed',result)
                 return result
@@ -159,6 +168,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
                 fingerprint=cached.fingerprint,model=TextModel(json_mode=False),max_test_iterations=max_test_iterations,
                 on_phase=publish_phase,
                 persist=lambda value,_path=draft_path:save_json(_path,value))
+            agent.record_runnable = recovery.record_runnable
             holder['agent'] = agent
             query = json.dumps({key:contexts[rid].get(key) for key in ('name','description','steps')},ensure_ascii=False)
             matches = rank(query,{key:json.dumps(item,ensure_ascii=False) for key,item in plan['items'].items()},6)
@@ -203,6 +213,8 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
             else:
                 entry.update(verification_scope='supplied_source_tests' if test_paths else 'implementation',
                     passed=(entry['checks'].get('e2e') or {}).get('passed',0))
+        if agent is not None:
+            agent.record_runnable = None
         if entry['status'] in {'GREEN','NO_UI'}:
             plan = agent.plan
             publish_plan(arc_dir,plan)
@@ -227,11 +239,13 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None):
     if integration_failed and last_agent is not None:
         last_agent.plan = deepcopy(plan)
         repair = report['integration_repair'] = {'status':'IMPLEMENTING','requirements':[last_agent.rid]}
-        with implementation_task(output,repair,console,'Frontend integration repair in retained context',extra_paths=dependency_paths):
+        with implementation_task(output,repair,console,'Frontend integration repair in retained context',extra_paths=dependency_paths) as recovery:
+            last_agent.record_runnable = recovery.record_runnable
             last_agent.repair_integration(integrated,console)
             repair['status'] = 'GREEN'
             plan = last_agent.plan
             publish_plan(arc_dir,plan)
+        last_agent.record_runnable = None
     plan['status'] = 'COMPLETED_WITH_FAILURES' if any(entry['status']=='FAILED' for entry in report['requirements'].values()) else 'GREEN'
     publish_plan(arc_dir,plan)
     # Keep the established frontend_e2e report and dashboard acceptance translation.
