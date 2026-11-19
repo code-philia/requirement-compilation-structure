@@ -65,6 +65,16 @@ errors, preconditions and implementation locations. The source defines required 
 published backend contracts define HOW to request it. Do not infer HTTP contracts from
 DB fields, obligation symbols, UI labels or API names. Do not invent frontend-only
 response types and assume the server conforms. Parse its real response shape.
+When typed_transport.enabled, JSON business requests use the shared callApi(apiId,
+request) client. It infers request/response types by API ID from transport.generated.ts.
+Put calls and response-to-view mapping in focused frontend/src/api/<feature>.ts
+adapters, reused by pages, dialogs and hooks. Components consume view data/actions;
+do not write a second HTTP response type, cast through unknown/any, duplicate endpoints,
+or use fetch/apiRequest<T> inside business components. In adapters map the exact response
+envelope and distinguish option label, stable ID and submitted value. Model UI types
+independently only after transport conversion. Login/session or non-JSON endpoints
+may use the existing dedicated transport, also through an adapter. In older outputs
+without typed_transport, centralize published API shapes and calls in the adapter.
 The initial related set is a starting selection, not an exhaustive capability boundary.
 For an unmapped action, inspect backend_inventory and batch selected get_backend_apis
 IDs, including shared options/lookups, detail, permissions, workflow and refresh APIs.
@@ -147,6 +157,20 @@ another full redesign. Reads have no new hard budget; report a concrete blocker 
 you cannot resolve a specified gap instead of repeating the same invalid proposal.
 
 NAVIGATION AND ACCESSIBILITY
+Use task.navigation as global navigation evidence and the actual shared runtime registry
+(frontend/src/navigation.ts when supplied). Keep menus, routable pages and page actions
+separate. Only source menu evidence or explicit requirement prose warrants a menu entry;
+never convert the route list, API inventory, screenshots or feature tree into a menu.
+Preserve menu IDs, labels, order and parent/child relationships. A route may be internal
+(editor, details, workflow or frame) and entered only through a page action. Keep
+dialogs/tabs/local actions in their owning page; add a route only for source-required
+addressable pages. For an addressable action reuse routePath with the selected record ID
+or the existing router's equivalent. Keep one shared route/menu owner and reuse it across
+leaves; menus render their own entries, never loop over appRoutes for links.
+When captures are absent, use explicit source prose and extend the shared registry only
+for this requirement. Observed omission is not proof that a required menu is absent.
+Do not seed empty pages or add links before a route has a real implementation. Preserve
+source public entry and shell/frame rules. An internal frame must not mount its own shell.
 Implement the real menu/link/dialog transitions expected by the existing source tests.
 Source-required return destinations, reload and back/forward should work. Dialog-only
 states need actual dialogs, not invented routes. Use actual source names and identities.

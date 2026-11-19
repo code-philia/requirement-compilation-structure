@@ -1,0 +1,37 @@
+import { apiRequest } from '../auth/client';
+import { endpoints } from './transport.generated';
+import type { ApiId, Requests, Responses } from './transport.generated';
+
+type CallArgs<Id extends ApiId> = {} extends Requests[Id] ? [request?: Requests[Id]] : [request: Requests[Id]];
+
+export function callApi<Id extends ApiId>(id: Id, ...args: CallArgs<NoInfer<Id>>): Promise<Responses[Id]> {
+  const endpoint: { method: string; path: string } = endpoints[id];
+  const request = (args[0] ?? {}) as {
+    params?: Record<string, unknown>;
+    query?: Record<string, unknown>;
+    body?: unknown;
+    headers?: Record<string, string | undefined>;
+  };
+  const path = endpoint.path.replace(/:([A-Za-z_][A-Za-z_0-9]*)/g, (_, name: string) => {
+    const value = request.params?.[name];
+    if (typeof value !== 'string' && typeof value !== 'number') {
+      throw new Error(`API ${id}: missing path parameter ${name}`);
+    }
+    return encodeURIComponent(String(value));
+  });
+  const query = new URLSearchParams();
+  for (const [name, value] of Object.entries(request.query ?? {})) {
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (item != null) query.append(name, typeof item === 'object' ? JSON.stringify(item) : String(item));
+    }
+  }
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(request.headers ?? {})) {
+    if (value !== undefined) headers.set(name, value);
+  }
+  const suffix = query.toString();
+  return apiRequest<Responses[Id]>(suffix ? `${path}?${suffix}` : path, {
+    method: endpoint.method, headers,
+    body: request.body === undefined ? undefined : JSON.stringify(request.body),
+  });
+}
