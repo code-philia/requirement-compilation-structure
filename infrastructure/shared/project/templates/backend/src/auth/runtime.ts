@@ -1,8 +1,9 @@
 // Editable authentication reference. Adapt persistence, principal and session behavior to source requirements.
 import type Database from 'better-sqlite3';
 import type { Express, Request, Response, RequestHandler } from 'express';
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { bootstrapAccounts } from './bootstrap.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { verifyPassword } from './password.js';
+export { hashPassword } from './password.js';
 
 const COOKIE = 'app_session';
 const MAX_AGE = 8 * 60 * 60 * 1000;
@@ -13,33 +14,11 @@ export interface AuthContext { user: Principal; csrfToken: string; tokenHash: st
 interface AccountRow { id: string; username: string; display_name: string; password_hash: string; bindings_json: string; enabled: number }
 const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
 
-export function hashPassword(password: string): string {
-  const salt = randomBytes(16);
-  return `scrypt$${salt.toString('hex')}$${scryptSync(password, salt, 64).toString('hex')}`;
-}
-function verifyPassword(password: string, value: string): boolean {
-  const [algorithm, salt, hash, ...extra] = value.split('$');
-  if (algorithm !== 'scrypt' || !/^[a-f0-9]{32}$/i.test(salt ?? '') || !/^[a-f0-9]{128}$/i.test(hash ?? '') || extra.length) return false;
-  return timingSafeEqual(scryptSync(password, Buffer.from(salt, 'hex'), 64), Buffer.from(hash, 'hex'));
-}
 function principal(row: AccountRow): Principal {
   const bindings: unknown[] = JSON.parse(row.bindings_json);
   const roles = bindings.flatMap(binding => typeof binding === 'string' ? [binding] :
     binding && typeof binding === 'object' && 'role' in binding && typeof binding.role === 'string' ? [binding.role] : []);
   return { id: row.id, username: row.username, displayName: row.display_name, roles: [...new Set(roles)], bindings };
-}
-export function initializeAuth(connection: Database.Database): void {
-  // Tables must already be created by the canonical schema loader. No implicit fallback tables.
-  const insert = connection.prepare('INSERT INTO auth_account (id, username, display_name, password_hash, bindings_json, enabled, created_at) VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(username) DO NOTHING');
-  const initial = [...bootstrapAccounts];
-  const username = process.env.AUTH_BOOTSTRAP_USERNAME?.trim();
-  const password = process.env.AUTH_BOOTSTRAP_PASSWORD;
-  if (!initial.length && username && password && username.length<=256 && password.length<=1024)
-    initial.push({id:'auth_'+createHash('sha256').update(username).digest('hex').slice(0,24),username,
-      displayName:username,passwordHash:hashPassword(password),bindings:[]});
-  for (const account of initial)
-    insert.run(account.id, account.username, account.displayName, account.passwordHash, JSON.stringify(account.bindings), Date.now());
-  connection.prepare('DELETE FROM auth_session WHERE expires_at <= ?').run(Date.now());
 }
 function cookieToken(request: Request): string | undefined {
   const pair = (request.headers.cookie ?? '').split(';').map(value => value.trim()).find(value => value.startsWith(COOKIE+'='));

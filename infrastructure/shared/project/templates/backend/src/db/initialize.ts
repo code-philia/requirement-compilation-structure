@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
 import { seedDatabase } from "./seed.js";
-import { initializeAuth } from "../auth/runtime.js";
+import { initializeAuth } from "../auth/initialize.js";
 
 // Step 05 replaces this ordered list with the published SQL filenames.
 export const tableFiles: readonly string[] = ["auth_account.sql", "auth_session.sql"];
