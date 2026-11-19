@@ -12,6 +12,7 @@ from infrastructure.shared.agent.native_files import native_file_definition, exe
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.rag.backend import BackendRetriever
 from infrastructure.stages.backend.graph import refresh_graph, obligation_mismatches, roots, closure
+from infrastructure.stages.backend.transport import SERVER, sync_transport
 from infrastructure.stages.backend.budget import BackendBudget, READ_TOOLS
 
 STRINGS = {'type': 'array', 'items': {'type': 'string'}}
@@ -25,6 +26,9 @@ COMMON = {'description': {'type': 'string'}, 'name': {'type': 'string'},
     'precondition': STRINGS, 'postcondition': STRINGS, 'errors': STRINGS,
     'source_refs': STRINGS}
 REQUIRED = ['description','name','input','output','direct_read','direct_write','callees','implementation']
+API_FIELDS = {'method': {'type':'string'}, 'path': {'type':'string'},
+    'uses_request_session': {'type':'boolean',
+        'description':'True for endpoints behind the shared request session guard. False for public/login endpoints.'}}
 
 RULES = '''Complete ONE leaf requirement in this SAME conversation, in this order:
 1. DESIGN: retrieve/reuse APIs and modules, define I/O, effects, callees and actual files,
@@ -84,10 +88,16 @@ decision for this leaf. Persist only fields in the write obligation; implement d
 external or UI-only values using the agreed approach and do not materialize them as new
 database columns. The union of actual effects declared by associated API/module roots
 and all their callees must equal the read and write obligations independently, even for
-empty arrays. Include guards, session lookups, joins, predicates, implicit mutations and
-shared helpers and implicit HTTP middleware before handlers. Represent persistent
-middleware as a callee for each affected API. Select only the needed columns. Record actual effects; do not remove a
-declaration while keeping the corresponding operation in code.
+empty arrays. Include joins, predicates, implicit mutations and real shared helpers.
+When request_session_read is supplied, classify each API with uses_request_session.
+The compiler automatically counts those shared reads for guarded routes, including
+session restore/logout. Public login does not use the guard: declare its credential
+reads and session writes on the login API itself. Do not add the shared guard as a
+handwritten callee or repeat its reads in the handler. This only covers the common
+request guard; other persistent middleware and action-specific authorization remain
+actual callee effects. If there is no reviewed session plan, continue to declare the
+existing middleware as actual callees. Record actual effects; never alter metadata
+alone to conceal a database operation.
 
 Database schema, DDL, startup data, migrations and initialization are read-only in this
 stage, including after a failed check. Ordinary business DML within the obligation is
@@ -108,7 +118,11 @@ enforcement_entry. authorization_startup_rows supplies the relevant persisted IR
 verify keys match the resolver rather than assuming a table's existence means it has
 grants. Reuse the published shared resolver if implemented; otherwise implement its
 planned entry once and publish it as a reusable module. Include it as a real callee of
-every affected API, with all persistent guard and scope reads in the obligation.
+every affected API, with the actual effects for that action and scope. Split effect
+records by real branch/callee if certain actions alone use hierarchy or other policy
+data, while keeping one authorization entry and one shared policy implementation.
+Consume the trusted principal supplied by the guard; do not parse the Cookie, query
+the session again or clone the resolver to satisfy a leaf's obligation.
 Do not create parallel role-name checks, query an unrelated empty policy table, insert
 grants during requests, or weaken deny/default/scope behavior to fix authorization.
 Trusted session identity and row-scope predicates must agree with the DB handoff.
@@ -120,14 +134,31 @@ check endpoint whose only consumer would be a self-test. Compiler progress/compi
 feedback controls workflow; it is distinct from untrusted application evidence.
 
 IMPLEMENTATION
+For GET/POST/PUT/PATCH/DELETE JSON business APIs with literal paths or named :params,
+use the compiler-owned transport file
+backend/src/api/transport.generated.ts and the supplied backend/src/api/endpoint.ts helper
+when it exists. Register by the actual capability ID using registerEndpoint,
+registerAuthorizedEndpoint, or registerPublicEndpoint at the existing registrar.
+The helper uses the same method/path the frontend calls and supplies a typed send(status, body)
+callback. Use send for every successful JSON response (send(204, null) for no content);
+perform runtime input validation and send real error statuses separately. Do not cast
+around the generated types or independently hardcode method/path for these APIs.
+Define input.params/query/body/headers as inline JSON Schemas with required fields.
+For output use {success:{status:200,body:<JSON Schema>}} or an inline response body schema.
+Include the actual envelope, nested fields, IDs and nullability. If implementation changes
+the wire format, patch the capability and align code before finishing; the compiler
+refreshes both generated copies from that definition. This is executable handoff, not
+a separate design gate. Use existing route/transport mechanics for non-JSON responses
+or complex Express patterns and document the actual protocol for the frontend.
 Register APIs in task.registry via registerModuleApis(app,connection), already connected
 by the host. Preserve earlier registrations/callers; don't rewrite host aggregators or
 create duplicate APIs. Use parameterized SQL, exact decimal arithmetic where required,
 trusted authorization and atomic rejection/rollback.
 When template_auth.protected_api.enabled, keep the registry's createProtectedApi entry.
-Use api.get/post/put/patch/delete for login-only routes; handlers receive the trusted
+In existing routes outside the typed transport, use api.get/post/put/patch/delete for
+login-only routes; handlers receive the trusted
 {principal} from session middleware, never request.body user/role/tenant claims.
-For source resource/action permissions use api.authorized(method, path,
+For existing routes outside the typed transport with resource/action permissions use api.authorized(method, path,
 {resource, action, resolve: sharedResolver}, handler). The handler receives {principal,
 scope}; enforce the returned scope in real reads/writes and record ownership checks.
 Implement the sharedResolver against database_design.authorization using the supplied
@@ -210,8 +241,10 @@ class BackendBuildAgent(BaseAgent):
         for kind in ('api','module'):
             fields, required = deepcopy(COMMON), list(REQUIRED)
             if kind == 'api':
-                fields.update(method={'type':'string'},path={'type':'string'})
+                fields.update(API_FIELDS)
                 required += ['method','path']
+                if 'request_session_read' in self.schema:
+                    required.append('uses_request_session')
             def bind_kind(selected):
                 return lambda id, definition: self.upsert(selected,id,definition)
             tools.append(AgentTool('upsert_'+kind,'Define/update real I/O, direct effects, callees and implementation owner; preserve accepted callers.',
@@ -222,7 +255,7 @@ class BackendBuildAgent(BaseAgent):
                 {'type':'object','properties':{'api_ids':STRINGS,'module_ids':STRINGS},'required':['api_ids','module_ids'],'additionalProperties':False},self.associate),
             AgentTool('patch_capabilities','Correct existing designs using only changed fields, e.g. direct_read or callees; no source edit or test rerun needed for metadata alone.',
                 {'type':'object','properties':{'patches':{'type':'array','items':{'type':'object','properties':{
-                    'id':{'type':'string'},'changes':{'type':'object','properties':{**COMMON,'method':{'type':'string'},'path':{'type':'string'}},
+                    'id':{'type':'string'},'changes':{'type':'object','properties':{**COMMON,**API_FIELDS},
                         'additionalProperties':False}},'required':['id','changes'],'additionalProperties':False}}},
                     'required':['patches'],'additionalProperties':False},self.patch_capabilities),
             AgentTool('get_capabilities','Batch selected IDs to read exact contracts and callee closure before reuse; unchanged definitions return retained-context references.',
@@ -287,8 +320,10 @@ class BackendBuildAgent(BaseAgent):
         record['kind'] = kind
         if kind == 'api':
             record['signature'] = {'name':record['name'],'method':record.pop('method'),'path':record.pop('path')}
+            if 'uses_request_session' in record and not isinstance(record['uses_request_session'], bool):
+                raise ValueError('uses_request_session must be boolean')
         previous = {key:value for key,value in self.graph[section].get(id,{}).items()
-            if key not in {'read','write','callers'}}
+            if key not in {'read','write','callers','request_session_read'}}
         if previous == record:
             return {'unchanged':id,'next_action':'Definition is already retained; advance to tests or real implementation instead of resubmitting it.'}
         self.graph[section][id] = record
@@ -325,13 +360,15 @@ class BackendBuildAgent(BaseAgent):
             section = 'apis' if kind == 'api' else 'modules'
             if identity not in self.graph[section]:
                 raise ValueError('Unknown capability: '+identity+'; earlier successful patches remain saved')
-            allowed = set(COMMON) | ({'method','path'} if kind == 'api' else set())
+            allowed = set(COMMON) | (set(API_FIELDS) if kind == 'api' else set())
             if not isinstance(changes,dict) or set(changes)-allowed:
                 raise ValueError('Patch only declared design fields for '+identity)
             record = self.graph[section][identity]
             definition = {key:deepcopy(value) for key,value in record.items() if key in COMMON}
             if kind == 'api':
                 definition.update(method=record['signature']['method'],path=record['signature']['path'])
+                if 'uses_request_session' in record:
+                    definition['uses_request_session'] = record['uses_request_session']
             definition.update(changes)
             self.upsert(kind,identity,definition)
             saved.append(identity)
@@ -344,6 +381,7 @@ class BackendBuildAgent(BaseAgent):
         obligations = {**self.accepted_obligations, self.rid: self.task['database_design']['obligation']}
         mismatches = obligation_mismatches(self.graph, obligations)
         extra_owners = {}
+        extra_session_routes = {}
         for rid, effects in mismatches.items():
             extra = {mode: set(delta['extra']) for mode, delta in effects.items()}
             owners = {}
@@ -352,9 +390,12 @@ class BackendBuildAgent(BaseAgent):
                     for mode, fields in extra.items()}
                 if any(direct_extra.values()):
                     owners[identity] = direct_extra
+                if extra_reads := sorted(extra['read'].intersection(record.get('request_session_read', []))):
+                    extra_session_routes.setdefault(rid, {})[identity] = extra_reads
             if owners:
                 extra_owners[rid] = owners
         return {'obligation_mismatches':mismatches, 'extra_effect_owners':extra_owners,
+            'extra_shared_session_routes':extra_session_routes,
             'instruction':'Cover missing effects with real code and callee links. Remove extra effects from both '
                 'the proposed implementation and its metadata, or use a narrower capability. Preserve earlier '
                 'requirements when editing shared owners. If the reviewed DB plan cannot express the behavior, '
@@ -423,6 +464,7 @@ class BackendBuildAgent(BaseAgent):
         if feedback['obligation_mismatches']:
             return {'status':'DESIGN_CORRECTION_NEEDED', **feedback}
         self.phase = 'implementation'
+        sync_transport(self.files.output, self.graph)
         owners = [record['implementation'] for record in closure(self.graph, roots(self.graph,self.rid)).values()]
         self.files.files.update(owners)
         self.files.preferred_files.update(owners)
@@ -436,6 +478,7 @@ class BackendBuildAgent(BaseAgent):
                 'initial_operation':('append' if target.stat().st_size == 0 else 'replace') if exists else 'create',
                 'context_reference':'Initial landing_files or earlier read_file; read only if content is missing/changed.'}
         return {'phase':self.phase,'design_completed':True,
+            'transport_file': SERVER,
             'design_reference':'Earlier saved upsert/patch calls in this conversation; get_capabilities for a named missing contract.',
             'implementation_targets':targets,
             'next_action':'Implement actual API/modules, then finish_requirement to compile and publish. Do not write tests.'}
@@ -526,6 +569,7 @@ class BackendBuildAgent(BaseAgent):
     def check_compilation(self):
         if self.phase != 'implementation':
             return {'status':'DESIGN_REQUIRED','next_action':'Complete design and begin_implementation first.'}
+        sync_transport(self.files.output, self.graph)
         state = self._observation_state()
         if state == self.last_check_state and self.last_compile_result is not None:
             observed = self.last_compile_result

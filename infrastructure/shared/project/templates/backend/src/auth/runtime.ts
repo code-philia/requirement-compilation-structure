@@ -11,10 +11,11 @@ export interface Principal {
   id: string; username: string; displayName: string; roles: string[]; bindings: unknown[];
 }
 export interface AuthContext { user: Principal; csrfToken: string; tokenHash: string }
-interface AccountRow { id: string; username: string; display_name: string; password_hash: string; bindings_json: string; enabled: number }
+interface PrincipalRow { id: string; username: string; display_name: string; bindings_json: string }
+interface AccountRow extends PrincipalRow { password_hash: string; enabled: number }
 const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
 
-function principal(row: AccountRow): Principal {
+function principal(row: PrincipalRow): Principal {
   const bindings: unknown[] = JSON.parse(row.bindings_json);
   const roles = bindings.flatMap(binding => typeof binding === 'string' ? [binding] :
     binding && typeof binding === 'object' && 'role' in binding && typeof binding.role === 'string' ? [binding.role] : []);
@@ -31,7 +32,8 @@ export function resolveSession(connection: Database.Database, request: Request):
   const session = connection.prepare('SELECT account_id, csrf_token FROM auth_session WHERE token_hash = ? AND expires_at > ?')
     .get(tokenHash(token), Date.now()) as {account_id: string; csrf_token: string} | undefined;
   if (!session) return null;
-  const account = connection.prepare('SELECT * FROM auth_account WHERE id = ? AND enabled = 1').get(session.account_id) as AccountRow | undefined;
+  const account = connection.prepare('SELECT id, username, display_name, bindings_json FROM auth_account WHERE id = ? AND enabled = 1')
+    .get(session.account_id) as PrincipalRow | undefined;
   return account ? {user: principal(account), csrfToken: session.csrf_token, tokenHash: tokenHash(token)} : null;
 }
 function sameOrigin(request: Request): boolean {
@@ -65,7 +67,8 @@ export function registerAuthRoutes(app: Express, connection: Database.Database):
     if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password || username.length>256 || password.length>1024) {
       response.status(400).json({error:'INVALID_CREDENTIALS'}); return;
     }
-    const row = connection.prepare('SELECT * FROM auth_account WHERE username = ?').get(username.trim()) as AccountRow | undefined;
+    const row = connection.prepare('SELECT id, username, display_name, bindings_json, password_hash, enabled FROM auth_account WHERE username = ?')
+      .get(username.trim()) as AccountRow | undefined;
     if (!row || !row.enabled || !verifyPassword(password,row.password_hash)) {
       response.status(401).json({error:'INVALID_CREDENTIALS'}); return;
     }

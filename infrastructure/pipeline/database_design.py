@@ -47,7 +47,8 @@ REVIEW_FIELDS = {
     "requirement_id": {**STRING, "description": "Exact requirement ID."},
     "entities": {**STRINGS, "description": "Canonical tables supporting this requirement, including startup-only tables when relevant."},
     "rows": {**STRINGS, "description": "IR row IDs satisfying startup prerequisites."},
-    "read": {**STRINGS, "description": "All table.field symbols the production backend reads for this requirement, including through other modules."},
+    "uses_request_session": {"type": "boolean", "description": "True if any action uses the shared request session guard, including session restore or logout. False for login-only, anonymous or UI-only behavior."},
+    "read": {**STRINGS, "description": "Canonical reads for handlers and their actual callees: include login, authorization, and business reads. The compiler separately adds the shared request guard reads."},
     "write": {**STRINGS, "description": "All table.field symbols the production backend inserts, updates or deletes for this requirement, including through other modules."},
     "reason": {**STRING, "description": "Feature-level design. State what is persisted (and where), computed, externally supplied, or kept only in UI state, plus how startup prerequisites are met."},
     "assumptions": {**STRINGS, "description": "Values or relationships inferred from evidence. Empty when directly supported."},
@@ -83,13 +84,26 @@ def save_review(inserts, requirement_id, **review):
     inserts.save()
 
 
+def set_request_session_reads(schema, read):
+    effects = normalize_record({"read": read, "write": []})
+    check_symbols([effects], schema)
+    schema["request_session_read"] = effects["read"]
+
+
 def sync_requirement_support(schema, inserts):
+    if "request_session_read" in schema:
+        set_request_session_reads(schema, schema["request_session_read"])
     support = {}
     for rid, review in inserts.document["requirement_reviews"].items():
         obligation = validate_review(schema, rid, review)
-        support[rid] = {"entities": review["entities"], "reason": review["reason"],
+        session_reads = schema.get("request_session_read", []) if review.get("uses_request_session") else []
+        entities = sorted(set(review["entities"]) | {symbol.split(".", 1)[0] for symbol in session_reads})
+        obligation["read"] = sorted(set(obligation["read"]) | set(session_reads))
+        support[rid] = {"entities": entities, "reason": review["reason"],
             "startup_rows": review["rows"], "obligation": obligation,
             "authorization": review.get("authorization", {})}
+        if "uses_request_session" in review:
+            support[rid]["uses_request_session"] = review["uses_request_session"]
     schema["requirement_support"] = support
 
 
@@ -113,9 +127,18 @@ and test prerequisites separately. Determine what must survive requests/reloads
 and what can be derived, externally supplied, or kept in UI state. Record those
 choices in reason so backend and frontend follow the same design. Repair the schema
 and IR as needed. Declare the complete production backend read/write obligation for
-this requirement as exact table.field symbols, including guards, session/role checks,
-FK lookups, predicates, joins, uniqueness checks, HTTP middleware, and effects of
-shared modules. Use consistent persistence decisions and effects for shared behavior.
+this requirement as exact table.field symbols, including credential checks, authorization,
+FK lookups, predicates, joins, uniqueness checks and effects of shared modules.
+At finish_initial_plan record request_session_read ONCE: exact canonical fields read by
+the shared per-request session guard (including session predicates, account validity,
+returned principal and CSRF state). Use [] when it reads no database. Follow the template's
+request_session_read reference when using its unmodified storage/projection, or map to
+the planned canonical schema. Keep login credential verification and session creation,
+business role/organization policy and feature data OUT of this shared baseline.
+For each review set uses_request_session when any action invokes the shared guard.
+The compiler unions the same baseline into every such leaf's obligation; do not infer
+a separate projection for each leaf. Keep any independent handler reads in read even
+if they overlap the baseline. Login-only/API-public/UI-only actions do not inherit it.
 AUTHORIZATION HANDOFF
 Read the current authorization_evidence and the initial authorization catalog/model,
 policy.csv policies and hierarchy. Source p rows express role, resource, action, scope
@@ -133,8 +156,9 @@ If the resolver queries persisted policies, create the actual grants, roles, mem
 and hierarchy IR rows now, with consistent keys and FKs. Do not mark an existing source
 grant as 'configure later'. If the resolver reads immutable source policy instead,
 specify exactly how that evidence reaches runtime; no fallback to an empty policy table.
-Include all runtime guard/session/scope/policy reads in the obligation, but exclude
-startup writes. List supporting IR IDs in authorization.startup_rows and rows.
+Include action-specific scope/policy reads in the review. A shared policy entry may
+branch by action/scope: charge hierarchy reads only where those reads actually run.
+Exclude startup writes. List supporting IR IDs in authorization.startup_rows and rows.
 For public requirements explicitly record required=false with empty mappings/refs/rows.
 Parent context identifies the containing module. Review ALL actions in the current
 node's own text and scenarios; never assume an action belongs to a parent or sibling
@@ -163,8 +187,9 @@ design. Once traversal finishes, call finish_database_plan.
             AgentTool("read_requirement_visuals", "Read extracted screenshot evidence for one requirement when needed to resolve specific prerequisites.",
                 {"type": "object", "properties": {"requirement_id": STRING}, "required": ["requirement_id"],
                     "additionalProperties": False}, self.read_visuals),
-            AgentTool("finish_initial_plan", "Validate the initial ER/root-data design and start the requirement traversal.",
-                empty, self.finish_initial_plan),
+            AgentTool("finish_initial_plan", "Record the shared per-request session reads and start the requirement traversal.",
+                {"type": "object", "properties": {"request_session_read": STRINGS},
+                    "required": ["request_session_read"], "additionalProperties": False}, self.finish_initial_plan),
             AgentTool("record_database_review", "Record the current requirement decision and advance to the next node.",
                 {"type": "object", "properties": REVIEW_FIELDS, "required": list(REVIEW_FIELDS), "additionalProperties": False},
                 self.record_review),
@@ -185,10 +210,12 @@ design. Once traversal finishes, call finish_database_plan.
             "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
             "source_tests": self.tests.get(node["id"], [])}
 
-    def finish_initial_plan(self):
+    def finish_initial_plan(self, request_session_read):
         if not self.initialized:
             self.ensure_complete()
             self.inserts.validate()
+            set_request_session_reads(self.schema, request_session_read)
+            self.persist()
             self.initialized = True
             self.completion_tool_name = "record_database_review"
         return self.current_requirement()
@@ -249,7 +276,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     evidence = compile_evidence(raw, input_dir)
     design_input = {"template_auth": contract(arc_dir.parent), "source_data": raw.get("data", []),
         "authorization": evidence.get("authorization", {}), "processes": evidence.get("processes", {})}
-    signature = source_fingerprint({"version": "schema_insert_ir_v4_authorization_handoff", "evidence": design_input,
+    signature = source_fingerprint({"version": "schema_insert_ir_v5_request_session", "evidence": design_input,
         "requirements": nodes, "test_files": source_tests.files, "er": sources, "visuals": visuals})
     save_json(arc_dir / "backend_evidence.json", evidence)
     schema_path, ir_path = arc_dir / "db_schema.json", arc_dir / "db_insert_ir.json"

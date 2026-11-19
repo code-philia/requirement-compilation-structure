@@ -13,6 +13,7 @@ from infrastructure.shared.rag.backend import BackendRetriever
 from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.stages.backend.build_agent import BackendBuildAgent
 from infrastructure.stages.backend.graph import empty_graph, refresh_graph, publish_graph, roots, closure, obligation_mismatches
+from infrastructure.stages.backend.transport import SERVER
 from infrastructure.stages.backend.context import load_context, requirement_context, requirement_schema
 from infrastructure.stages.backend.implementation_context import source_context, evidence_filename
 from infrastructure.stages.backend.foundation import design_backend_foundation
@@ -33,7 +34,8 @@ def traversal(tree):
 
 def implementation_inputs(graph, schema, rid):
     records = closure(graph, roots(graph,rid))
-    return {'version':'native_joint_backend_v8_protected_api', 'schema':schema['entities'],
+    return {'version':'native_joint_backend_v10_request_session', 'schema':schema['entities'],
+        'request_session_read':schema.get('request_session_read'),
         'database_design':schema['requirement_support'][rid],
         'capabilities':{key:{k:v for k,v in record.items() if k not in {'callers','status'}} for key,record in records.items()} or {'source_backend':True}}
 
@@ -41,7 +43,7 @@ def implementation_inputs(graph, schema, rid):
 def startup_references(output, registry):
     """Supply small stable landing points once, without dumping the application."""
     files = {}
-    for relative in (registry,'backend/src/api/types.ts','backend/src/api/protected.ts',
+    for relative in (registry,'backend/src/api/types.ts','backend/src/api/protected.ts','backend/src/api/endpoint.ts',
             'backend/src/auth/authorization.ts'):
         path = output / relative
         if not path.is_file():
@@ -139,7 +141,7 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
             def writable(path, _holder=holder):
                 if _holder['agent'].phase!='implementation':
                     return False
-                return path.startswith('backend/src/') and not path.startswith('backend/src/db/') and path not in readonly
+                return path.startswith('backend/src/') and not path.startswith('backend/src/db/') and path not in (readonly | {SERVER, 'backend/src/api/endpoint.ts'})
             files = FileTools(output,['backend'],requirements=[rid],stage='backend',discovery=True,
                 files=[p for p in landing if (output/p).is_file()],allow_write=writable,references=references)
             files.preferred_files = set(landing)
@@ -179,6 +181,8 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
                 'schema_inventory':{name:{'description':entity['description'],'fields':list(entity['fields'])} for name,entity in schema['entities'].items()},
                 'registry':group['registry'],
                 'previous_failure':{key:previous.get('requirements',{}).get(rid,{}).get(key) for key in ('error','feedback','archive')}}
+            if 'request_session_read' in schema:
+                task['request_session_read'] = schema['request_session_read']
             from infrastructure.shared.project.authentication import contract
             task['template_auth'] = contract(output)
             task['landing_files'] = startup_references(output,group['registry'])

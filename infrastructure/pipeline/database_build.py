@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 
-from infrastructure.pipeline.database_design import REVIEW_FIELDS, save_review, sync_requirement_support, build_er_schema
+from infrastructure.pipeline.database_design import REVIEW_FIELDS, set_request_session_reads, save_review, sync_requirement_support, build_er_schema
 from infrastructure.shared.agent import AgentTool, AgentLoopExhausted
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.agent.feedback import CheckFailure
@@ -92,6 +92,9 @@ Before adapting authentication bootstrap/memberships, use read_database_review f
 relevant authorization_requirements. Preserve its subject/role/resource/action/scope and
 policy key mappings. Implement all referenced authorization IR rows; existing source grants
 are not 'configure later'. Do not introduce a second policy source or request-time grants.
+Align the request guard's SQL with the shared request_session_read plan from read_root_data.
+Use explicit projections. Keep password verification and credential lookup in login, and
+policy/membership reads in authorization unless explicitly required to resolve the principal.
 Keep resolver file/function hints for the backend stage; implement only database and
 authentication startup wiring here, not business authorization APIs.
 Use one clean canonical definition per SQL file. These SQL files are task-owned and may
@@ -228,6 +231,9 @@ class DatabaseBuildAgent(DatabaseFileAgent):
                 AgentTool('revise_database_review', 'Update a reviewed requirement when a SQL repair changes its persistence decisions or effects.',
                     {'type':'object','properties':REVIEW_FIELDS,'required':list(REVIEW_FIELDS),'additionalProperties':False},
                     self.revise_database_review),
+                AgentTool('revise_request_session_reads', 'Update the single shared guard projection if its canonical fields change during database repair.',
+                    {'type':'object','properties':{'read':REVIEW_FIELDS['read']},'required':['read'],
+                        'additionalProperties':False}, self.revise_request_session_reads),
             ])
         if not self.correction:
             tools.extend([
@@ -331,6 +337,12 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         self._turn_progress = True
         return {'updated': requirement_id}
 
+    def revise_request_session_reads(self, read):
+        set_request_session_reads(self.schema, read)
+        self.accepted = None
+        self._turn_progress = True
+        return {'request_session_read': self.schema['request_session_read']}
+
     def next_schema_batch(self):
         if self.batch_index >= len(self.batches):
             return {'status': 'ALL_BATCHES_SUPPLIED', 'next_action': 'read_root_data'}
@@ -354,6 +366,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
             accounts = [row for row in self.raw.get('data', [])
                 if row.get('entity') == 'test account' and row.get('lifecycle', 'SEED') == 'SEED']
             return {'template_auth': self.authentication, 'source_accounts': accounts,
+                'request_session_read': self.schema.get('request_session_read'),
                 'authorization_requirements': [rid for rid, review in self.inserts.document['requirement_reviews'].items()
                     if review.get('authorization', {}).get('required')],
                 'insert_inventory': {row['id']: row['entity'] for row in self.inserts.document['rows'].values()},

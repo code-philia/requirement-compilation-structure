@@ -5,6 +5,7 @@ from pathlib import PurePosixPath
 import json
 
 from infrastructure.utils.files import save_json
+from infrastructure.stages.backend.transport import CLIENT, SERVER, sync_transport
 
 
 def empty_graph():
@@ -35,6 +36,11 @@ def refresh_graph(graph, schema):
     symbols = {name + '.' + key for name, entity in schema['entities'].items() for key in entity['fields']}
     routes = {}
     for key, record in records.items():
+        session_reads = sorted(set(schema.get('request_session_read', []))) if (
+            key in graph['apis'] and record.get('uses_request_session')) else []
+        if set(session_reads) - symbols:
+            raise ValueError(f'{key}: shared session plan refers to unknown database fields')
+        record['request_session_read'] = session_reads
         record['callees'] = list(dict.fromkeys(record.get('callees', [])))
         missing = set(record.get('callees', [])) - graph['modules'].keys()
         if missing:
@@ -44,7 +50,8 @@ def refresh_graph(graph, schema):
             direct = sorted(set(record.get('direct_' + mode, [])))
             if set(direct) - symbols:
                 raise ValueError(f'{key}: unknown {mode} symbols {sorted(set(direct)-symbols)}; use the completed schema')
-            record['direct_' + mode], record[mode] = direct, list(direct)
+            record['direct_' + mode] = direct
+            record[mode] = sorted(set(direct) | set(session_reads)) if mode == 'read' else list(direct)
         path = PurePosixPath(record['implementation'])
         if path.is_absolute() or '..' in path.parts or path.parts[:2] != ('backend', 'src') or path.suffix != '.ts':
             raise ValueError(f'{key}: implementation must identify an actual backend/src/*.ts file')
@@ -84,6 +91,8 @@ def coverage(graph, rid, required):
     for mode in ('read', 'write'):
         expected = set(required[mode])
         actual = {field for record in records for field in record.get('direct_' + mode, [])}
+        if mode == 'read':
+            actual.update(field for record in records for field in record.get('request_session_read', []))
         differences[mode] = {'missing': sorted(expected - actual), 'extra': sorted(actual - expected)}
     return differences
 
@@ -99,9 +108,11 @@ def obligation_mismatches(graph, obligations):
 
 def publish_graph(arc_dir, graph):
     """Only accepted code is discoverable; HTTP and internal operations stay distinct."""
+    sync_transport(arc_dir.parent, graph, publish=True)
     save_json(arc_dir / 'backend_graph.json', graph)
     save_json(arc_dir / 'backend_apis.json', graph)
-    endpoints = {key: {**deepcopy(record), 'usage': json.dumps({'input': record['input'], 'output': record['output'],
+    endpoints = {key: {**deepcopy(record), 'transport': {'id': key, 'server': SERVER, 'client': CLIENT},
+        'usage': json.dumps({'input': record['input'], 'output': record['output'],
         'errors': record.get('errors', [])}, ensure_ascii=False)} for key, record in graph['apis'].items()}
     save_json(arc_dir / 'backend_endpoints.json', {'apis': endpoints, 'requirements': graph['requirements']})
     save_json(arc_dir / 'backend_capabilities.json', {'modules': graph['modules'], 'requirements': graph['requirement_modules']})

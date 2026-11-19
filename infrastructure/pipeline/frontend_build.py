@@ -14,12 +14,14 @@ from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.shared.project.preparation import prepare_with_recovery
 from infrastructure.shared.rag.bm25 import rank
 from infrastructure.stages.backend.context import database_design, requirement_schema
+from infrastructure.stages.backend.transport import CLIENT
 from infrastructure.stages.frontend.arco import arco_references, stack_context, PROVIDER_PATH, validate_component_types
 from infrastructure.stages.frontend.arco_knowledge import retrieve_components, record_retrieval
 from infrastructure.stages.frontend.build_agent import FrontendBuildAgent
 from infrastructure.stages.frontend.check_cache import FrontendCheckCache
 from infrastructure.stages.frontend.outline import normalize_plan_paths, implementation_path
 from infrastructure.stages.frontend.context import load_frontend_context
+from infrastructure.stages.frontend.navigation import navigation_context, navigation_plan
 from infrastructure.stages.frontend.triggers.acceptance import original_requirements
 from infrastructure.stages.frontend.triggers.e2e_runtime import CONFIG, VITE_CONFIG
 from infrastructure.stages.frontend.source_tests import SourceTests, SourceE2EChecks, prepare_source_e2e, ROOT as SOURCE_TEST_ROOT
@@ -66,7 +68,10 @@ def publish_plan(arc_dir, plan):
 
 def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *, skipped=None):
     output = arc_dir.parent.resolve()
-    _, schema, backend, images, contexts = load_frontend_context(arc_dir,input_dir)
+    ui_tree, schema, backend, images, contexts = load_frontend_context(arc_dir,input_dir)
+    navigation = navigation_plan(ui_tree.ui_evidence)
+    navigation_root = arc_dir/'frontend_navigation'
+    save_json(navigation_root/'plan.json', navigation)
     tree = original_requirements(input_dir)
     raw = read_artifact(arc_dir,'requirements.json')
     order = list(tree.leaves)
@@ -100,9 +105,11 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v6_backend_integration','source_tests':catalog.fingerprints(rid),'schema':schema,
-        'backend':backend,'source_context':contexts[rid],'design':selected_design(plan,rid)})
+        'version':'native_frontend_v7_transport_navigation','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'backend':backend,'source_context':contexts[rid],'navigation':navigation['menu'],
+        'design':selected_design(plan,rid)})
     references = arco_references()
+    references['references/navigation'] = navigation_root
     if (output/'reference').is_dir():
         references['references/source'] = output/'reference'
     accepted, last_agent = [], None
@@ -137,7 +144,8 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
             holder = {}
             def writable(path, _holder=holder):
                 owner = _holder['agent']
-                return owner.phase=='implementation' and path.startswith('frontend/src/') and editable_application_path(output,path)
+                return (owner.phase=='implementation' and path.startswith('frontend/src/') and path != CLIENT
+                    and editable_application_path(output,path))
             files = FileTools(output,['frontend','backend'],requirements=[rid],stage='frontend',
                 discovery=True,references=references,files=[*APPLICATION_ENTRYPOINTS,PROVIDER_PATH,*test_paths],allow_write=writable)
             current = catalog.selected([rid])
@@ -196,12 +204,15 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
             task = {'requirement':contexts[rid], 'database_design':reviewed_design[rid], 'source_test_paths':test_paths,'source_test_root':SOURCE_TEST_ROOT,
                 'source_test_support':[path for path in catalog.files if '/support/' in path],
                 'module_context':list(reversed(ancestors)),
+                'navigation':navigation_context(navigation, contexts[rid].get('ui_evidence', {})),
+                'typed_transport': {'enabled': (output/CLIENT).is_file() and (output/'frontend/src/api/client.ts').is_file(),
+                    'types':CLIENT,'client':'frontend/src/api/client.ts','entry':'callApi(apiId, request)'},
                 'ui_candidates':{key:plan['items'][key] for key in sorted(related) if key in plan['items']},
                 'backend_inventory':{key:{field:api[field] for field in ('description','signature','implementation') if field in api}
                     for key,api in backend['apis'].items()},
                 'related_api_ids':related_apis,
                 'related_backend_contracts':{key:{field: api[field] for field in
-                    ('description','signature','input','output','errors','precondition','postcondition','implementation') if field in api}
+                    ('description','signature','input','output','errors','precondition','postcondition','implementation','transport') if field in api}
                     for key in related_apis if (api := backend['apis'].get(key)) is not None},
                 'provided_schema':requirement_schema(schema,rid),
                 'schema_inventory':{name:list(entity['fields']) for name,entity in schema['entities'].items()},
@@ -215,7 +226,8 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
                 'usage':'Import selectAriaLabel/requiredLabel from the shared helper. Spread selectAriaLabel(originalLabel) '
                     'on Arco Select; do not add a second input/label association. Preserve this helper across features.'}
             task['landing_files'] = {}
-            for path in [*APPLICATION_ENTRYPOINTS,PROVIDER_PATH,'frontend/src/components/accessibility.tsx']:
+            for path in [*APPLICATION_ENTRYPOINTS,PROVIDER_PATH,'frontend/src/components/accessibility.tsx',
+                    'frontend/src/api/client.ts','frontend/src/navigation.ts']:
                 target = output/path
                 content = target.read_text(encoding='utf-8-sig') if target.is_file() else None
                 task['landing_files'][path] = {'exists':content is not None,
