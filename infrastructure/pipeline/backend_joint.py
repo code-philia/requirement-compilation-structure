@@ -14,6 +14,8 @@ from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.stages.backend.build_agent import BackendBuildAgent
 from infrastructure.stages.backend.graph import empty_graph, refresh_graph, publish_graph, roots, closure, obligation_mismatches
 from infrastructure.stages.backend.transport import SERVER
+from infrastructure.stages.requirements.ui_work import server_work_for
+from infrastructure.stages.backend.ui_work_planning import prepare_ui_work
 from infrastructure.stages.backend.context import load_context, requirement_context, requirement_schema
 from infrastructure.stages.backend.implementation_context import source_context, evidence_filename
 from infrastructure.stages.backend.foundation import design_backend_foundation
@@ -55,12 +57,15 @@ def startup_references(output, registry):
     return files
 
 
-def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
+def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6, *, input_dir=None):
     output = arc_dir.parent.resolve()
     # Evidence publication only; this no longer supplies a preset identity platform.
     design_backend_foundation(output, arc_dir, pause=pause)
     tree, schema = load_context(arc_dir)
     raw = read_artifact(arc_dir,'requirements.json')
+    console = DemoConsole(pause)
+    console.show('Backend | UI work preparation', 'Assign shared page/action ownership using the completed database reviews.')
+    ui_work = prepare_ui_work(arc_dir, input_dir or output, raw, tree, schema)
     insert_ir_path = arc_dir / 'db_insert_ir.json'
     startup_rows = read_artifact(arc_dir, insert_ir_path.name).get('rows', {}) if insert_ir_path.is_file() else {}
     obligations = tree.db_obligations['requirements']
@@ -84,7 +89,6 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
     if not publish_registries(output,[*retained_groups,*groups]):
         raise ValueError('Backend registrar could not connect to the actual application entrypoint')
     install_dependencies(output)
-    console = DemoConsole(pause)
     checks = BackendChecks(output)
     cached = BackendCheckCache(output,checks)
     graph_path = arc_dir / 'backend_graph.json'
@@ -96,10 +100,12 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
         graph['requirement_modules'].pop(rid, None)
     publish_graph(arc_dir,graph)
     report = {'mode':'source_implementation','architecture':'native_joint_backend_compile_only','acceptance_basis':'typecheck_and_build','status':'IMPLEMENTING',
-        'requirements':{},'tests':{},'retrieval':{},'order':order}
+        'requirements':{},'tests':{},'retrieval':{},'order':order,
+        'ui_work':{'artifact':'ui_work.json','status':ui_work['status'],
+            'unassigned':sum(not entry.get('owner') for entry in ui_work['entries'].values())}}
     previous = read_artifact(arc_dir,'backend_tdd.json') if (arc_dir/'backend_tdd.json').is_file() else {}
     resume = RequirementCheckpoints(arc_dir,'backend',raw,
-        lambda rid: implementation_inputs(graph,schema,rid))
+        lambda rid: {**implementation_inputs(graph,schema,rid), 'ui_work':server_work_for(ui_work,rid)})
     reference_root = arc_dir/'source_context'
     for rid in tree.requirements:
         save_json(reference_root/evidence_filename(rid), requirement_context(tree,rid))
@@ -174,6 +180,7 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6):
                 ancestors.append({key:tree.requirements[parent][key] for key in ('id','name')})
                 parent = tree.parents.get(parent)
             task = {'requirement':context, 'database_design':database_design,
+                'ui_work':server_work_for(ui_work,rid),
                 'module_context':list(reversed(ancestors)),
                 'authorization_startup_rows':{key:startup_rows[key] for key in
                     database_design.get('authorization', {}).get('startup_rows', []) if key in startup_rows},

@@ -156,6 +156,8 @@ class Compiler:
                     result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause)
                 elif function is build_database:
                     result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
+                elif function is build_backend:
+                    result = self._run(name, function, self.arc_dir, input_dir=self.input_dir, pause=self.pause)
                 elif function in (explore_requirement, build_frontend):
                     result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 else:

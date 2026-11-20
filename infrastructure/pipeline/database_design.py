@@ -52,6 +52,7 @@ REVIEW_FIELDS = {
     "write": {**STRINGS, "description": "All table.field symbols the production backend inserts, updates or deletes for this requirement, including through other modules."},
     "reason": {**STRING, "description": "Feature-level design. State what is persisted (and where), computed, externally supplied, or kept only in UI state, plus how startup prerequisites are met."},
     "assumptions": {**STRINGS, "description": "Values or relationships inferred from evidence. Empty when directly supported."},
+    "data_actions": {**STRINGS, "description": "Concise business actions affecting persisted data, startup state or authorization, with requirement/step reference. Exclude navigation, layout and other UI-only actions."},
     "authorization": {"type": "object", "properties": AUTHORIZATION_FIELDS,
         "required": list(AUTHORIZATION_FIELDS), "additionalProperties": False,
         "description": "Executable authorization handoff, not just field effects. For a public requirement use required=false, empty mappings/references/rows and explain why in policy_resolution."},
@@ -75,6 +76,8 @@ def validate_review(schema, rid, review):
 
 
 def save_review(inserts, requirement_id, **review):
+    previous = inserts.document["requirement_reviews"].get(requirement_id, {})
+    review.setdefault("data_actions", previous.get("data_actions", []))
     review["rows"] = list(dict.fromkeys([*review["rows"], *review.get("authorization", {}).get("startup_rows", [])]))
     missing = set(review["rows"]) - inserts.document["rows"].keys()
     if missing:
@@ -101,7 +104,8 @@ def sync_requirement_support(schema, inserts):
         obligation["read"] = sorted(set(obligation["read"]) | set(session_reads))
         support[rid] = {"entities": entities, "reason": review["reason"],
             "startup_rows": review["rows"], "obligation": obligation,
-            "authorization": review.get("authorization", {})}
+            "authorization": review.get("authorization", {}),
+            "data_actions": review.get("data_actions", [])}
         if "uses_request_session" in review:
             support[rid]["uses_request_session"] = review["uses_request_session"]
     schema["requirement_support"] = support
@@ -123,7 +127,17 @@ class DatabasePlanAgent(DatabaseDesignAgent):
 First build an initial schema and insertion IR from ER and root data. Call
 finish_initial_plan, then use the returned current requirement, including its
 matching external specs. For each requirement, review missing durable state
-and test prerequisites separately. Determine what must survive requests/reloads
+and test prerequisites separately.
+Record data_actions from the current requirement's text, scenarios and cited evidence:
+which actions actually read/write persistent data, depend on initial data or enforce
+authorization. Include behavior described inside a broad requirement even if it is
+named alongside menus or described mostly through screenshots. Distinguish a visible
+control from reliable evidence of its persistence or permission semantics. Leave
+menu/page/action ownership, URLs and rendering to backend preparation and frontend.
+Keep data actions and their effects tied to the reviewed requirement. Parent nodes
+can retain evidence, but source-backed persistent behavior needed by a leaf must
+be represented in the actual leaf review; do not assume reviewing the parent is enough.
+Determine what must survive requests/reloads
 and what can be derived, externally supplied, or kept in UI state. Record those
 choices in reason so backend and frontend follow the same design. Repair the schema
 and IR as needed. Declare the complete production backend read/write obligation for
@@ -276,7 +290,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     evidence = compile_evidence(raw, input_dir)
     design_input = {"template_auth": contract(arc_dir.parent), "source_data": raw.get("data", []),
         "authorization": evidence.get("authorization", {}), "processes": evidence.get("processes", {})}
-    signature = source_fingerprint({"version": "schema_insert_ir_v5_request_session", "evidence": design_input,
+    signature = source_fingerprint({"version": "schema_insert_ir_v7_data_actions", "evidence": design_input,
         "requirements": nodes, "test_files": source_tests.files, "er": sources, "visuals": visuals})
     save_json(arc_dir / "backend_evidence.json", evidence)
     schema_path, ir_path = arc_dir / "db_schema.json", arc_dir / "db_insert_ir.json"
@@ -305,8 +319,9 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
         authorization_by_requirement[node["id"]] = {
             key: authorization[key] for key in ("policies", "hierarchy") if key in authorization}
     agent = DatabasePlanAgent(schema, sources, inserts, nodes, tests, visuals,
-        authorization_by_requirement=authorization_by_requirement, persist=lambda: save_json(schema_path, schema))
-    result = agent.run({"task": "Build initial schema and insertion IR, then review each requirement.", **design_input},
+        authorization_by_requirement=authorization_by_requirement,
+        persist=lambda: save_json(schema_path, schema))
+    result = agent.run({"task": "Build initial schema and insertion IR, then review each requirement's data actions.", **design_input},
         max_turns=max_turns + 5 * len(nodes))
     save_json(arc_dir / "db_requirement_support.json", schema["requirement_support"])
     schema["er_design"].update(status="GREEN", summary=result["summary"])

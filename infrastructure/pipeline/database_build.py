@@ -229,7 +229,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         if self.inserts and self.design_repair_allowed:
             tools.extend([
                 AgentTool('revise_database_review', 'Update a reviewed requirement when a SQL repair changes its persistence decisions or effects.',
-                    {'type':'object','properties':REVIEW_FIELDS,'required':list(REVIEW_FIELDS),'additionalProperties':False},
+                    {'type':'object','properties':REVIEW_FIELDS,'required':[key for key in REVIEW_FIELDS if key != 'data_actions'],'additionalProperties':False},
                     self.revise_database_review),
                 AgentTool('revise_request_session_reads', 'Update the single shared guard projection if its canonical fields change during database repair.',
                     {'type':'object','properties':{'read':REVIEW_FIELDS['read']},'required':['read'],

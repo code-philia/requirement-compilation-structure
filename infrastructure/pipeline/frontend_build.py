@@ -21,6 +21,7 @@ from infrastructure.stages.frontend.build_agent import FrontendBuildAgent
 from infrastructure.stages.frontend.check_cache import FrontendCheckCache
 from infrastructure.stages.frontend.outline import normalize_plan_paths, implementation_path
 from infrastructure.stages.frontend.context import load_frontend_context
+from infrastructure.stages.frontend.entry_diagnostics import diagnose_entries
 from infrastructure.stages.frontend.navigation import navigation_context, navigation_plan
 from infrastructure.stages.frontend.triggers.acceptance import original_requirements
 from infrastructure.stages.frontend.triggers.e2e_runtime import CONFIG, VITE_CONFIG
@@ -28,6 +29,7 @@ from infrastructure.stages.frontend.source_tests import SourceTests, SourceE2ECh
 from infrastructure.stages.frontend.verification import verify_frontend, require_stable_acceptance
 from infrastructure.stages.frontend.ui.runtime import APPLICATION_ENTRYPOINTS, prepare_frontend
 from infrastructure.stages.requirements.acceptance import test_accounts
+from infrastructure.stages.requirements.ui_work import build_inventory, frontend_order, load_work, work_for
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 
@@ -72,11 +74,15 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     output = arc_dir.parent.resolve()
     ui_tree, schema, backend, images, contexts = load_frontend_context(arc_dir,input_dir)
     raw = read_artifact(arc_dir,'requirements.json')
+    shared_work = load_work(arc_dir)
+    if 'leaves' not in shared_work:
+        shared_work = build_inventory(raw, ui_tree.ui_evidence)
     navigation = navigation_plan(ui_tree.ui_evidence, raw)
     navigation_root = arc_dir/'frontend_navigation'
     save_json(navigation_root/'plan.json', navigation)
+    save_json(navigation_root/'work.json', shared_work)
     tree = original_requirements(input_dir)
-    order = list(tree.leaves)
+    order = frontend_order(tree, shared_work)
     reviewed_design, design_errors = database_design(schema, order)
     catalog = SourceTests(input_dir,output,order)
     console = DemoConsole(pause)
@@ -107,7 +113,8 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v8_frame_boundary','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'version':'native_frontend_v9_ui_work','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'ui_work':work_for(shared_work,rid),'entry_bindings':plan.get('entry_bindings',{}).get(rid,{}),
         'backend':backend,'source_context':contexts[rid],
         'navigation':{'menu':navigation['menu'],'frame_evidence':navigation['frame_evidence']},
         'design':selected_design(plan,rid)})
@@ -203,10 +210,15 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
                 parent = tree.parents.get(parent)
             components = retrieve_components(contexts[rid])
             record_retrieval(arc_dir,STAGE,rid,components)
-            related_apis = backend.get('requirements',{}).get(rid,[])
+            current_work = work_for(shared_work,rid)
+            api_owners = dict.fromkeys([rid, *(owner for entry in current_work
+                for owner in entry.get('server_owners', {}).values())])
+            related_apis = list(dict.fromkeys(api_id for owner in api_owners
+                for api_id in backend.get('requirements',{}).get(owner,[])))
             task = {'requirement':contexts[rid], 'database_design':reviewed_design[rid], 'source_test_paths':test_paths,'source_test_root':SOURCE_TEST_ROOT,
                 'source_test_support':[path for path in catalog.files if '/support/' in path],
                 'module_context':list(reversed(ancestors)),
+                'ui_work':current_work,
                 'navigation':navigation_context(navigation, contexts[rid].get('ui_evidence', {}), rid),
                 'typed_transport': {'enabled': (output/CLIENT).is_file() and (output/'frontend/src/api/client.ts').is_file(),
                     'types':CLIENT,'client':'frontend/src/api/client.ts','entry':'callApi(apiId, request)'},
@@ -294,6 +306,10 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     report['incremental'] = {'checkpoint':resume.path.name,'reused_requirements':sum(
         bool(entry.get('reused_checkpoint')) for entry in report['requirements'].values())}
     report['check_cache'] = cached.stats
+    entry_report = diagnose_entries(output, [{'id':key, **entry} for key,entry in shared_work['entries'].items()], plan, backend)
+    save_json(arc_dir/'frontend_entries.json', entry_report)
+    report['entry_diagnostics'] = {'artifact':'frontend_entries.json',
+        'entries_with_findings':entry_report.get('entries_with_findings',0), 'advisory':True}
     final = verify_frontend(arc_dir,tree,backend,ui,console,report,checks=cached,source_tests=catalog)
     if final['status']=='GREEN':
         resume.refresh_accepted(report['requirements'],lambda key:[*catalog.bindings[key],*fixture_paths,

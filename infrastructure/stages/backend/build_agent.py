@@ -54,6 +54,12 @@ does not prove action coverage: create/update/delete may touch the same fields. 
 omit deletion, editing, approval or supporting lookups because a parent/sibling might
 handle them. Pure UI actions belong to frontend, but implement their actual server
 dependencies. Preserve explicit source authorization and workflow evidence.
+Use task.ui_work as the list of server actions allocated to THIS reviewed leaf, even
+if a different leaf owns the page. For each server_actions item, associate
+the real APIs/modules that support it, reusing existing capabilities even when another
+leaf owns their code. Menu visibility and page routes do not themselves implement
+business operations. Do not invent API actions for visual-only evidence. If a required
+server action cannot use completed database artifacts, follow the existing blocker path.
 The only budget is up to 10 implementation compile/fix iterations (configurable).
 Publishing cached GREEN does not consume it. Repeated
 unchanged failures reuse diagnostics but still count as retries. Source

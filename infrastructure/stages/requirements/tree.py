@@ -71,6 +71,7 @@ class RequirementTree:
             if rid in refs:
                 raise ValueError(f"Self dependency at {rid}")
             dependencies[rid] = set().union(*(leaf_descendants(ref) for ref in refs)) - {rid} if refs else set()
+        self.leaf_dependencies = dependencies
         self.leaves = []
         pending = list(document_order)
         while pending:

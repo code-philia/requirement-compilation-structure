@@ -16,9 +16,18 @@ from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.stages.frontend.arco import IMPLEMENT_INSTRUCTIONS as ARCO_RULES
 from infrastructure.stages.frontend.arco import COMPONENTS
 from infrastructure.stages.frontend.outline import normalize_items, implementation_path, DESIGN_EXAMPLE
+from infrastructure.stages.frontend.entry_diagnostics import diagnose_entries
 
 
 STRINGS = {'type':'array','items':{'type':'string'}}
+ENTRY_BINDING = {'type':'object','properties':{
+    'kind':{'type':'string','enum':['route','page_action']},
+    'ui_id':{'type':'string'}, 'target':{'type':'string'},
+    'menu_id':{'type':'string','description':'Actual registered static menu ID when using appMenu; omit for custom/dynamic menus.'},
+    'parameter_sources':{'type':'object','additionalProperties':{'type':'string'}},
+    'action_apis':{'type':'object','additionalProperties':STRINGS},
+    'disposition':{'type':'string','enum':['missing_backend','insufficient_evidence']},
+    'evidence':STRINGS},'additionalProperties':False}
 READ_TOOLS = {'read_file','list_files','search_files','get_backend_apis','get_ui_design','retrieve_schema'}
 
 RULES = '''Complete ONE leaf requirement in this SAME conversation, in order:
@@ -158,6 +167,18 @@ another full redesign. Reads have no new hard budget; report a concrete blocker 
 you cannot resolve a specified gap instead of repeating the same invalid proposal.
 
 NAVIGATION AND ACCESSIBILITY
+Use task.ui_work, assigned before backend implementation. Own each listed entry;
+reuse an existing page, action or published API when appropriate. In save_design
+entry_bindings, use the exact work ID and link it to the real UI ID and target
+(route or owning page action). For dynamic routes describe parameter_sources.
+For appMenu include its actual menu_id; for a dynamic menu identify the resolver in evidence.
+Map each listed server action to actual API IDs in action_apis, including shared
+APIs. The binding documents real code: do not substitute it for router or event
+wiring. Call inspect_entries after wiring and fix concrete local findings before
+finishing. Custom/dynamic registries may need source inspection; a static miss
+alone does not establish a backend defect. For a demonstrated missing backend
+capability or insufficient source evidence, record disposition and precise evidence.
+Never treat a generic placeholder or hiding a required menu as implementation.
 Use task.navigation as global navigation evidence and the actual shared runtime registry
 (frontend/src/navigation.ts when supplied). Keep menus, routable pages and page actions
 separate. Only source menu evidence or explicit requirement prose warrants a menu entry;
@@ -249,7 +270,9 @@ class FrontendBuildAgent(BaseAgent):
                     'properties':{'purpose':{'type':'string'},'kind':{'type':'string'},'route':{'type':'string'},
                         'implementation_hint':{'type':'string','description':'ONE frontend/src/ filename, e.g. frontend/src/pages/ExamplePage.tsx. No (existing), explanations or multiple paths.'},'api_ids':STRINGS,'depends_on':STRINGS,'states':STRINGS},
                     'required':['purpose','implementation_hint'],'additionalProperties':False}},
-                    'uses':STRINGS,'notes':{'type':'string','description':'Short action -> actual API ID(s) -> parameter source -> visible result mapping for every current text/scenario action. Mark genuinely UI-only actions. Reuse existing shell/client. No detailed contract.'}},'required':['items','uses','notes'],'additionalProperties':False},self.save_design),
+                    'uses':STRINGS,'notes':{'type':'string','description':'Short action -> actual API ID(s) -> parameter source -> visible result mapping for every current text/scenario action. Mark genuinely UI-only actions. Reuse existing shell/client. No detailed contract.'},
+                    'entry_bindings':{'type':'object','description':'Bindings keyed by task.ui_work ID. For action_apis use the exact server action text as key.',
+                        'additionalProperties':ENTRY_BINDING}},'required':['items','uses','notes'],'additionalProperties':False},self.save_design),
             AgentTool('get_ui_design','Retrieve selected accepted/draft UI items in one batch; repeated unchanged items return references.',
                 {'type':'object','properties':{'ids':STRINGS},'required':['ids'],'additionalProperties':False},self.get_ui_design),
             AgentTool('get_backend_apis','Batch IDs selected from backend_inventory for exact existing HTTP contracts, including shared APIs outside related_backend_contracts. Backend actions are assumed complete; an initial selection miss is not a capability gap.',
@@ -278,14 +301,15 @@ class FrontendBuildAgent(BaseAgent):
                     {'type':'object','properties':{'reason':{'type':'string'},'source_refs':STRINGS},
                         'required':['reason','source_refs'],'additionalProperties':False},self.skip_frontend)]
         else:
-            tools += [AgentTool('run_tests','After initial implementation, run the exact supplied tests and accepted regression. Tests are never editable.',empty,self.run_tests),
+            tools += [AgentTool('inspect_entries','Check current UI work bindings against source files, registered routes and published API IDs. Advisory; no test or repair budget consumed.',empty,self.inspect_entries),
+                AgentTool('run_tests','After initial implementation, run the exact supplied tests and accepted regression. Tests are never editable.',empty,self.run_tests),
                 AgentTool('finish_requirement','Accept the implementation using supplied readonly tests; reuse unchanged passing results.',empty,self.finish),
                 AgentTool('require_dependency','Declare a necessary frontend npm library and semver; host installs before verification.',
                     {'type':'object','properties':{'name':{'type':'string'},'version':{'type':'string'},'reason':{'type':'string'}},
                         'required':['name','version','reason'],'additionalProperties':False},self.require_dependency)]
         return tools
 
-    def save_design(self, items, uses, notes):
+    def save_design(self, items, uses, notes, entry_bindings=None):
         items = normalize_items(items,self.rid,self.files.output)
         provided = deepcopy(items)
         items, uses, notes = collect_outline({'items':items,'uses':uses,'notes':notes},self.rid)
@@ -324,6 +348,12 @@ class FrontendBuildAgent(BaseAgent):
         before = json.dumps(self.plan,sort_keys=True,ensure_ascii=False)
         self.plan['items'].update(items)
         self.plan['requirements'][self.rid] = uses
+        if entry_bindings:
+            owned = {entry['id'] for entry in self.task.get('ui_work', [])}
+            if unknown := sorted(entry_bindings.keys() - owned):
+                warnings.append({'unknown_work_ids':unknown, 'instruction':'Use exact IDs from task.ui_work.'})
+            self.plan.setdefault('entry_bindings', {}).setdefault(self.rid, {}).update(
+                {key:value for key,value in entry_bindings.items() if key in owned})
         self.plan['notes'][self.rid] = notes
         self.plan.setdefault('reference_diagnostics',{})[self.rid] = {'resolutions':warnings,'external_references':external}
         if before != json.dumps(self.plan,sort_keys=True,ensure_ascii=False):
@@ -332,6 +362,9 @@ class FrontendBuildAgent(BaseAgent):
         self.persist(self.plan)
         return {'saved':list(items),'uses':uses,'reference_diagnostics':warnings,'external_references':external,
             'next_action':'Design is retained. Resolve source-relevant missing links as needed, then begin_implementation; do not resubmit unrelated records.'}
+
+    def inspect_entries(self):
+        return diagnose_entries(self.files.output, self.task.get('ui_work', []), self.plan, self.backend)
 
     def retained_records(self, kind, records):
         result = {}
