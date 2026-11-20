@@ -36,6 +36,8 @@ from infrastructure.utils.presentation.console import DemoConsole
 
 STAGE = 'build_frontend'
 FRAME_RUNTIME = 'frontend/src/frame-routing.tsx'
+MENU_TARGET_RUNTIME = 'frontend/src/menu-target.ts'
+MENU_SELECTION_RUNTIME = 'frontend/src/menu-selection.ts'
 AUTH_ROOT = 'frontend/src/auth/ApplicationRoot.tsx'
 
 
@@ -113,7 +115,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v9_ui_work','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'version':'native_frontend_v11_menu_interaction','source_tests':catalog.fingerprints(rid),'schema':schema,
         'ui_work':work_for(shared_work,rid),'entry_bindings':plan.get('entry_bindings',{}).get(rid,{}),
         'backend':backend,'source_context':contexts[rid],
         'navigation':{'menu':navigation['menu'],'frame_evidence':navigation['frame_evidence']},
@@ -154,7 +156,8 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
             holder = {}
             def writable(path, _holder=holder):
                 owner = _holder['agent']
-                return (owner.phase=='implementation' and path.startswith('frontend/src/') and path not in {CLIENT, FRAME_RUNTIME}
+                return (owner.phase=='implementation' and path.startswith('frontend/src/') and
+                    path not in {CLIENT, FRAME_RUNTIME, MENU_TARGET_RUNTIME, MENU_SELECTION_RUNTIME}
                     and editable_application_path(output,path))
             files = FileTools(output,['frontend','backend'],requirements=[rid],stage='frontend',
                 discovery=True,references=references,files=[*APPLICATION_ENTRYPOINTS,PROVIDER_PATH,*test_paths],allow_write=writable)
@@ -242,7 +245,8 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
                     'on Arco Select; do not add a second input/label association. Preserve this helper across features.'}
             task['landing_files'] = {}
             for path in [*APPLICATION_ENTRYPOINTS,PROVIDER_PATH,'frontend/src/components/accessibility.tsx',
-                    'frontend/src/api/client.ts','frontend/src/navigation.ts',FRAME_RUNTIME,AUTH_ROOT]:
+                    'frontend/src/api/client.ts','frontend/src/navigation.ts',FRAME_RUNTIME,AUTH_ROOT,
+                    MENU_TARGET_RUNTIME,MENU_SELECTION_RUNTIME]:
                 target = output/path
                 content = target.read_text(encoding='utf-8-sig') if target.is_file() else None
                 task['landing_files'][path] = {'exists':content is not None,

@@ -101,6 +101,10 @@ def prepare_frontend(output: Path) -> None:
     template = Path(__file__).resolve().parents[3] / 'shared/project/templates/frontend/src/auth/RegisterPage.tsx'
     if not (output / 'frontend/src/auth/RegisterPage.tsx').is_file():
         save_text(output / 'frontend/src/auth/RegisterPage.tsx', template.read_text())
+    for name in ('menu-target.ts', 'menu-selection.ts'):
+        target = output / 'frontend/src' / name
+        if not target.is_file():
+            save_text(target, (template.parents[1] / name).read_text())
     accessibility = template.parents[1] / 'components/accessibility.tsx'
     save_text(output / 'frontend/src/components/accessibility.tsx', accessibility.read_text())
     configure_arco(output)

@@ -86,6 +86,9 @@ def diagnose_entries(output, work, plan, backend):
                         elif actual['route_id'] != route['id']:
                             issues.append({'code':'menu_route_mismatch', 'menu_id':menu_id,
                                 'declared_route_id':route['id'], 'registered_route_id':actual['route_id']})
+                        elif actual.get('mode') and actual['mode'] not in route.get('frame_modes', []):
+                            issues.append({'code':'menu_frame_mode_unregistered', 'menu_id':menu_id,
+                                'route_id':route['id'], 'mode':actual['mode']})
                         elif missing := {key for key, optional in PARAMETER.findall(route['path']) if not optional} - set(actual['params']):
                             issues.append({'code':'menu_route_parameters_unbound', 'menu_id':menu_id, 'params':sorted(missing)})
                     elif entry['kind'] == 'menu':

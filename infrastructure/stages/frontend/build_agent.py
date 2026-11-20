@@ -194,6 +194,19 @@ for this requirement. Observed omission is not proof that a required menu is abs
 Do not seed empty pages or add links before a route has a real implementation. Preserve
 source public entry and shell/frame rules.
 
+NAVIGATION CONTROL WIRING
+Use a real Link for simple page navigation. For Menu, Select, tabs or any widget
+that emits key/value events, reuse bindMenuSelection from frontend/src/menu-selection.ts
+to derive rendered keys, disabled state, selected key and click lookup from one list.
+Render item.key and pass that same emitted key to selection.select; use selection.activeKey
+for the selected UI key. Menu IDs identify controls and route IDs identify destinations.
+Never render a route ID as a key and then look it up as a menu ID. Multiple menu
+entries may legitimately share a route. Resolve targets before binding and surface
+unavailable entries; keep one navigation owner per control and avoid nesting a link
+and a competing click handler. Desktop/mobile controls reuse the same bindings.
+When supplied tests exercise navigation, verify the click reaches the expected page.
+Direct goto, menu text and a static route match are not evidence of working clicks.
+
 SHELL AND EMBEDDED DOCUMENTS
 Use navigation.frame_evidence_requirements and the global reference to identify the
 source obligation. Only enable application frames when required; a normal modal/tab
@@ -206,6 +219,13 @@ Use EmbeddedPageFrame from frame-routing.tsx with routeId, mode and real params 
 build iframe URLs. Register a canonical route path including its source prefix once.
 Never use the shell/home URL as iframe src, prepend the document prefix again, or
 create an independent iframe router.
+For backend-provided menus, bind stable menu IDs in navigation.ts menuTargets to
+registered route IDs with optional params, search and frame mode. Call the shared
+resolveMenuTarget helper in menu-target.ts; use its resolved href and pass its
+routeId/mode/params/search to EmbeddedPageFrame for embedded targets. Record the
+actual menu ID in entry_bindings even for this dynamic menu. Unknown or mismatched
+bindings must show an unavailable entry and never open a frame from the raw menu URL.
+Without iframe requirements the same resolver works for normal page navigation.
 ApplicationRoot must keep embedded dispatch after session restore/auth and before
 rendering the shell, even when adapting login or layout. EmbeddedDocument mounts only
 the matched leaf page. Unknown/invalid frame URLs terminate locally without a shell

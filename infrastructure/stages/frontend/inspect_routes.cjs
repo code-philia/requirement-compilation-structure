@@ -88,21 +88,28 @@ function requiredParams(file, component) {
   return [...names].sort();
 }
 
-function add(file, id, destination, component, kind) {
+function add(file, id, destination, component, kind, modes = []) {
   if (!destination?.startsWith('/') || destination === '/*') return;
-  routes.push({ id, path: destination, component, kind,
+  routes.push({ id, path: destination, component, kind, frame_modes: modes,
     required_params: component ? requiredParams(file, component) : [],
     file: path.relative(root, file.fileName).split(path.sep).join('/') });
 }
 
-const files = ['navigation.ts', 'navigation.tsx', 'application.tsx', 'App.tsx', 'public-routes.tsx'].map(name =>
+const files = ['navigation.ts', 'navigation.tsx', 'application.tsx', 'App.tsx', 'public-routes.tsx', 'frame-routing.tsx'].map(name =>
   parse(path.join(sourceRoot, name))).filter(Boolean);
 const registryUsed = files.some(file => !/navigation\.tsx?$/.test(file.fileName) &&
-  /\bappRoutes\s*\.\s*map\s*\(/.test(file.text));
+  /\bappRoutes\s*\.\s*(?:map|filter)\s*\(/.test(file.text));
 const menuUsed = files.some(file => !/navigation\.tsx?$/.test(file.fileName) &&
   /\bappMenu\b/.test(file.text));
 for (const file of files) {
   walk(file, node => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(file) === 'menuTargets') {
+      for (const [id, target] of Object.entries(properties(unwrap(node.initializer)))) {
+        const record = properties(target);
+        if (record.routeId) menu.push({id, route_id:string(record.routeId), mode:string(record.mode),
+          params:Object.keys(properties(record.params))});
+      }
+    }
     if (menuUsed && ts.isVariableDeclaration(node) && node.name.getText(file) === 'appMenu') {
       menuEntries(unwrap(node.initializer));
     }
@@ -113,7 +120,9 @@ for (const file of files) {
       for (const element of list.elements) {
         const record = properties(unwrap(element));
         const component = record.component && ts.isIdentifier(record.component) ? record.component.text : undefined;
-        add(file, string(record.id), string(record.path), component, name === 'appRoutes' ? 'registry' : 'public');
+        const modes = record.frameModes && ts.isArrayLiteralExpression(record.frameModes)
+          ? record.frameModes.elements.map(string).filter(Boolean) : [];
+        add(file, string(record.id), string(record.path), component, name === 'appRoutes' ? 'registry' : 'public', modes);
       }
     }
     if (!ts.isJsxSelfClosingElement(node) && !ts.isJsxOpeningElement(node)) return;
