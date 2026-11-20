@@ -33,6 +33,8 @@ from infrastructure.utils.presentation.console import DemoConsole
 
 
 STAGE = 'build_frontend'
+FRAME_RUNTIME = 'frontend/src/frame-routing.tsx'
+AUTH_ROOT = 'frontend/src/auth/ApplicationRoot.tsx'
 
 
 def selected_design(plan, rid):
@@ -69,11 +71,11 @@ def publish_plan(arc_dir, plan):
 def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *, skipped=None):
     output = arc_dir.parent.resolve()
     ui_tree, schema, backend, images, contexts = load_frontend_context(arc_dir,input_dir)
-    navigation = navigation_plan(ui_tree.ui_evidence)
+    raw = read_artifact(arc_dir,'requirements.json')
+    navigation = navigation_plan(ui_tree.ui_evidence, raw)
     navigation_root = arc_dir/'frontend_navigation'
     save_json(navigation_root/'plan.json', navigation)
     tree = original_requirements(input_dir)
-    raw = read_artifact(arc_dir,'requirements.json')
     order = list(tree.leaves)
     reviewed_design, design_errors = database_design(schema, order)
     catalog = SourceTests(input_dir,output,order)
@@ -105,8 +107,9 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v7_transport_navigation','source_tests':catalog.fingerprints(rid),'schema':schema,
-        'backend':backend,'source_context':contexts[rid],'navigation':navigation['menu'],
+        'version':'native_frontend_v8_frame_boundary','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'backend':backend,'source_context':contexts[rid],
+        'navigation':{'menu':navigation['menu'],'frame_evidence':navigation['frame_evidence']},
         'design':selected_design(plan,rid)})
     references = arco_references()
     references['references/navigation'] = navigation_root
@@ -144,7 +147,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
             holder = {}
             def writable(path, _holder=holder):
                 owner = _holder['agent']
-                return (owner.phase=='implementation' and path.startswith('frontend/src/') and path != CLIENT
+                return (owner.phase=='implementation' and path.startswith('frontend/src/') and path not in {CLIENT, FRAME_RUNTIME}
                     and editable_application_path(output,path))
             files = FileTools(output,['frontend','backend'],requirements=[rid],stage='frontend',
                 discovery=True,references=references,files=[*APPLICATION_ENTRYPOINTS,PROVIDER_PATH,*test_paths],allow_write=writable)
@@ -204,7 +207,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
             task = {'requirement':contexts[rid], 'database_design':reviewed_design[rid], 'source_test_paths':test_paths,'source_test_root':SOURCE_TEST_ROOT,
                 'source_test_support':[path for path in catalog.files if '/support/' in path],
                 'module_context':list(reversed(ancestors)),
-                'navigation':navigation_context(navigation, contexts[rid].get('ui_evidence', {})),
+                'navigation':navigation_context(navigation, contexts[rid].get('ui_evidence', {}), rid),
                 'typed_transport': {'enabled': (output/CLIENT).is_file() and (output/'frontend/src/api/client.ts').is_file(),
                     'types':CLIENT,'client':'frontend/src/api/client.ts','entry':'callApi(apiId, request)'},
                 'ui_candidates':{key:plan['items'][key] for key in sorted(related) if key in plan['items']},
@@ -227,7 +230,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
                     'on Arco Select; do not add a second input/label association. Preserve this helper across features.'}
             task['landing_files'] = {}
             for path in [*APPLICATION_ENTRYPOINTS,PROVIDER_PATH,'frontend/src/components/accessibility.tsx',
-                    'frontend/src/api/client.ts','frontend/src/navigation.ts']:
+                    'frontend/src/api/client.ts','frontend/src/navigation.ts',FRAME_RUNTIME,AUTH_ROOT]:
                 target = output/path
                 content = target.read_text(encoding='utf-8-sig') if target.is_file() else None
                 task['landing_files'][path] = {'exists':content is not None,

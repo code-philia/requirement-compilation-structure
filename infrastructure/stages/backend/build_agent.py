@@ -144,6 +144,7 @@ callback. Use send for every successful JSON response (send(204, null) for no co
 perform runtime input validation and send real error statuses separately. Do not cast
 around the generated types or independently hardcode method/path for these APIs.
 Define input.params/query/body/headers as inline JSON Schemas with required fields.
+Omit input.body for GET/HEAD. Put read filters in query and resource IDs in params.
 For output use {success:{status:200,body:<JSON Schema>}} or an inline response body schema.
 Include the actual envelope, nested fields, IDs and nullability. If implementation changes
 the wire format, patch the capability and align code before finishing; the compiler

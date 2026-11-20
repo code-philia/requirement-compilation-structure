@@ -30,8 +30,9 @@ export function callApi<Id extends ApiId>(id: Id, ...args: CallArgs<NoInfer<Id>>
     if (value !== undefined) headers.set(name, value);
   }
   const suffix = query.toString();
+  const acceptsBody = endpoint.method !== 'GET' && endpoint.method !== 'HEAD';
   return apiRequest<Responses[Id]>(suffix ? `${path}?${suffix}` : path, {
     method: endpoint.method, headers,
-    body: request.body === undefined ? undefined : JSON.stringify(request.body),
+    body: acceptsBody && request.body !== undefined ? JSON.stringify(request.body) : undefined,
   });
 }

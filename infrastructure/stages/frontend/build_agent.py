@@ -67,6 +67,7 @@ DB fields, obligation symbols, UI labels or API names. Do not invent frontend-on
 response types and assume the server conforms. Parse its real response shape.
 When typed_transport.enabled, JSON business requests use the shared callApi(apiId,
 request) client. It infers request/response types by API ID from transport.generated.ts.
+For GET/HEAD use params/query as needed and omit body, including empty objects.
 Put calls and response-to-view mapping in focused frontend/src/api/<feature>.ts
 adapters, reused by pages, dialogs and hooks. Components consume view data/actions;
 do not write a second HTTP response type, cast through unknown/any, duplicate endpoints,
@@ -170,7 +171,29 @@ leaves; menus render their own entries, never loop over appRoutes for links.
 When captures are absent, use explicit source prose and extend the shared registry only
 for this requirement. Observed omission is not proof that a required menu is absent.
 Do not seed empty pages or add links before a route has a real implementation. Preserve
-source public entry and shell/frame rules. An internal frame must not mount its own shell.
+source public entry and shell/frame rules.
+
+SHELL AND EMBEDDED DOCUMENTS
+Use navigation.frame_evidence_requirements and the global reference to identify the
+source obligation. Only enable application frames when required; a normal modal/tab
+stays local. The shell owner establishes shared frame modes and canonical paths in
+navigation.ts before wiring shell/menu behavior. Leaf owners register their concrete
+business components and reuse the same host configuration.
+For a source query flag, configure a mode in frameModes ({queryKey, queryValue}) and
+opt the real business/form routes into that mode through AppRoute.frameModes.
+Use EmbeddedPageFrame from frame-routing.tsx with routeId, mode and real params to
+build iframe URLs. Register a canonical route path including its source prefix once.
+Never use the shell/home URL as iframe src, prepend the document prefix again, or
+create an independent iframe router.
+ApplicationRoot must keep embedded dispatch after session restore/auth and before
+rendering the shell, even when adapting login or layout. EmbeddedDocument mounts only
+the matched leaf page. Unknown/invalid frame URLs terminate locally without a shell
+fallback. A form iframe may be launched from an embedded list; both must target
+their own leaf routes and must never mount or reuse the shell as a page.
+On older outputs lacking the helper, use the same pre-shell dispatch with their
+actual session/router. Do not import absent files or rely on window.top alone:
+an external host may legitimately embed the complete application.
+
 Implement the real menu/link/dialog transitions expected by the existing source tests.
 Source-required return destinations, reload and back/forward should work. Dialog-only
 states need actual dialogs, not invented routes. Use actual source names and identities.

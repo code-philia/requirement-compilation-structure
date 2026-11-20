@@ -6,7 +6,15 @@ export interface AppRoute {
   id: string;
   path: string;
   component: ComponentType;
+  frameModes?: readonly string[];
 }
+
+export interface FrameMode {
+  queryKey: string;
+  queryValue: string;
+}
+
+export const frameModes: Readonly<Record<string, FrameMode>> = {};
 
 export interface MenuEntry {
   id: string;

@@ -48,7 +48,7 @@ def ts_type(schema):
     return {'integer':'number','number':'number','string':'string','boolean':'boolean','null':'null'}.get(kind, 'unknown') if isinstance(kind, str) else 'unknown'
 
 
-def request_type(schema, path):
+def request_type(schema, path, method):
     fields = schema.get('properties', schema)
     if not isinstance(fields, dict):
         fields = {}
@@ -65,6 +65,8 @@ def request_type(schema, path):
     required = required if isinstance(required, list) else []
     result = []
     for name in ('params', 'query', 'body', 'headers'):
+        if name == 'body' and method in {'GET', 'HEAD'}:
+            continue
         field = fields.get(name)
         if not isinstance(field, dict):
             continue
@@ -89,7 +91,7 @@ def render(graph):
         key = literal(identity)
         signature = record['signature']
         descriptors.append(f'  [{key}]: {{ id: {key}, method: {literal(signature["method"])}, path: {literal(signature["path"])} }},')
-        requests.append(f'  {key}: {request_type(record["input"], signature["path"])};')
+        requests.append(f'  {key}: {request_type(record["input"], signature["path"], signature["method"])};')
         status, body = response_type(record['output'])
         responses.append(f'  {key}: {body};')
         statuses.append(f'  {key}: {status};')
