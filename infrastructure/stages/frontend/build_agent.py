@@ -26,7 +26,7 @@ ENTRY_BINDING = {'type':'object','properties':{
     'menu_id':{'type':'string','description':'Actual registered static menu ID when using appMenu; omit for custom/dynamic menus.'},
     'parameter_sources':{'type':'object','additionalProperties':{'type':'string'}},
     'action_apis':{'type':'object','additionalProperties':STRINGS},
-    'disposition':{'type':'string','enum':['missing_backend','insufficient_evidence']},
+    'disposition':{'type':'string','enum':['frontend_unimplemented','missing_backend','insufficient_evidence']},
     'evidence':STRINGS},'additionalProperties':False}
 READ_TOOLS = {'read_file','list_files','search_files','get_backend_apis','get_ui_design','retrieve_schema'}
 
@@ -179,6 +179,16 @@ finishing. Custom/dynamic registries may need source inspection; a static miss
 alone does not establish a backend defect. For a demonstrated missing backend
 capability or insufficient source evidence, record disposition and precise evidence.
 Never treat a generic placeholder or hiding a required menu as implementation.
+Backend menus describe role visibility and source intent, not application readiness.
+For every enabled link resolve a concrete implemented route or action. Use resolveMenuPage
+for dynamic page menus: stable ID bindings take precedence, and direct path lookup only
+accepts an exact concrete registered route. A wildcard page, title-only shell, breadcrumb,
+path display, or a menu API response must never count as business implementation.
+When using the same page for several entries, bind the exact view (tab/filter/parameters)
+and let that page load real data or show its real empty state. For a required entry that
+still cannot be delivered, keep it in the ownership report with the specific disposition
+and evidence; render it as unavailable and do not navigate to it. A direct visit to an
+unimplemented path must show a clear unavailable/not-found state, not a success page.
 Use task.navigation as global navigation evidence and the actual shared runtime registry
 (frontend/src/navigation.ts when supplied). Keep menus, routable pages and page actions
 separate. Only source menu evidence or explicit requirement prose warrants a menu entry;

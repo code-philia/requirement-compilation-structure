@@ -44,18 +44,21 @@ def diagnose_entries(output, work, plan, backend):
     entries = {}
     for entry in work:
         identity, owner = entry['id'], entry.get('owner')
-        result = entries[identity] = {'owner':owner, 'label':entry.get('label'), 'issues':[]}
+        result = entries[identity] = {'owner':owner, 'label':entry.get('label'), 'issues':[], 'status':'implemented'}
         issues = result['issues']
         if not owner:
             issues.append({'code':'ownership_unresolved'})
+            result['status'] = 'unverified'
             continue
         binding = bindings.get(owner, {}).get(identity)
         if not binding:
             issues.append({'code':'frontend_unbound'})
+            result['status'] = 'unverified'
             continue
-        if binding.get('disposition') in ('missing_backend', 'insufficient_evidence'):
+        if binding.get('disposition') in ('frontend_unimplemented', 'missing_backend', 'insufficient_evidence'):
             issues.append({'code':binding['disposition'], 'evidence':binding.get('evidence', []),
                 'source':'agent_report'})
+            result['status'] = 'confirmed_missing' if binding['disposition'] != 'insufficient_evidence' else 'unverified'
             continue
         item = plan.get('items', {}).get(binding.get('ui_id'), {})
         relative = item.get('implementation_hint')
@@ -72,10 +75,12 @@ def diagnose_entries(output, work, plan, backend):
                 issues.append({'code':'invalid_route_target', 'target':target})
             elif routes is None:
                 issues.append({'code':'route_unverified', 'target':target})
+                result['status'] = 'unverified'
             else:
                 candidates = [route for route in routes if route['path'] == pathname or matches(route['path'], pathname)]
                 if not candidates:
                     issues.append({'code':'no_static_route_match', 'target':target})
+                    result['status'] = 'confirmed_missing'
                 else:
                     route = next((route for route in candidates if route['path'] == pathname), candidates[0])
                     keys = {key for key, _ in PARAMETER.findall(route['path'])}
@@ -83,16 +88,20 @@ def diagnose_entries(output, work, plan, backend):
                         actual = menu.get(menu_id)
                         if not actual:
                             issues.append({'code':'menu_target_unverified', 'menu_id':menu_id})
+                            result['status'] = 'unverified'
                         elif actual['route_id'] != route['id']:
                             issues.append({'code':'menu_route_mismatch', 'menu_id':menu_id,
                                 'declared_route_id':route['id'], 'registered_route_id':actual['route_id']})
+                            result['status'] = 'confirmed_missing'
                         elif actual.get('mode') and actual['mode'] not in route.get('frame_modes', []):
                             issues.append({'code':'menu_frame_mode_unregistered', 'menu_id':menu_id,
                                 'route_id':route['id'], 'mode':actual['mode']})
+                            result['status'] = 'confirmed_missing'
                         elif missing := {key for key, optional in PARAMETER.findall(route['path']) if not optional} - set(actual['params']):
                             issues.append({'code':'menu_route_parameters_unbound', 'menu_id':menu_id, 'params':sorted(missing)})
                     elif entry['kind'] == 'menu':
                         issues.append({'code':'menu_target_unverified', 'evidence':binding.get('evidence', [])})
+                        result['status'] = 'unverified'
                     if missing := set(route['required_params']) - keys:
                         issues.append({'code':'component_params_missing_from_route', 'route':route['path'], 'params':sorted(missing)})
                     if pathname == route['path'] and (missing := {key for key, optional in PARAMETER.findall(pathname) if not optional}
@@ -100,6 +109,7 @@ def diagnose_entries(output, work, plan, backend):
                         issues.append({'code':'unbound_route_parameters', 'params':sorted(missing)})
         elif kind != 'page_action' or not binding.get('target', '').strip():
             issues.append({'code':'frontend_unbound'})
+            result['status'] = 'unverified'
         action_apis = binding.get('action_apis', {})
         for action in entry.get('server_actions', []):
             if not action_apis.get(action):
@@ -111,6 +121,7 @@ def diagnose_entries(output, work, plan, backend):
                 if (not implementation or not (output/implementation).resolve().is_relative_to(output/'backend/src')
                         or not (output/implementation).is_file()):
                     issues.append({'code':'api_not_published_or_missing_source', 'action':action, 'api_id':api_id})
+                    result['status'] = 'confirmed_missing'
     return {'entries':entries, 'entries_with_findings':sum(bool(result['issues']) for result in entries.values()),
         'route_inspection_note':unavailable,
         'policy':'Advisory. Static routes and published API/source links do not prove runtime behavior or menu click coverage.'}

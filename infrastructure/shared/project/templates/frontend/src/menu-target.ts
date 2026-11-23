@@ -35,3 +35,15 @@ export function resolveMenuTarget(
     return undefined;
   }
 }
+
+export function resolveMenuPage(
+  menuId: string,
+  pagePath: string,
+  bindings: Readonly<Record<string, MenuRouteTarget>>,
+  routes: readonly RegisteredRoute[],
+) {
+  const concrete = routes.filter(route => route.path !== '*' && route.path !== '/*');
+  if (Object.hasOwn(bindings, menuId)) return resolveMenuTarget(menuId, bindings, concrete);
+  const route = concrete.find(candidate => candidate.path === pagePath && !/[:*?]/.test(candidate.path));
+  return route ? resolveMenuTarget(menuId, { [menuId]: { routeId: route.id } }, concrete) : undefined;
+}

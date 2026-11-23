@@ -296,6 +296,26 @@ class BackendBuildAgent(BaseAgent):
                     return result
                 return invoke
             tools.append(AgentTool(name,description,parameters,bind_file(name)))
+        names = {tool.name for tool in tools}
+        fallback_parameters = {
+            'read_file': {'type':'object','properties':{'path':{'type':'string'},'start_line':{'type':'integer','minimum':1},'end_line':{'type':'integer','minimum':1}},'required':['path'],'additionalProperties':False},
+            'list_files': {'type':'object','properties':{'glob':{'type':'string'},'offset':{'type':'integer','minimum':0},'limit':{'type':'integer','minimum':1}},'required':[],'additionalProperties':False},
+            'search_files': {'type':'object','properties':{'query':{'type':'string'},'glob':{'type':'string'},'offset':{'type':'integer','minimum':0},'limit':{'type':'integer','minimum':1},'context':{'type':'integer','minimum':0}},'required':['query'],'additionalProperties':False},
+            'edit_file': {'type':'object','properties':{'path':{'type':'string'},'operation':{'type':'string','enum':['create','replace','prepend','append']},'old_content':{'type':'string'},'new_content':{'type':'string'}},'required':['path','operation','new_content'],'additionalProperties':False},
+        }
+        for name, parameters in fallback_parameters.items():
+            if name in names or (name == 'edit_file' and self.phase != 'implementation'):
+                continue
+            def fallback(_name=name, **arguments):
+                if _name == 'edit_file' and self.phase != 'implementation':
+                    raise ValueError('Complete design and begin_implementation before editing source')
+                from infrastructure.shared.agent.tools import TOOL_REGISTRY
+                if _name == 'edit_file':
+                    self.completed = None
+                    return execute_native_file(self.files, _name, arguments)
+                return TOOL_REGISTRY[_name][0](self.files, **arguments)
+            tools.append(AgentTool(name, 'Stage-owned native '+name+' fallback for implementation.',
+                parameters, fallback))
         empty = {'type':'object','properties':{},'additionalProperties':False}
         if self.phase == 'design':
             tools += [AgentTool('begin_implementation','Finish API/module design and start real implementation directly, without generating tests.',empty,self.begin_implementation),
@@ -476,6 +496,10 @@ class BackendBuildAgent(BaseAgent):
         self.files.files.update(owners)
         self.files.preferred_files.update(owners)
         self.tools = {tool.name:tool for tool in self.build_tools()}
+        missing_tools = sorted({'edit_file', 'check_compilation', 'finish_requirement'} - set(self.tools))
+        if missing_tools:
+            raise RuntimeError('Backend implementation tool registry is incomplete: missing '
+                + ', '.join(missing_tools) + '. The leaf must not be published.')
         targets = {}
         for role in ('registry',):
             path = self.task[role]

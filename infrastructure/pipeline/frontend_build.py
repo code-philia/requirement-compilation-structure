@@ -115,7 +115,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v11_menu_interaction','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'version':'native_frontend_v12_concrete_menu_targets','source_tests':catalog.fingerprints(rid),'schema':schema,
         'ui_work':work_for(shared_work,rid),'entry_bindings':plan.get('entry_bindings',{}).get(rid,{}),
         'backend':backend,'source_context':contexts[rid],
         'navigation':{'menu':navigation['menu'],'frame_evidence':navigation['frame_evidence']},
