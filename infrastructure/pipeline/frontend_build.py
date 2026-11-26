@@ -230,7 +230,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
                     for key,api in backend['apis'].items()},
                 'related_api_ids':related_apis,
                 'related_backend_contracts':{key:{field: api[field] for field in
-                    ('description','signature','input','output','errors','precondition','postcondition','implementation','transport') if field in api}
+                    ('description','signature','input','output','errors','precondition','postcondition','implementation','transport','workflow') if field in api}
                     for key in related_apis if (api := backend['apis'].get(key)) is not None},
                 'provided_schema':requirement_schema(schema,rid),
                 'schema_inventory':{name:list(entity['fields']) for name,entity in schema['entities'].items()},

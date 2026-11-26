@@ -11,6 +11,15 @@ from infrastructure.utils.files import read_artifact, save_json
 
 NS = {"b": "http://www.omg.org/spec/BPMN/20100524/MODEL"}
 SCOPES = {"all", "own", "unit", "unit_tree", "assigned"}
+SUPPORTED_GATEWAYS = {"exclusiveGateway", "parallelGateway"}
+def workflow_shape(process):
+    """Describe topology only; BPMN evidence does not prove runtime support."""
+    gateways = [{"id": n["id"], "kind": n["kind"], "default": n.get("default", "")}
+        for n in process.get("nodes", {}).values() if n["kind"].endswith("Gateway")]
+    return {"gateways": gateways,
+        "branch_modes": sorted({{"exclusiveGateway": "conditional", "parallelGateway": "parallel"}[n["kind"]]
+            for n in gateways if n["kind"] in SUPPORTED_GATEWAYS}),
+        "unsupported_gateways": [n for n in gateways if n["kind"] not in SUPPORTED_GATEWAYS]}
 
 
 def compile_evidence(raw, input_dir):
@@ -100,7 +109,15 @@ def compile_evidence(raw, input_dir):
                 elif identifier:
                     if identifier in nodes:
                         raise ValueError(f"{pid}: duplicate node {identifier}")
-                    nodes[identifier] = {"id": identifier, "kind": kind, "name": element.get("name", ""), "role": roles.get(identifier)}
+                    nodes[identifier] = {"id": identifier, "kind": kind, "name": element.get("name", ""), "role": roles.get(identifier),
+                        "default": element.get("default", ""),
+                        "documentation": element.findtext("b:documentation", default="", namespaces=NS)}
+                    # Preserve assignment/extensions and multi-instance completion expressions;
+                    # sequential execution alone does not imply all/any approval semantics.
+                    for child in element:
+                        child_kind = child.tag.rsplit("}", 1)[-1]
+                        if child_kind in {"multiInstanceLoopCharacteristics", "humanPerformer", "potentialOwner", "extensionElements"}:
+                            nodes[identifier].setdefault("behavior_evidence", []).append(ET.tostring(child, encoding="unicode"))
             for flow in flows:
                 if flow["source"] not in nodes or flow["target"] not in nodes:
                     raise ValueError(f"{pid}: unresolved flow endpoints")
@@ -110,8 +127,13 @@ def compile_evidence(raw, input_dir):
                 if node["kind"] == "exclusiveGateway":
                     evidence["diagnostics"].append({"code": "BPMN_BRANCH_REVIEW", "process": pid, "node": node["id"],
                         "message": "Verify mutual exclusivity against source scenarios; natural-language conditions are not executable guards."})
-            evidence["processes"][pid] = {"id": pid, "name": process.get("name", ""), "source": relative,
+            compiled = {"id": pid, "name": process.get("name", ""), "source": relative,
                 "executable": process.get("isExecutable") == "true", "nodes": nodes, "flows": flows}
+            compiled["workflow_shape"] = workflow_shape(compiled)
+            for gateway in compiled["workflow_shape"]["unsupported_gateways"]:
+                evidence["diagnostics"].append({"code": "BPMN_PROFILE_REVIEW", "process": pid,
+                    "node": gateway["id"], "message": "Outside the linear/conditional/parallel profile; preserve source and review scope, do not silently reinterpret."})
+            evidence["processes"][pid] = compiled
         evidence["enabled"] = evidence["enabled"] or bool(evidence["processes"])
     coverage_path="reference/bpmn/coverage.json"
     if (root / coverage_path).exists():

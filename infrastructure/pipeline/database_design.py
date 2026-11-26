@@ -43,6 +43,19 @@ AUTHORIZATION_FIELDS = {
     "startup_rows": {**STRINGS, "description": "Existing insertion-IR IDs establishing roles, memberships, policy grants and organization hierarchy required by this resolver. Empty only when no persisted startup prerequisite is needed, explained in policy_resolution."},
 }
 
+WORKFLOW_FIELDS = {
+    "processes": {"type": "array", "items": {"type": "object", "properties": {
+        "id": {**STRING, "description": "Stable source process ID, shared across requirements."},
+        "source_refs": STRINGS,
+        "persistence": {**STRINGS, "description": "Canonical table.field mappings for instance, active tasks/branches, participant snapshots, decisions and version/idempotency; explain reused business tables."},
+        "nodes": {**STRINGS, "description": "Per node: stable ID, kind, participants resolver, all/any approval rule, rejection and empty-participant behavior. Do not infer approval from a status label."},
+        "edges": {**STRINGS, "description": "Per edge: ID, source/target IDs, condition and priority/default; per parallel split: matching join and activated-branch completion rule."},
+        "enforcement_entry": {**STRING, "description": "Shared backend module/function planned location, trusted inputs, result, atomic state/side-effect updates and retry/concurrency semantics; not proof of implementation."},
+        "startup_rows": {**STRINGS, "description": "Insertion IR IDs for required participants, memberships, definitions and initial instances, if any."},
+        "decision": {**STRING, "description": "Initial/terminal states, this requirement's actions and persistence decisions; explicit assumptions where source is incomplete."},
+    }, "required": ["id", "source_refs", "persistence", "nodes", "edges", "enforcement_entry", "startup_rows", "decision"], "additionalProperties": False}},
+}
+
 REVIEW_FIELDS = {
     "requirement_id": {**STRING, "description": "Exact requirement ID."},
     "entities": {**STRINGS, "description": "Canonical tables supporting this requirement, including startup-only tables when relevant."},
@@ -56,6 +69,9 @@ REVIEW_FIELDS = {
     "authorization": {"type": "object", "properties": AUTHORIZATION_FIELDS,
         "required": list(AUTHORIZATION_FIELDS), "additionalProperties": False,
         "description": "Executable authorization handoff, not just field effects. For a public requirement use required=false, empty mappings/references/rows and explain why in policy_resolution."},
+    "workflow": {"type": "object", "properties": WORKFLOW_FIELDS,
+        "required": list(WORKFLOW_FIELDS), "additionalProperties": False,
+        "description": "Optional workflow design handoff. Empty processes only after review finds no workflow; absent means legacy/unreviewed, never proof of no workflow."},
 }
 
 
@@ -78,7 +94,11 @@ def validate_review(schema, rid, review):
 def save_review(inserts, requirement_id, **review):
     previous = inserts.document["requirement_reviews"].get(requirement_id, {})
     review.setdefault("data_actions", previous.get("data_actions", []))
+    if "workflow" not in review and "workflow" in previous:
+        review["workflow"] = previous["workflow"]
     review["rows"] = list(dict.fromkeys([*review["rows"], *review.get("authorization", {}).get("startup_rows", [])]))
+    workflow_rows = [row for process in review.get("workflow", {}).get("processes", []) for row in process.get("startup_rows", [])]
+    review["rows"] = list(dict.fromkeys([*review["rows"], *workflow_rows]))
     missing = set(review["rows"]) - inserts.document["rows"].keys()
     if missing:
         raise ValueError(f"{requirement_id}: unknown startup IR row IDs {sorted(missing)}")
@@ -106,6 +126,8 @@ def sync_requirement_support(schema, inserts):
             "startup_rows": review["rows"], "obligation": obligation,
             "authorization": review.get("authorization", {}),
             "data_actions": review.get("data_actions", [])}
+        if "workflow" in review:
+            support[rid]["workflow"] = review["workflow"]
         if "uses_request_session" in review:
             support[rid]["uses_request_session"] = review["uses_request_session"]
     schema["requirement_support"] = support
@@ -114,10 +136,11 @@ def sync_requirement_support(schema, inserts):
 class DatabasePlanAgent(DatabaseDesignAgent):
     """One shared design context, with an explicit sequential review cursor."""
 
-    def __init__(self, schema, sources, inserts, nodes, tests, visuals, authorization_by_requirement=None, **options):
+    def __init__(self, schema, sources, inserts, nodes, tests, visuals, authorization_by_requirement=None, workflow_by_requirement=None, **options):
         super().__init__(schema, sources, **options)
         self.inserts, self.nodes, self.tests, self.visuals = inserts, nodes, tests, visuals
         self.authorization_by_requirement = authorization_by_requirement or {}
+        self.workflow_by_requirement = workflow_by_requirement or {}
         self.cursor = 0
         self.initialized = False
         self.completion_tool_name = "finish_initial_plan"
@@ -186,6 +209,23 @@ Use read_requirement_visuals if the current test needs more concrete data eviden
 Call record_database_review once per requirement even when no change is needed.
 It returns the next requirement. After traversal you may revise an earlier review by ID.
 Do not simulate a traversal in a single summary.
+WORKFLOW HANDOFF
+For workflow requirements record workflow.processes, reusing the same process IDs,
+persistence model and shared enforcement_entry across leaves. Review the source BPMN,
+text, scenarios and tests together. Default to forward linear execution; conditional
+(exclusive choice with priority/default) and parallel (fork/join of activated branches)
+are separate node kinds and may coexist. Approval all/any is PER TASK, not per process.
+Record participant resolution from trusted identity/membership and snapshot participants
+on activation; one decision per participant/task. All means all eligible participants
+approve; any means one approves. Specify rejection and zero-participant behavior
+separately, never silently bypass approval. Preserve source-specific behavior and record
+assumptions rather than silently converting unsupported constructs.
+Allocate all necessary durable instances, tasks, decisions, join progress and concurrency
+fields now, with exact obligation reads/writes and required insertion IR rows. Reuse
+business tables when sufficient. Cover atomic side effects, idempotency and restart.
+The backend cannot add schema or startup data. Read earlier reviews before choosing a
+second representation for a shared process. No workflow requirement: processes may be
+empty; absent workflow on old reviews is unknown, not a negative assertion.
 Resolve data gaps while reviewing the requirement. If a test expects a pre-existing
 record, add or update its IR row and required related rows now, filling unobserved
 values with the smallest consistent assumptions. Record those assumptions with the
@@ -205,7 +245,7 @@ design. Once traversal finishes, call finish_database_plan.
                 {"type": "object", "properties": {"request_session_read": STRINGS},
                     "required": ["request_session_read"], "additionalProperties": False}, self.finish_initial_plan),
             AgentTool("record_database_review", "Record the current requirement decision and advance to the next node.",
-                {"type": "object", "properties": REVIEW_FIELDS, "required": list(REVIEW_FIELDS), "additionalProperties": False},
+                {"type": "object", "properties": REVIEW_FIELDS, "required": [key for key in REVIEW_FIELDS if key != "workflow"], "additionalProperties": False},
                 self.record_review),
             AgentTool("finish_database_plan", "Validate both designs after every requirement has been reviewed.",
                 {"type": "object", "properties": {"summary": STRING}, "required": ["summary"], "additionalProperties": False},
@@ -222,6 +262,7 @@ design. Once traversal finishes, call finish_database_plan.
         node = self.nodes[self.cursor]
         return {"position": self.cursor + 1, "total": len(self.nodes), "requirement": node,
             "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
+            "workflow_evidence": self.workflow_by_requirement.get(node["id"], {}),
             "source_tests": self.tests.get(node["id"], [])}
 
     def finish_initial_plan(self, request_session_read):
@@ -290,7 +331,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     evidence = compile_evidence(raw, input_dir)
     design_input = {"template_auth": contract(arc_dir.parent), "source_data": raw.get("data", []),
         "authorization": evidence.get("authorization", {}), "processes": evidence.get("processes", {})}
-    signature = source_fingerprint({"version": "schema_insert_ir_v7_data_actions", "evidence": design_input,
+    signature = source_fingerprint({"version": "schema_insert_ir_v8_workflow_evidence", "evidence": design_input,
         "requirements": nodes, "test_files": source_tests.files, "er": sources, "visuals": visuals})
     save_json(arc_dir / "backend_evidence.json", evidence)
     schema_path, ir_path = arc_dir / "db_schema.json", arc_dir / "db_insert_ir.json"
@@ -314,12 +355,15 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     inserts.save()
     DemoConsole(pause).show("Database | Schema and insertion IR", f"Review {len(nodes)} requirement nodes before generating SQL.")
     authorization_by_requirement = {}
+    workflow_by_requirement = {}
     for node in nodes:
-        authorization = scoped_evidence(evidence, node["id"]).get("authorization", {})
+        scoped = scoped_evidence(evidence, node["id"])
+        workflow_by_requirement[node["id"]] = scoped.get("processes", {})
+        authorization = scoped.get("authorization", {})
         authorization_by_requirement[node["id"]] = {
             key: authorization[key] for key in ("policies", "hierarchy") if key in authorization}
     agent = DatabasePlanAgent(schema, sources, inserts, nodes, tests, visuals,
-        authorization_by_requirement=authorization_by_requirement,
+        authorization_by_requirement=authorization_by_requirement, workflow_by_requirement=workflow_by_requirement,
         persist=lambda: save_json(schema_path, schema))
     result = agent.run({"task": "Build initial schema and insertion IR, then review each requirement's data actions.", **design_input},
         max_turns=max_turns + 5 * len(nodes))

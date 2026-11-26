@@ -23,6 +23,7 @@ COMMON = {'description': {'type': 'string'}, 'name': {'type': 'string'},
     'direct_write': {**STRINGS, 'description': 'Actual persistent fields changed by this operation itself, excluding callees'},
     'callees': {**STRINGS, 'description': 'Directly called internal module IDs; total read/write and callers are derived'},
     'implementation': {'type': 'string', 'description': 'Concrete backend/src/*.ts implementation file'},
+    'workflow': {**SHAPE, 'description': 'Reviewed machine, transition, branch and approval binding for workflow capabilities.'},
     'precondition': STRINGS, 'postcondition': STRINGS, 'errors': STRINGS,
     'source_refs': STRINGS}
 REQUIRED = ['description','name','input','output','direct_read','direct_write','callees','implementation']
@@ -176,6 +177,18 @@ backend/src/auth-extensions.ts before the host guard, only for source-required a
 access. Never remove the global guard to make one endpoint public. Reuse supplied
 landing_files helper contents without rereading them. Older outputs may lack the helper;
 follow their actual published session contract without importing nonexistent files.
+WORKFLOW INHERITANCE
+Use database_design.workflow.processes when present as the reviewed persistence and
+behavior design, together with source scenarios. Missing legacy handoff does not mean
+no workflow. Only implement source-required actions. Publish workflow bindings with
+process/node/edge IDs and the actual shared enforcement_entry in API/module metadata.
+Reuse that entry across leaves and resolve actors through the trusted session. Implement
+conditional selection and parallel activated-branch joins distinctly; all/any approval
+is per task with persisted participant snapshots and decisions. Preserve explicit
+rejection/empty-participant policy, transactional side effects and idempotent retries.
+Never substitute a status toggle or in-memory counter for required durable coordination.
+If reviewed schema/obligations cannot support the behavior, report_blocker with evidence,
+retain the best runnable snapshot and continue; do not edit schema/seeds or return upstream.
 require_dependency declares a
 necessary library; host manages installation/scripts. No production fixture shortcuts,
 WHEN pre-execution, mocks or test-sensitive code. Preserve source facts and existing data.

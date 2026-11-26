@@ -122,6 +122,14 @@ as required. Browser cookies are browser-managed; never set Cookie or read HttpO
 Use a shared client for actual CSRF/session/error conventions. Client permission controls
 must match server behavior. Handle source-required loading/empty/error/denied, form
 validation, workflow states and persistence after reload. Avoid stale async updates.
+For workflow pages, use the backend-published workflow binding as the only source of
+state transitions. Conditional branches follow the server decision, parallel branches
+show fork/join progress, countersign requires every eligible approval, and any_sign
+completes after one eligible approval. Approval, rejection, delegation and cancellation
+are real API actions with returned participant and decision state when required by the
+source; do not invent these actions for every workflow. Respect server rejection and
+empty-participant behavior separately from all/any positive approval. Never count approvals
+locally, advance status in component state, or use Arco Steps/Tag as an approval engine.
 Choose ONE submission owner, e.g. Form.onSubmit. Do not post again in onClick or effects.
 Maintain a per-operation pending flag; retries preserve actual protocol idempotency rules.
 Do not add global request deduplication that suppresses legitimate separate operations.

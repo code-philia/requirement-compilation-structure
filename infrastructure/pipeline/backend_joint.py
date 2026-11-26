@@ -36,7 +36,7 @@ def traversal(tree):
 
 def implementation_inputs(graph, schema, rid):
     records = closure(graph, roots(graph,rid))
-    return {'version':'native_joint_backend_v10_request_session', 'schema':schema['entities'],
+    return {'version':'native_joint_backend_v11_workflow_handoff', 'schema':schema['entities'],
         'request_session_read':schema.get('request_session_read'),
         'database_design':schema['requirement_support'][rid],
         'capabilities':{key:{k:v for k,v in record.items() if k not in {'callers','status'}} for key,record in records.items()} or {'source_backend':True}}
