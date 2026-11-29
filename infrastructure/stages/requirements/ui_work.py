@@ -83,6 +83,8 @@ def apply_assignments(inventory, assignments):
             warnings.append({'id':identity, 'issue':'Map only listed server actions to existing leaf IDs.'})
             continue
         entries[identity] = {**(earlier or {}), **assignment, 'id':identity, 'owner':owner}
+        if earlier and 'menu_path' in earlier:
+            entries[identity]['menu_path'] = earlier['menu_path']
     if warnings:
         inventory.setdefault('assignment_diagnostics', []).extend(warnings)
     return warnings

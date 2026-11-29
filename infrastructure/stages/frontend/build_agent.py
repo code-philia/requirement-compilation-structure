@@ -25,7 +25,13 @@ ENTRY_BINDING = {'type':'object','properties':{
     'ui_id':{'type':'string'}, 'target':{'type':'string'},
     'menu_id':{'type':'string','description':'Actual registered static menu ID when using appMenu; omit for custom/dynamic menus.'},
     'parameter_sources':{'type':'object','additionalProperties':{'type':'string'}},
+    'view_parameters':{'type':'object','additionalProperties':{'type':'string'},
+        'description':'Fixed query/tab/filter values that select the intended view, when applicable.'},
     'action_apis':{'type':'object','additionalProperties':STRINGS},
+    'page_content':{'type':'string',
+        'description':'For a menu/page, identify the actual rendered business component and its data or meaningful empty state.'},
+    'behavior_evidence':{'type':'object','additionalProperties':{'type':'string'},
+        'description':'After implementation, map exact action text to a short source trace: control/handler -> adapter or UI state -> visible outcome. Include the prerequisite or explicit commit point when relevant.'},
     'disposition':{'type':'string','enum':['frontend_unimplemented','missing_backend','insufficient_evidence']},
     'evidence':STRINGS},'additionalProperties':False}
 READ_TOOLS = {'read_file','list_files','search_files','get_backend_apis','get_ui_design','retrieve_schema'}
@@ -134,6 +140,35 @@ Choose ONE submission owner, e.g. Form.onSubmit. Do not post again in onClick or
 Maintain a per-operation pending flag; retries preserve actual protocol idempotency rules.
 Do not add global request deduplication that suppresses legitimate separate operations.
 
+BEHAVIOR REVIEW BEFORE FINISHING
+Trace the successful path in the actual changed code before finish_requirement, even
+if supplied tests only open the page. For a mutation, trace the control and handler,
+validation success/error, selected ID and adapter call, then resulting visible state.
+Opening a new/edit form loads options and defaults and leaves mutations to an explicit
+user command, unless the source explicitly creates a persisted draft on entry.
+Cancel leaves no unintended row. If a separate save succeeds before a follow-up
+transition fails, keep its real ID and report the partial outcome so retry cannot
+create another row. Render meaningful errors for failed loading and submission.
+For each required selector, trace the initial/dependent load, authorized eligible
+rows, actual response envelope, label and submitted value. Use the reviewed
+business_prerequisites and supporting_business_prerequisites to identify the startup
+data or earlier user action. Show a meaningful empty or failed state and the
+source-supported way to obtain choices where
+available. Do not invent values or bypass valid server guards.
+Use persistent visible labels for distinct filters; group range inputs under their
+field label and distinguish the endpoints. A placeholder or aria-label alone does
+not identify a filter visually after input. Use one required marker from the form
+library or shared label helper. Keep labels, validation, and accessible names aligned.
+For a menu destination verify the actual business body renders, including real empty
+states, required controls and initial data loading. For editor/detail actions keep
+their owning menu highlighted without promoting the internal route to a separate menu.
+Record page_content for implemented menu and page entries, naming the real component
+and one source-required business section or meaningful empty state.
+Record compact behavior_evidence for each listed server action after wiring. Cite the
+actual handler/adapter and visible result, especially for required lookups, mutations
+and transitions. Re-save the affected entry bindings with their existing route/API
+fields. Source inspection and supplied test coverage are recorded separately.
+
 SUPPLIED TESTS ARE READONLY
 Source tests are copied byte-for-byte from input/tests. Their filenames (requirement IDs)
 select acceptance, not generated SCN title patterns. Read task.source_test_paths and
@@ -179,9 +214,11 @@ Use task.ui_work, assigned before backend implementation. Own each listed entry;
 reuse an existing page, action or published API when appropriate. In save_design
 entry_bindings, use the exact work ID and link it to the real UI ID and target
 (route or owning page action). For dynamic routes describe parameter_sources.
+Record fixed query/tab/filter selections in view_parameters when entries share a route.
 For appMenu include its actual menu_id; for a dynamic menu identify the resolver in evidence.
 Map each listed server action to actual API IDs in action_apis, including shared
-APIs. The binding documents real code: do not substitute it for router or event
+APIs. Prefer the published action_capabilities links when selecting the API for a
+specific reviewed action. The binding documents real code: do not substitute it for router or event
 wiring. Call inspect_entries after wiring and fix concrete local findings before
 finishing. Custom/dynamic registries may need source inspection; a static miss
 alone does not establish a backend defect. For a demonstrated missing backend
@@ -194,9 +231,11 @@ accepts an exact concrete registered route. A wildcard page, title-only shell, b
 path display, or a menu API response must never count as business implementation.
 When using the same page for several entries, bind the exact view (tab/filter/parameters)
 and let that page load real data or show its real empty state. For a required entry that
-still cannot be delivered, keep it in the ownership report with the specific disposition
-and evidence; render it as unavailable and do not navigate to it. A direct visit to an
-unimplemented path must show a clear unavailable/not-found state, not a success page.
+still cannot be delivered, keep its specific disposition and evidence in the ownership
+report. Show unavailable only for confirmed gaps. An inconclusive scan or search must
+remain unverified; inspect the actual router or menu resolver before changing its
+runtime behavior. A direct visit to a confirmed unimplemented path shows an explicit
+unavailable/not-found state.
 Use task.navigation as global navigation evidence and the actual shared runtime registry
 (frontend/src/navigation.ts when supplied). Keep menus, routable pages and page actions
 separate. Only source menu evidence or explicit requirement prose warrants a menu entry;
@@ -399,7 +438,18 @@ class FrontendBuildAgent(BaseAgent):
             self.completed = None
         self.persist(self.plan)
         return {'saved':list(items),'uses':uses,'reference_diagnostics':warnings,'external_references':external,
+            'entry_binding_findings':self.entry_binding_findings(),
             'next_action':'Design is retained. Resolve source-relevant missing links as needed, then begin_implementation; do not resubmit unrelated records.'}
+
+    def entry_binding_findings(self):
+        bindings = self.plan.get('entry_bindings', {}).get(self.rid, {})
+        findings = {}
+        for entry in self.task.get('ui_work', []):
+            identity = entry['id']
+            mapping = bindings.get(identity, {}).get('action_apis', {})
+            if missing := [action for action in entry.get('server_actions', []) if not mapping.get(action)]:
+                findings[identity] = missing
+        return findings
 
     def inspect_entries(self):
         return diagnose_entries(self.files.output, self.task.get('ui_work', []), self.plan, self.backend)
@@ -435,6 +485,7 @@ class FrontendBuildAgent(BaseAgent):
         self.on_phase(self.phase)
         self.tools = {tool.name:tool for tool in self.build_tools()}
         return {'phase':self.phase,'source_test_paths':self.task['source_test_paths'],
+            'entry_binding_findings':self.entry_binding_findings(),
             'next_action':'Implement every mapped action against the existing backend APIs: real request, exact response extraction and visible update. Use edit_file, then finish_requirement. Do not write tests.'}
 
     def file_call(self, name, arguments):
@@ -466,6 +517,8 @@ class FrontendBuildAgent(BaseAgent):
             raise ValueError('Explain and cite why no source browser behavior belongs to this leaf')
         if self.task.get('source_test_paths'):
             raise ValueError('This requirement has supplied browser tests and cannot be skipped')
+        if self.task.get('ui_work'):
+            raise ValueError('This leaf owns source UI work. Implement its entries or record a concrete blocker with evidence.')
         self.plan = deepcopy(self.initial_plan)
         self.plan['requirements'][self.rid] = []
         self.plan['notes'][self.rid] = reason
@@ -532,7 +585,8 @@ class FrontendBuildAgent(BaseAgent):
         self.completed = None
         result = self.run_tests()
         if result.get('status')=='GREEN':
-            self.completed = {'status':'GREEN','checks':self.last_test_result['checks'],'phase':'implemented'}
+            self.completed = {'status':'GREEN','checks':self.last_test_result['checks'],'phase':'implemented',
+                'unmapped_server_actions':self.entry_binding_findings()}
             return self.verification_feedback(self.completed)
         return result
 

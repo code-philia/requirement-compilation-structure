@@ -61,6 +61,16 @@ the real APIs/modules that support it, reusing existing capabilities even when a
 leaf owns their code. Menu visibility and page routes do not themselves implement
 business operations. Do not invent API actions for visual-only evidence. If a required
 server action cannot use completed database artifacts, follow the existing blocker path.
+With associate_requirement link each task.ui_work server action (exact text) to its
+real HTTP API IDs. Internal-only modules still use module_ids. Review uncovered
+actions before coding. For required lookups, expose the eligible values from the
+reviewed business_prerequisites with stable IDs and labels. Keep filter echoes
+separate from option data. Opening an editor or loading defaults is read-only
+unless the source explicitly requires creating a draft at entry. Persist on the
+explicit save/submit command. Trace each mutation through the real registered
+handler, selected ID, authorization, state guard, related writes and result.
+Make effects of one business operation atomic. Preserve separate operations and
+valid rejection rules specified by the source.
 The only budget is up to 10 implementation compile/fix iterations (configurable).
 Publishing cached GREEN does not consume it. Repeated
 unchanged failures reuse diagnostics but still count as retries. Source
@@ -271,8 +281,9 @@ class BackendBuildAgent(BaseAgent):
                 {'type':'object','properties':{'id':{'type':'string'},'definition':{'type':'object',
                     'properties':fields,'required':required,'additionalProperties':False}},
                  'required':['id','definition'],'additionalProperties':False},bind_kind(kind)))
-        tools += [AgentTool('associate_requirement','Associate this leaf with API entry IDs and internal module roots.',
-                {'type':'object','properties':{'api_ids':STRINGS,'module_ids':STRINGS},'required':['api_ids','module_ids'],'additionalProperties':False},self.associate),
+        tools += [AgentTool('associate_requirement','Associate API entries and module roots. Map exact task.ui_work server actions to associated HTTP API IDs.',
+                {'type':'object','properties':{'api_ids':STRINGS,'module_ids':STRINGS,
+                    'action_api_ids':{'type':'object','additionalProperties':STRINGS}},'required':['api_ids','module_ids'],'additionalProperties':False},self.associate),
             AgentTool('patch_capabilities','Correct existing designs using only changed fields, e.g. direct_read or callees; no source edit or test rerun needed for metadata alone.',
                 {'type':'object','properties':{'patches':{'type':'array','items':{'type':'object','properties':{
                     'id':{'type':'string'},'changes':{'type':'object','properties':{**COMMON,**API_FIELDS},
@@ -373,8 +384,12 @@ class BackendBuildAgent(BaseAgent):
         self.persist(self.graph)
         return {'saved':id, 'note':'Forward module references may be defined before begin_implementation/finish_requirement'}
 
-    def associate(self, api_ids, module_ids):
+    def associate(self, api_ids, module_ids, action_api_ids=None):
         api_ids, module_ids = list(dict.fromkeys(api_ids)), list(dict.fromkeys(module_ids))
+        action_links = self.graph.setdefault('action_capabilities', {})
+        if action_api_ids is not None and action_links.get(self.rid) != action_api_ids:
+            action_links[self.rid] = deepcopy(action_api_ids)
+            self.revision += 1
         if (self.graph['requirements'].get(self.rid) != api_ids
                 or self.graph['requirement_modules'].get(self.rid) != module_ids):
             self.revision += 1
@@ -434,7 +449,11 @@ class BackendBuildAgent(BaseAgent):
                     extra_session_routes.setdefault(rid, {})[identity] = extra_reads
             if owners:
                 extra_owners[rid] = owners
-        return {'obligation_mismatches':mismatches, 'extra_effect_owners':extra_owners,
+        action_links = self.graph.get('action_capabilities', {}).get(self.rid, {})
+        api_ids = set(self.graph['requirements'].get(self.rid, []))
+        actions = dict.fromkeys(action for entry in self.task.get('ui_work', []) for action in entry['server_actions'])
+        unmapped = [action for action in actions if not (set(action_links.get(action, [])) & api_ids)]
+        return {'obligation_mismatches':mismatches, 'unmapped_server_actions':unmapped, 'extra_effect_owners':extra_owners,
             'extra_shared_session_routes':extra_session_routes,
             'instruction':'Cover missing effects with real code and callee links. Remove extra effects from both '
                 'the proposed implementation and its metadata, or use a narrower capability. Preserve earlier '
@@ -522,6 +541,7 @@ class BackendBuildAgent(BaseAgent):
                 'initial_operation':('append' if target.stat().st_size == 0 else 'replace') if exists else 'create',
                 'context_reference':'Initial landing_files or earlier read_file; read only if content is missing/changed.'}
         return {'phase':self.phase,'design_completed':True,
+            'unmapped_server_actions':feedback['unmapped_server_actions'],
             'transport_file': SERVER,
             'design_reference':'Earlier saved upsert/patch calls in this conversation; get_capabilities for a named missing contract.',
             'implementation_targets':targets,
@@ -547,7 +567,8 @@ class BackendBuildAgent(BaseAgent):
         if self.changed_capabilities:
             raise ValueError('Proposed capability changes must be implemented, not published by skipping')
         self.associate([],[])
-        self.completed = {'status':'GREEN','backend_disposition':'frontend_or_container_only','reason':reason}
+        self.completed = {'status':'GREEN','backend_disposition':'frontend_or_container_only','reason':reason,
+            'unmapped_server_actions':self.design_feedback()['unmapped_server_actions']}
         return self.completed
 
     def change_repair_strategy(self, diagnosis, evidence, actions):
@@ -677,7 +698,8 @@ class BackendBuildAgent(BaseAgent):
         result = self.check_compilation()
         if result.get('status') != 'GREEN':
             return result
-        self.completed = {'status':'GREEN','phase':'implemented','checks':self.last_compile_result['checks']}
+        self.completed = {'status':'GREEN','phase':'implemented','checks':self.last_compile_result['checks'],
+            'unmapped_server_actions':feedback['unmapped_server_actions']}
         return self.verification_feedback(self.completed)
 
     def _exhausted(self, reason):

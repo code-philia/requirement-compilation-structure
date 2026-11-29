@@ -117,6 +117,10 @@ with setFieldsValue/resetFields or controlled state. initialValues is not an asy
 Arco Input/Select/InputNumber/Checkbox onChange receives value/checked, not event.target.
 Button.type controls visual style; htmlType="submit" submits a form. Use one submission
 owner, typically Form.onSubmit; a Modal onOk can call form.submit, but must not also post.
+With the installed Arco Promise API, await form.validate() to obtain the values on
+success and handle a rejected promise as validation failure. Continue the intended
+operation with those values; never treat resolved values as errors or submit after
+catching a validation rejection. For custom buttons set the submission behavior explicitly.
 Modal/Drawer visibility is visible, not open. Use loading/confirmLoading and preserve
 user input/error feedback on failures. Table uses data, rowKey and columns, not dataSource.
 Row actions close over the actual record; server pagination/filter/sort use canonical APIs.

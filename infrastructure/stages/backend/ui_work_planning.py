@@ -17,6 +17,7 @@ STRINGS = {'type':'array','items':STRING}
 ASSIGNMENT = {'type':'object','properties':{
     'id':STRING, 'owner':STRING, 'kind':{'type':'string','enum':['menu','page','action']},
     'label':STRING, 'source_refs':STRINGS, 'actions':STRINGS, 'server_actions':STRINGS,
+    'menu_path':{**STRINGS, 'description':'Exact source menu breadcrumb for a prose-only menu entry. Observed paths are compiler-owned.'},
     'server_owners':{'type':'object','additionalProperties':STRING,
         'description':'For a server action owned by a different reviewed leaf, map its exact text to that leaf ID.'},
     'shared_shell':{'type':'boolean','description':'Explicit shared shell/navigation work that should precede business pages.'}},
@@ -37,9 +38,16 @@ for genuine source-required work only described in prose or scenarios. Keep menu
 route and page-local actions distinct. Use linked captures, scenarios and exact
 source refs, leaving unresolved ownership open. Query selected nodes/pages only when
 needed. A navigation item or button label alone does not prove a business operation.
+Only the observed menu tree or explicit source prose about menu placement establishes
+a menu item. Requirement headings and addressable editors/details do not establish
+another menu level. Internal pages retain the selection of their owning menu.
+For prose-only menu work cite the exact source node/step that describes the menu and
+record its menu_path if known. Keep observed menu paths unchanged.
 
 Record actions and the subset that needs server behavior. The published database
 design, startup data, data_actions and obligations are already complete and read-only.
+Include row commands, required form options and state transitions described inside a
+shared page. Record opening a form separately from submitting a mutation.
 Keep ownership of persistent behavior aligned with the reviewed leaf. A page owner
 may consume an action belonging to another leaf via a shared API. Use server_owners
 for those actions (unlisted actions default to the page owner). Do not move or expand
@@ -104,7 +112,7 @@ def prepare_ui_work(arc_dir, input_dir, raw, tree, schema):
         inventory['inventory_note'] = evidence_note
     visuals = read_artifact(arc_dir, 'visual_analysis.json') if (arc_dir/'visual_analysis.json').is_file() else {}
     support = schema.get('requirement_support', {})
-    digest = fingerprint({'version':1, 'source':raw, 'ui':evidence.get('source_hashes', {}),
+    digest = fingerprint({'version':2, 'source':raw, 'ui':evidence.get('source_hashes', {}),
         'inventory':inventory, 'visuals':visuals, 'database_reviews':support})
     previous = load_work(arc_dir)
     if previous.get('input_sha256') == digest and previous.get('status') == 'complete':

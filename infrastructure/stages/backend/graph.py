@@ -114,7 +114,15 @@ def publish_graph(arc_dir, graph):
     endpoints = {key: {**deepcopy(record), 'transport': {'id': key, 'server': SERVER, 'client': CLIENT},
         'usage': json.dumps({'input': record['input'], 'output': record['output'],
         'errors': record.get('errors', [])}, ensure_ascii=False)} for key, record in graph['apis'].items()}
-    save_json(arc_dir / 'backend_endpoints.json', {'apis': endpoints, 'requirements': graph['requirements']})
+    action_capabilities = {}
+    for rid, actions in graph.get('action_capabilities', {}).items():
+        allowed = set(graph['requirements'].get(rid, [])) & endpoints.keys()
+        accepted = {action: linked for action, ids in actions.items()
+            if (linked := [identity for identity in ids if identity in allowed])}
+        if accepted:
+            action_capabilities[rid] = accepted
+    save_json(arc_dir / 'backend_endpoints.json', {'apis': endpoints, 'requirements': graph['requirements'],
+        'action_capabilities': action_capabilities})
     save_json(arc_dir / 'backend_capabilities.json', {'modules': graph['modules'], 'requirements': graph['requirement_modules']})
     inventory = {'apis': endpoints, 'modules': graph['modules'], 'requirements': graph['requirements'],
         'module_requirements': graph['requirement_modules']}

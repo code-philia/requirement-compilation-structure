@@ -66,6 +66,7 @@ REVIEW_FIELDS = {
     "reason": {**STRING, "description": "Feature-level design. State what is persisted (and where), computed, externally supplied, or kept only in UI state, plus how startup prerequisites are met."},
     "assumptions": {**STRINGS, "description": "Values or relationships inferred from evidence. Empty when directly supported."},
     "data_actions": {**STRINGS, "description": "Concise business actions affecting persisted data, startup state or authorization, with requirement/step reference. Exclude navigation, layout and other UI-only actions."},
+    "business_prerequisites": {**STRINGS, "description": "Short action -> eligible data and scope -> startup IR IDs or source-backed producer action. Include required selectors and positive paths across modules. Keep unsupported assumptions explicit."},
     "authorization": {"type": "object", "properties": AUTHORIZATION_FIELDS,
         "required": list(AUTHORIZATION_FIELDS), "additionalProperties": False,
         "description": "Executable authorization handoff, not just field effects. For a public requirement use required=false, empty mappings/references/rows and explain why in policy_resolution."},
@@ -94,6 +95,7 @@ def validate_review(schema, rid, review):
 def save_review(inserts, requirement_id, **review):
     previous = inserts.document["requirement_reviews"].get(requirement_id, {})
     review.setdefault("data_actions", previous.get("data_actions", []))
+    review.setdefault("business_prerequisites", previous.get("business_prerequisites", []))
     if "workflow" not in review and "workflow" in previous:
         review["workflow"] = previous["workflow"]
     review["rows"] = list(dict.fromkeys([*review["rows"], *review.get("authorization", {}).get("startup_rows", [])]))
@@ -126,6 +128,8 @@ def sync_requirement_support(schema, inserts):
             "startup_rows": review["rows"], "obligation": obligation,
             "authorization": review.get("authorization", {}),
             "data_actions": review.get("data_actions", [])}
+        if review.get("business_prerequisites"):
+            support[rid]["business_prerequisites"] = review["business_prerequisites"]
         if "workflow" in review:
             support[rid]["workflow"] = review["workflow"]
         if "uses_request_session" in review:
@@ -166,6 +170,17 @@ choices in reason so backend and frontend follow the same design. Repair the sch
 and IR as needed. Declare the complete production backend read/write obligation for
 this requirement as exact table.field symbols, including credential checks, authorization,
 FK lookups, predicates, joins, uniqueness checks and effects of shared modules.
+For each required selector or stateful action, follow the positive path from a fresh
+installation. Record business_prerequisites: which eligible rows/values are needed
+(active state, authorized scope and relationship filters) and their source-backed
+startup IR rows or earlier user action that creates them. List actual startup row IDs
+in rows. Check consistency across related data, such as history and current balances
+when both are persisted. Distinguish source dictionaries/defaults from business data
+earned through earlier actions. A table existing or containing an ineligible row does
+not satisfy a required choice. Keep valid business rejection rules. Never seed an
+operation's expected outcome. After visiting all leaves, revisit a consumer review if
+a later producer changes its prerequisites. For uncertain facts record assumptions
+and use a source-backed preparation path where available.
 At finish_initial_plan record request_session_read ONCE: exact canonical fields read by
 the shared per-request session guard (including session predicates, account validity,
 returned principal and CSRF state). Use [] when it reads no database. Follow the template's
@@ -245,7 +260,7 @@ design. Once traversal finishes, call finish_database_plan.
                 {"type": "object", "properties": {"request_session_read": STRINGS},
                     "required": ["request_session_read"], "additionalProperties": False}, self.finish_initial_plan),
             AgentTool("record_database_review", "Record the current requirement decision and advance to the next node.",
-                {"type": "object", "properties": REVIEW_FIELDS, "required": [key for key in REVIEW_FIELDS if key != "workflow"], "additionalProperties": False},
+                {"type": "object", "properties": REVIEW_FIELDS, "required": [key for key in REVIEW_FIELDS if key not in {"workflow", "business_prerequisites"}], "additionalProperties": False},
                 self.record_review),
             AgentTool("finish_database_plan", "Validate both designs after every requirement has been reviewed.",
                 {"type": "object", "properties": {"summary": STRING}, "required": ["summary"], "additionalProperties": False},
@@ -331,7 +346,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     evidence = compile_evidence(raw, input_dir)
     design_input = {"template_auth": contract(arc_dir.parent), "source_data": raw.get("data", []),
         "authorization": evidence.get("authorization", {}), "processes": evidence.get("processes", {})}
-    signature = source_fingerprint({"version": "schema_insert_ir_v8_workflow_evidence", "evidence": design_input,
+    signature = source_fingerprint({"version": "schema_insert_ir_v9_business_prerequisites", "evidence": design_input,
         "requirements": nodes, "test_files": source_tests.files, "er": sources, "visuals": visuals})
     save_json(arc_dir / "backend_evidence.json", evidence)
     schema_path, ir_path = arc_dir / "db_schema.json", arc_dir / "db_insert_ir.json"

@@ -115,7 +115,7 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
     # Existing source, UI evidence and actual endpoint changes all invalidate stale
     # acceptance. Source import associations protect unrelated accepted pages.
     resume = RequirementCheckpoints(arc_dir,'frontend',raw,lambda rid:{
-        'version':'native_frontend_v12_concrete_menu_targets','source_tests':catalog.fingerprints(rid),'schema':schema,
+        'version':'native_frontend_v13_action_review','source_tests':catalog.fingerprints(rid),'schema':schema,
         'ui_work':work_for(shared_work,rid),'entry_bindings':plan.get('entry_bindings',{}).get(rid,{}),
         'backend':backend,'source_context':contexts[rid],
         'navigation':{'menu':navigation['menu'],'frame_evidence':navigation['frame_evidence']},
@@ -218,10 +218,20 @@ def build_frontend(input_dir, arc_dir, pause=False, max_test_iterations=None, *,
                 for owner in entry.get('server_owners', {}).values())])
             related_apis = list(dict.fromkeys(api_id for owner in api_owners
                 for api_id in backend.get('requirements',{}).get(owner,[])))
+            published_actions = backend.get('action_capabilities', {})
+            action_capabilities = {}
+            for work in current_work:
+                for action in work.get('server_actions', []):
+                    owner = work.get('server_owners', {}).get(action, rid)
+                    if ids := published_actions.get(owner, {}).get(action):
+                        action_capabilities.setdefault(work['id'], {})[action] = ids
             task = {'requirement':contexts[rid], 'database_design':reviewed_design[rid], 'source_test_paths':test_paths,'source_test_root':SOURCE_TEST_ROOT,
                 'source_test_support':[path for path in catalog.files if '/support/' in path],
                 'module_context':list(reversed(ancestors)),
                 'ui_work':current_work,
+                'action_capabilities':action_capabilities,
+                'supporting_business_prerequisites':{owner: prerequisites for owner in api_owners if owner != rid
+                    and (prerequisites := schema.get('requirement_support', {}).get(owner, {}).get('business_prerequisites'))},
                 'navigation':navigation_context(navigation, contexts[rid].get('ui_evidence', {}), rid),
                 'typed_transport': {'enabled': (output/CLIENT).is_file() and (output/'frontend/src/api/client.ts').is_file(),
                     'types':CLIENT,'client':'frontend/src/api/client.ts','entry':'callApi(apiId, request)'},

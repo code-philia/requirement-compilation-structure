@@ -36,7 +36,7 @@ def traversal(tree):
 
 def implementation_inputs(graph, schema, rid):
     records = closure(graph, roots(graph,rid))
-    return {'version':'native_joint_backend_v11_workflow_handoff', 'schema':schema['entities'],
+    return {'version':'native_joint_backend_v12_action_handoff', 'schema':schema['entities'],
         'request_session_read':schema.get('request_session_read'),
         'database_design':schema['requirement_support'][rid],
         'capabilities':{key:{k:v for k,v in record.items() if k not in {'callers','status'}} for key,record in records.items()} or {'source_backend':True}}
@@ -105,7 +105,8 @@ def build_backend(arc_dir, pause=False, max_test_iterations=None, top_k=6, *, in
             'unassigned':sum(not entry.get('owner') for entry in ui_work['entries'].values())}}
     previous = read_artifact(arc_dir,'backend_tdd.json') if (arc_dir/'backend_tdd.json').is_file() else {}
     resume = RequirementCheckpoints(arc_dir,'backend',raw,
-        lambda rid: {**implementation_inputs(graph,schema,rid), 'ui_work':server_work_for(ui_work,rid)})
+        lambda rid: {**implementation_inputs(graph,schema,rid), 'ui_work':server_work_for(ui_work,rid),
+            'action_capabilities':graph.get('action_capabilities', {}).get(rid, {})})
     reference_root = arc_dir/'source_context'
     for rid in tree.requirements:
         save_json(reference_root/evidence_filename(rid), requirement_context(tree,rid))
