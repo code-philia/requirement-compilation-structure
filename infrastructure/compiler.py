@@ -39,7 +39,6 @@ class Compiler:
         self.model_log = model_log
         self.port = port
         self.pause = pause
-        self.artifacts: dict[str, object] = {}
         self.current_stage: str | None = None
         self.report = {"status": "NOT_STARTED", "stages": {}}
 
@@ -64,8 +63,6 @@ class Compiler:
         except Exception as error:
             result = {"status": "FAILED", "error": str(error),
                 "error_type": type(error).__name__, "traceback": traceback.format_exc()}
-            if getattr(error, 'usable_artifacts', None):
-                result['usable_artifacts'] = error.usable_artifacts
             if getattr(error, "failures", None):
                 result.update(status="COMPLETED_WITH_FAILURES", failures=error.failures)
             show_panel("[FAILED] " + stage,
@@ -92,25 +89,15 @@ class Compiler:
             "build_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_endpoints.json"],
         }
         missing = [path for path in required.get(stage, []) if not (self.output_dir / path).is_file()]
-        # Do not use stale deployment/DDL artifacts after a failed current import.
-        gates = {
-            "read_requirements": ["project_initialization"],
-            "build_database": ["read_requirements"],
-            "build_backend": ["build_database"],
-            "build_frontend": ["build_backend", "build_database"],
-        }
-        input_pass = self.report['stages'].get('read_requirements', {})
-        if stage not in {'project_initialization', 'read_requirements'} and input_pass.get('status') in {'FAILED', 'BLOCKED'}:
-            if not input_pass.get('usable_artifacts', {}).get('requirements'):
-                missing.append('current requirement import did not complete')
-        for owner in gates.get(stage, []):
-            result = self.report['stages'].get(owner, {})
-            if (owner == 'build_backend' and result.get('status') == 'COMPLETED_WITH_FAILURES'
-                    and result.get('usable_artifacts', {}).get('backend_endpoints')):
-                # Preserve independent frontend progress. Backend failures remain in the report.
-                continue
-            if result.get('status') in {'FAILED', 'COMPLETED_WITH_FAILURES', 'BLOCKED'}:
-                missing.append('prerequisite stage ' + owner + ' needs repair')
+        names = [name for name, _, _ in PIPELINE]
+        index = names.index(stage)
+        previous = self.report['stages'].get(names[index - 1], {}) if index else {}
+        # Outputs of an unfinished upstream pass are stale even when the files exist.
+        # A built backend still lets the frontend progress while some requirements fail.
+        if previous.get('status') in {'FAILED', 'COMPLETED_WITH_FAILURES', 'BLOCKED'} and not (
+                previous['status'] == 'COMPLETED_WITH_FAILURES'
+                and previous.get('usable_artifacts', {}).get('backend_endpoints')):
+            missing.append('prerequisite stage ' + names[index - 1] + ' needs repair')
         return missing
 
     def _blocked(self, stage, missing):
@@ -120,7 +107,6 @@ class Compiler:
         self.report['stages'][stage] = result
         save_json(self.arc_dir / 'compilation.json', self.report)
         show_panel('[BLOCKED] ' + stage, '\n'.join(missing) + '\nContinuing independent planning/tasks.', tone='waiting')
-        return result
 
     def compile(self, stage: str | None = None, *, from_stage: str | None = None) -> Path:
         """Run selected passes after restoring their previous successful checkpoint."""
@@ -139,7 +125,6 @@ class Compiler:
             if index > 0:
                 restored = rollback_before_stage(self.output_dir, names[index - 1])
             passes = (STAGE_MAP[selected],) if stage is not None else PIPELINE[index:]
-        self.artifacts.clear()
         self.report = {"status": "RUNNING", "stages": {}}
         show_panel("Requirement compiler | Pipeline",
             f"Input: {self.input_dir}\nOutput: {self.output_dir}\nPasses: {len(passes)}\nDetailed model logs: {'enabled' if self.model_log else 'disabled'}")
@@ -147,10 +132,10 @@ class Compiler:
         self.report["selection"] = {"stage": stage, "from_stage": from_stage, "restored": restored}
         self.report.update(run_id=run_id, started_at=timestamp())
         try:
-            for name, function, artifact in passes:
+            for name, function, _ in passes:
                 missing = self._missing_prerequisites(name)
                 if missing:
-                    self.artifacts[artifact] = self._blocked(name, missing)
+                    self._blocked(name, missing)
                     continue
                 if function is project_initialization:
                     result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause)
@@ -158,11 +143,8 @@ class Compiler:
                     result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 elif function is build_backend:
                     result = self._run(name, function, self.arc_dir, input_dir=self.input_dir, pause=self.pause)
-                elif function in (explore_requirement, build_frontend):
-                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 else:
-                    result = self._run(name, function, self.arc_dir, pause=self.pause)
-                self.artifacts[artifact] = result
+                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 # One bounded recovery sweep after neighboring requirements have
                 # produced new shared owners. Accepted requirements are reused by
                 # the existing content/dependency checkpoints, not regenerated.
@@ -180,17 +162,12 @@ class Compiler:
                     for entry in outcomes)
                 progressed = any(entry.get('status') == 'GREEN' for entry in outcomes)
                 if failed and progressed:
-                    previous = dict(self.report['stages'][name])
                     show_panel('Incremental recovery | ' + name,
                         'Retry unresolved requirements once using new shared implementations and saved failure feedback. Accepted checkpoints are reused.')
-                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause, skipped=skipped)
-                    self.artifacts[artifact] = result
-                    self.report['stages'][name]['recovery_attempts'] = [previous]
-                    save_json(self.arc_dir / 'compilation.json', self.report)
+                    self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause, skipped=skipped)
             self.current_stage = None
             incomplete = [name for name, result in self.report["stages"].items()
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED"}]
-            self.report['attempted_all_stages'] = len(self.report['stages']) == len(passes)
             self.report["status"] = "COMPLETED_WITH_FAILURES" if incomplete else "GREEN"
             save_json(self.arc_dir / "compilation.json", self.report)
             show_panel("[DONE] Requirement compilation | " + self.report["status"],
