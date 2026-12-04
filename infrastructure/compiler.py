@@ -4,7 +4,6 @@ from pathlib import Path
 import traceback
 
 from infrastructure.pipeline.project_initialization import project_initialization
-from infrastructure.pipeline.requirements import explore_requirement
 from infrastructure.pipeline.database_build import build_database
 from infrastructure.pipeline.backend_joint import build_backend
 from infrastructure.pipeline.frontend_build import build_frontend
@@ -18,7 +17,6 @@ from infrastructure.utils.presentation.events import begin_run, finish_run, begi
 
 PIPELINE = (
     ("project_initialization", project_initialization, "project_files"),
-    ("read_requirements", explore_requirement, "requirements"),
     ("build_database", build_database, "database_build"),
     ("build_backend", build_backend, "backend_checks"),
     ("build_frontend", build_frontend, "frontend_e2e"),
@@ -83,7 +81,6 @@ class Compiler:
 
     def _missing_prerequisites(self, stage):
         required = {
-            "read_requirements": ["backend/package.json", "frontend/package.json"],
             "build_database": [".arc/requirements.json", "backend/package.json"],
             "build_backend": [".arc/requirements.json", ".arc/db_schema.json"],
             "build_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_endpoints.json"],
@@ -139,8 +136,6 @@ class Compiler:
                     continue
                 if function is project_initialization:
                     result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause)
-                elif function is build_database:
-                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 elif function is build_backend:
                     result = self._run(name, function, self.arc_dir, input_dir=self.input_dir, pause=self.pause)
                 else:

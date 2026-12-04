@@ -50,30 +50,24 @@ Add `--model-log` to display and save detailed model input/output, or `--port 33
 
 ### Stages and debugging
 
-The same seven named stages run in this order; stage numbers are no longer used:
+The same four named stages run in this order; stage numbers are no longer used:
 
 | Stage | Responsibility |
 | --- | --- |
-| `project_initialization` | Create the application scaffold. |
-| `read_requirements` | Import requirements and analyze referenced images. |
-| `build_db_schema` | Read complete model.mmd content and design the logical schema in one native agent loop. |
-| `implement_db` | One native agent loop implements dependency-ordered schema batches, reads original root data and writes INSERTs. |
-| `correct_db` | Review every requirement node in batches of five, using only concatenated name, description.text and scenarios; directly repair schema/DDL/INSERT code as needed. |
+| `project_initialization` | Create the application scaffold, parse requirements.yaml to `.arc/requirements.json` and save compressed referenced images to `.arc/compressed_images.json`. |
+| `build_database` | Design the complete database from ER and all requirements, implement DDL and startup data. |
 | `build_backend` | Design APIs and reusable modules, generate tests and implement each requirement in one agent context. |
 | `build_frontend` | Design pages/components/interactions, implement and accept using the supplied requirement tests. |
 
 ```bash
 # Initialize, then run a single stage (repeat with the names above in order).
 uv run main.py input --output-dir outputs/demo --stage project_initialization
-uv run main.py input --output-dir outputs/demo --stage read_requirements
-uv run main.py input --output-dir outputs/demo --stage build_db_schema
-uv run main.py input --output-dir outputs/demo --stage implement_db
-uv run main.py input --output-dir outputs/demo --stage correct_db
+uv run main.py input --output-dir outputs/demo --stage build_database
 uv run main.py input --output-dir outputs/demo --stage build_backend
 uv run main.py input --output-dir outputs/demo --stage build_frontend
 
 # Restore the preceding completed checkpoint, then run this stage and all later stages.
-uv run main.py input --output-dir outputs/demo --from-stage implement_db
+uv run main.py input --output-dir outputs/demo --from-stage build_database
 ```
 
 `--stage` restores the preceding successful Git checkpoint before running only the selected stage.

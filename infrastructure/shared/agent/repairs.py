@@ -11,7 +11,7 @@ TARGETS = {
     "obligations": "build_backend", "backend_api": "build_backend",
     "ui_design": "build_frontend", "triggers": "build_frontend",
     "acceptance": "build_frontend", "validation_data": "build_database",
-    "input_evidence": "read_requirements", "compiler_runtime": "compiler_maintenance",
+    "input_evidence": "project_initialization", "compiler_runtime": "compiler_maintenance",
 }
 
 
