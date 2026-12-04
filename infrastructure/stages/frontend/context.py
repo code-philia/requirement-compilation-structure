@@ -23,26 +23,17 @@ def load_ui_context(arc_dir, input_dir):
     if (arc_dir / "backend_evidence.json").is_file():
         tree.backend_evidence = read_artifact(arc_dir,"backend_evidence.json")
         tree.backend_foundation = read_artifact(arc_dir,"backend_foundation.json")
-    analysis = read_artifact(arc_dir, "visual_analysis.json") if (arc_dir / "visual_analysis.json").is_file() else {}
+    stored = read_artifact(arc_dir, "compressed_images.json") if (arc_dir / "compressed_images.json").is_file() else {}
+    if not isinstance(stored, dict):
+        stored = {}
     catalog = build_image_catalog(raw, input_dir)
-    source_path = arc_dir / "visual_analysis_sources.json"
-    sources = read_artifact(arc_dir, source_path.name) if source_path.is_file() else {}
-    if not isinstance(analysis, dict):
-        analysis = {}
-    if not isinstance(sources, dict):
-        sources = {}
     images = {}
     for iid, image in catalog["images"].items():
-        reference = image["reference"]
-        if reference not in analysis:
-            image = {**image, "analysis_gap": "Image analysis unavailable; use original screenshot and requirement UI evidence. Do not invent unseen details."}
-        if reference in analysis and (
-            (image["source_field"] == "ui" or reference in sources)
-            and sources.get(reference) != image["sha256"]
-        ):
-            analysis.pop(reference, None)
-            image = {**image, "analysis_gap": "Stale image analysis excluded; use original screenshot and requirement evidence."}
-        images[iid] = {**image, "analysis": analysis.get(reference, {})}
+        compressed = stored.get(image["reference"])
+        if not isinstance(compressed, dict) or compressed.get("sha256") != image["sha256"]:
+            images[iid] = {**image, "analysis_gap": "Compressed screenshot unavailable or stale; use the original screenshot and requirement UI evidence. Do not invent unseen details."}
+        else:
+            images[iid] = {**image, "compressed": {key: compressed[key] for key in ("mime", "original_bytes", "bytes")}}
     contexts = {}
     for rid in tree.leaves:
         refs = catalog["requirements"].get(rid, [])

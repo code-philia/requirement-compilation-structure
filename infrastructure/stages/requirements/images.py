@@ -1,10 +1,14 @@
 """Resolve legacy images and published bundle UI screenshots without rewriting YAML."""
 
+import base64
 import hashlib
+from io import BytesIO
 import json
 import mimetypes
 from pathlib import Path
 import re
+
+from PIL import Image, ImageOps
 
 REFERENCE = re.compile(r"\\ref\[image\]\(([^)]+)\)")
 FORMATS = {"image/png", "image/jpeg", "image/webp", "image/gif"}
@@ -151,3 +155,64 @@ def build_image_catalog(root, input_dir):
             if iid not in requirements[node["id"]]:
                 requirements[node["id"]].append(iid)
     return {"images": images, "requirements": requirements, "bindings": bindings}
+
+
+def compress_image(data, mime):
+    """Resize static references to 2048px and encode JPEG, retaining smaller originals."""
+    with Image.open(BytesIO(data)) as source:
+        if getattr(source, "is_animated", False):
+            return data, mime
+        image = ImageOps.exif_transpose(source)
+        original_size = image.size
+        image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+        # Composite transparency against white so transparent UI text stays readable.
+        rgba = image.convert("RGBA")
+        rgb = Image.new("RGB", rgba.size, "white")
+        rgb.paste(rgba, mask=rgba.getchannel("A"))
+        buffer = BytesIO()
+        rgb.save(buffer, format="JPEG", quality=85, subsampling=0)
+        compressed = buffer.getvalue()
+        if len(compressed) < len(data) or image.size != original_size:
+            return compressed, "image/jpeg"
+    return data, mime
+
+
+def compress_references(catalog, input_dir):
+    """One compressed copy per unique screenshot, keyed by input-relative path."""
+    by_digest, result = {}, {}
+    for record in catalog["images"].values():
+        reference, digest = record["reference"], record["sha256"]
+        if reference in result:
+            continue
+        if digest not in by_digest:
+            original = input_file(input_dir, reference).read_bytes()
+            data, mime = compress_image(original, mimetypes.guess_type(reference)[0])
+            by_digest[digest] = {"sha256": digest, "mime": mime, "original_bytes": len(original),
+                "bytes": len(data), "data": base64.b64encode(data).decode("ascii")}
+        result[reference] = by_digest[digest]
+    return result
+
+
+def read_compressed(arc_dir):
+    """Stored compressed screenshots keyed by reference; empty when initialization has not produced them."""
+    try:
+        stored = json.loads((Path(arc_dir) / "compressed_images.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def attach_images(stored, records):
+    """Image-input attachments for screenshot records."""
+    result, seen = [], set()
+    for record in records.values() if isinstance(records, dict) else records:
+        if not isinstance(record, dict):
+            continue
+        reference = record.get("reference")
+        item = stored.get(reference)
+        if reference in seen or not isinstance(item, dict) or "data" not in item:
+            continue
+        seen.add(reference)
+        result.append({"id": record.get("id", reference), "reference": reference,
+            "mime": item["mime"], "data": item["data"]})
+    return result

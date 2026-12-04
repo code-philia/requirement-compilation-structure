@@ -2,13 +2,12 @@
 
 import base64
 import json
-from io import BytesIO
 import mimetypes
 import os
 from pathlib import Path
 
 from openai import OpenAI, OpenAIError
-from PIL import Image, ImageOps
+from infrastructure.stages.requirements.images import compress_image
 from infrastructure.utils.presentation.model_io import http_client, invoke
 from infrastructure.utils.presentation.console import DemoConsole
 from infrastructure.shared.agent.proposals import propose_json
@@ -26,25 +25,6 @@ business behavior, APIs, database fields or interactions from appearance alone.
 """
 
 VISUAL_REPAIR_PREFIX = "Correct the previous response:\n"
-
-def compress_image(data: bytes, mime: str) -> tuple[bytes, str]:
-    """Resize static references to 2048px and encode JPEG, retaining smaller originals."""
-    with Image.open(BytesIO(data)) as source:
-        if getattr(source, "is_animated", False):
-            return data, mime
-        image = ImageOps.exif_transpose(source)
-        original_size = image.size
-        image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
-        # Composite transparency against white so transparent UI text stays readable.
-        rgba = image.convert("RGBA")
-        rgb = Image.new("RGB", rgba.size, "white")
-        rgb.paste(rgba, mask=rgba.getchannel("A"))
-        buffer = BytesIO()
-        rgb.save(buffer, format="JPEG", quality=85, subsampling=0)
-        compressed = buffer.getvalue()
-        if len(compressed) < len(data) or image.size != original_size:
-            return compressed, "image/jpeg"
-    return data, mime
 
 
 class VisualModel:

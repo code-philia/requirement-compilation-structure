@@ -60,6 +60,16 @@ def reasoning_arguments(name, mode):
     return {"reasoning_effort": mode}
 
 
+def image_content(text, attachments):
+    """User content carrying each compressed screenshot as image input beside the text."""
+    parts = [{"type": "text", "text": text}]
+    for item in attachments:
+        parts.append({"type": "text", "text": f"Reference image {item['id']} ({item['reference']}):"})
+        parts.append({"type": "image_url", "image_url": {
+            "url": f"data:{item['mime']};base64,{item['data']}", "detail": "high"}})
+    return parts
+
+
 class TextModel:
     """Transport for structured stage proposals and file-edit responses."""
     def __init__(self, *, model_name: str | None = None, json_mode: bool = True) -> None:
@@ -171,13 +181,18 @@ class TextModel:
 
     def _generate_json(self, instructions: str, payload: dict) -> dict:
         """Request JSON using the stage prompt and serialized task data."""
+        attachments = payload.get("_images")
+        if "_images" in payload:
+            payload = {key: value for key, value in payload.items() if key != "_images"}
+        serialized = json.dumps(payload, ensure_ascii=False)
+        user_content = image_content(serialized, attachments) if attachments else serialized
         mode = getattr(self, "reasoning", "low")
         try:
             response = self._request(
                 model=self.name,
                 messages=[
                     {"role": "system", "content": instructions.rstrip() + "\n" + JSON_OUTPUT_RULE},
-                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                    {"role": "user", "content": user_content},
                 ],
                 **({"response_format": {"type": "json_object"}} if getattr(self, "json_mode", True) else {}),
                 **reasoning_arguments(self.name, mode),

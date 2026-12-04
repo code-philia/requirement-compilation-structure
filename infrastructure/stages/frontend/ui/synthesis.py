@@ -15,6 +15,7 @@ from infrastructure.shared.agent.tasks import TaskFailures
 from infrastructure.stages.frontend.arco_knowledge import ComponentContextIndex, retrieve_components, record_retrieval, record_knowledge_reference
 from infrastructure.stages.frontend.arco import DESIGN_INSTRUCTIONS, validate_components, stack_context
 from infrastructure.stages.requirements.ui_evidence import UI_EVIDENCE_INSTRUCTIONS, validate_ui_mapping
+from infrastructure.stages.requirements.images import read_compressed, attach_images
 
 
 def bind_requirement_image_pages(design, requirement, rid):
@@ -52,6 +53,7 @@ def synthesize_ui(arc_dir, tree, images, contexts, model, console, top_k=3, max_
     response-consumption errors back for repair. Save accepted ui_design.json
     updates; implementation and browser tests belong to step 08."""
     design, retriever = empty_design(), PageRetriever()
+    stored = read_compressed(arc_dir)
     design["frontend_stack"] = stack_context()
     record_knowledge_reference(arc_dir.parent)
     save_json(arc_dir / "frontend_stack.json", design["frontend_stack"])
@@ -81,6 +83,9 @@ def synthesize_ui(arc_dir, tree, images, contexts, model, console, top_k=3, max_
                 "all_pages": {pid: {key: page[key] for key in ("name", "route", "root", "images")}
                     for pid, page in design["pages"].items() if pid in retrieved["pages"]},
             }
+            attachments = attach_images(stored, requirement.get("images", {}))
+            if attachments:
+                request["_images"] = attachments
             def accept(proposal):
                 try:
                     updated = apply_proposal(design, proposal, rid, tree)

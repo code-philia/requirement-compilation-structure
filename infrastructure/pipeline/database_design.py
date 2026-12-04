@@ -9,7 +9,7 @@ from infrastructure.shared.project.git import checkpoint
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCHEMA_RULES, schema_issues
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
-from infrastructure.stages.requirements.images import input_file
+from infrastructure.stages.requirements.images import input_file, attach_images
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 
@@ -140,9 +140,10 @@ def sync_requirement_support(schema, inserts):
 class DatabasePlanAgent(DatabaseDesignAgent):
     """One shared design context, with an explicit sequential review cursor."""
 
-    def __init__(self, schema, sources, inserts, nodes, tests, visuals, authorization_by_requirement=None, workflow_by_requirement=None, **options):
+    def __init__(self, schema, sources, inserts, nodes, tests, visuals, authorization_by_requirement=None, workflow_by_requirement=None, stored=None, **options):
         super().__init__(schema, sources, **options)
         self.inserts, self.nodes, self.tests, self.visuals = inserts, nodes, tests, visuals
+        self.stored = stored or {}
         self.authorization_by_requirement = authorization_by_requirement or {}
         self.workflow_by_requirement = workflow_by_requirement or {}
         self.cursor = 0
@@ -253,7 +254,7 @@ design. Once traversal finishes, call finish_database_plan.
         tools = [tool for tool in super().build_tools() if tool.name != "finish_schema"]
         empty = {"type": "object", "properties": {}, "additionalProperties": False}
         return [*tools, *self.inserts.tools(),
-            AgentTool("read_requirement_visuals", "Read extracted screenshot evidence for one requirement when needed to resolve specific prerequisites.",
+            AgentTool("read_requirement_visuals", "Read screenshot evidence for one requirement when needed to resolve specific prerequisites. The compressed screenshots arrive as images in the next message.",
                 {"type": "object", "properties": {"requirement_id": STRING}, "required": ["requirement_id"],
                     "additionalProperties": False}, self.read_visuals),
             AgentTool("finish_initial_plan", "Record the shared per-request session reads and start the requirement traversal.",
@@ -269,7 +270,9 @@ design. Once traversal finishes, call finish_database_plan.
     def read_visuals(self, requirement_id):
         if not self.initialized:
             raise ValueError("Finish the initial plan before reading requirement-specific visual evidence")
-        return {"visual_evidence": self.visuals.get(requirement_id, {})}
+        evidence = self.visuals.get(requirement_id, {})
+        self.pending_images.extend(attach_images(self.stored, [{"reference": ref} for ref in evidence]))
+        return {"visual_evidence": evidence}
 
     def current_requirement(self):
         if self.cursor == len(self.nodes):
@@ -335,8 +338,9 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
             tests[rid] = [
                 {"path": relative, "content": input_file(input_dir, relative).read_text(encoding="utf-8-sig")}
                 for relative in ("tests/" + path.removeprefix(ROOT + "/") for path in paths)]
-    visual_path = arc_dir / "visual_analysis.json"
-    analyzed = read_artifact(arc_dir, visual_path.name) if visual_path.is_file() else {}
+    visual_path = arc_dir / "compressed_images.json"
+    stored = read_artifact(arc_dir, visual_path.name) if visual_path.is_file() else {}
+    analyzed = {ref: {key: value for key, value in item.items() if key != "data"} for ref, item in stored.items() if isinstance(item, dict)}
     visuals = {}
     for node in nodes:
         description = node.get("description", {})
@@ -379,7 +383,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
             key: authorization[key] for key in ("policies", "hierarchy") if key in authorization}
     agent = DatabasePlanAgent(schema, sources, inserts, nodes, tests, visuals,
         authorization_by_requirement=authorization_by_requirement, workflow_by_requirement=workflow_by_requirement,
-        persist=lambda: save_json(schema_path, schema))
+        stored=stored, persist=lambda: save_json(schema_path, schema))
     result = agent.run({"task": "Build initial schema and insertion IR, then review each requirement's data actions.", **design_input},
         max_turns=max_turns + 5 * len(nodes))
     save_json(arc_dir / "db_requirement_support.json", schema["requirement_support"])

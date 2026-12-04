@@ -1,6 +1,7 @@
 """Full SDK and HTTP model I/O audit, with concise progress on the terminal."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import re
 import traceback
@@ -38,6 +39,20 @@ def _exception_chain(error: BaseException) -> list[dict[str, str]]:
     return chain
 
 
+IMAGE_DATA = re.compile(r"data:(image/[\w.+-]+);base64,([A-Za-z0-9+/=]+)")
+
+
+def _redact_images(value):
+    """Replace inline image bytes in audit records with their size and digest."""
+    if isinstance(value, str):
+        return IMAGE_DATA.sub(lambda match: f"data:{match.group(1)};base64,<omitted {len(match.group(2))} chars sha256={hashlib.sha256(match.group(2).encode()).hexdigest()[:16]}>", value)
+    if isinstance(value, list):
+        return [_redact_images(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_images(item) for key, item in value.items()}
+    return value
+
+
 def _record(event: str, **data) -> None:
     """Append untruncated values; never record authentication headers."""
     call = _call.get()
@@ -47,7 +62,7 @@ def _record(event: str, **data) -> None:
     record = {"timestamp": datetime.now(timezone.utc).isoformat(),
         "stage": session["stage"], "call_id": call["id"] if call else None,
         "activity": call["activity"] if call else current_activity(),
-        "agent": call["logger"].name if call else None, "event": event, **data}
+        "agent": call["logger"].name if call else None, "event": event, **_redact_images(data)}
     with session["lock"]:
         with (session["output"] / "model_calls.jsonl").open("a", encoding="utf-8", newline="\n") as log:
             log.write(json.dumps(record, ensure_ascii=False) + "\n")

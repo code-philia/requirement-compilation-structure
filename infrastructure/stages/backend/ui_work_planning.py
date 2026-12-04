@@ -6,7 +6,7 @@ from infrastructure.shared.agent import AgentTool, BaseAgent
 from infrastructure.shared.agent.outlines import fingerprint
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError
-from infrastructure.stages.requirements.images import requirement_nodes
+from infrastructure.stages.requirements.images import requirement_nodes, attach_images
 from infrastructure.stages.requirements.ui_evidence import compile_ui_evidence, ui_context
 from infrastructure.stages.requirements.ui_work import ARTIFACT, apply_assignments, build_inventory, load_work
 from infrastructure.utils.files import read_artifact, save_json
@@ -25,9 +25,10 @@ ASSIGNMENT = {'type':'object','properties':{
 
 
 class UiWorkPlanner(BaseAgent):
-    def __init__(self, inventory, raw, evidence, visuals, support):
+    def __init__(self, inventory, raw, evidence, visuals, support, stored):
         super().__init__(json_mode=False)
         self.inventory, self.evidence, self.visuals, self.support = inventory, evidence, visuals, support
+        self.stored = stored
         self.nodes = {node['id']:node for node in requirement_nodes(raw)}
         self.finished = False
 
@@ -59,7 +60,7 @@ Use assign_ui_work in compact batches, then finish_ui_work.'''
 
     def build_tools(self):
         return [
-            AgentTool('read_ui_scope', 'Read selected requirement prose, scenarios, linked UI evidence and reviewed data decisions.',
+            AgentTool('read_ui_scope', 'Read selected requirement prose, scenarios, linked UI evidence and reviewed data decisions. Linked reference screenshots arrive as images in the next message.',
                 {'type':'object','properties':{'ids':STRINGS},'required':['ids'],'additionalProperties':False}, self.read_scope),
             AgentTool('assign_ui_work', 'Assign observed entries and source-backed actions to existing leaves.',
                 {'type':'object','properties':{'assignments':{'type':'array','items':ASSIGNMENT}},
@@ -76,6 +77,7 @@ Use assign_ui_work in compact batches, then finish_ui_work.'''
             description = node.get('description', {})
             references = [item.get('reference') for field in ('ui','image')
                 for item in (description.get(field) or []) if isinstance(item, dict)] if isinstance(description, dict) else []
+            self.pending_images.extend(attach_images(self.stored, [{'reference':ref} for ref in references]))
             selected[rid] = {'requirement':{key:value for key,value in node.items() if key not in {'data','children'}},
                 'ui':ui_context(self.evidence, rid),
                 'visuals':{ref:self.visuals[ref] for ref in references if ref in self.visuals},
@@ -110,7 +112,8 @@ def prepare_ui_work(arc_dir, input_dir, raw, tree, schema):
     inventory = build_inventory(raw, evidence)
     if evidence_note:
         inventory['inventory_note'] = evidence_note
-    visuals = read_artifact(arc_dir, 'visual_analysis.json') if (arc_dir/'visual_analysis.json').is_file() else {}
+    stored = read_artifact(arc_dir, 'compressed_images.json') if (arc_dir/'compressed_images.json').is_file() else {}
+    visuals = {ref:{key:value for key,value in item.items() if key != 'data'} for ref,item in stored.items() if isinstance(item, dict)}
     support = schema.get('requirement_support', {})
     digest = fingerprint({'version':2, 'source':raw, 'ui':evidence.get('source_hashes', {}),
         'inventory':inventory, 'visuals':visuals, 'database_reviews':support})
@@ -119,7 +122,7 @@ def prepare_ui_work(arc_dir, input_dir, raw, tree, schema):
         return previous
     planner = None
     try:
-        planner = UiWorkPlanner(inventory, raw, evidence, visuals, support)
+        planner = UiWorkPlanner(inventory, raw, evidence, visuals, support, stored)
         complete = planner.run({'inventory':inventory, 'source_index':[
             {'id':rid, 'name':node['name'], 'parent':tree.parents.get(rid),
                 'data_actions':support.get(rid, {}).get('data_actions', [])}

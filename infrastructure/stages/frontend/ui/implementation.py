@@ -19,6 +19,7 @@ from infrastructure.utils.files import read_artifact, save_json, save_text
 from infrastructure.shared.project.git import checkpoint
 from infrastructure.stages.frontend.arco import IMPLEMENT_INSTRUCTIONS as ARCO_IMPLEMENT_INSTRUCTIONS, stack_context, REFERENCE_PATH, PROVIDER_PATH, validate_component_types, arco_references
 from infrastructure.stages.frontend.arco_knowledge import retrieve_components, record_retrieval
+from infrastructure.stages.requirements.images import read_compressed, attach_images
 
 INSTRUCTIONS = """Implement the current requirement's UI on task.page.
 The supplied page is a requirement-scoped slice: owned elements plus structural ancestors,
@@ -89,6 +90,7 @@ def implement_ui(arc_dir: Path, design: dict, model, console, report: dict, max_
         images: dict | None = None, requirement_contexts: dict | None = None) -> dict:
     """Traverse leaf requirements; implement only their UI slices on each affected page."""
     output = arc_dir.parent.resolve()
+    stored = read_compressed(arc_dir)
     tree = RequirementTree(read_artifact(arc_dir, "requirements.json"))
     report["requirements"] = {
         rid: {"status": "PENDING" if not tree.children[rid] else "NO_DIRECT_UI",
@@ -181,6 +183,7 @@ def implement_ui(arc_dir: Path, design: dict, model, console, report: dict, max_
                         "application_entrypoints": list(APPLICATION_ENTRYPOINTS),
                         "visual_references": {iid: (images or {}).get(iid, image)
                             for iid, image in requirement.get("images", {}).items()},
+                        "_images": attach_images(stored, requirement.get("images", {})),
                     }
                     workspace = FileTools(output, ["frontend"], requirements=[rid], stage="ui", discovery=True, references=arco_references(),
                         files=[REFERENCE_PATH, PROVIDER_PATH, "frontend/src/ui-runtime.ts", *files, "frontend/package.json",

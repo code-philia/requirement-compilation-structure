@@ -5,7 +5,7 @@ import inspect
 import json
 from typing import Any, Callable
 
-from infrastructure.shared.models.text import TextModel, ModelRequestError
+from infrastructure.shared.models.text import TextModel, ModelRequestError, image_content
 from infrastructure.utils.presentation.agent import AgentLogger
 from infrastructure.utils.presentation.model_io import record_tool_execution
 
@@ -48,6 +48,8 @@ class BaseAgent:
         self.model.logger = self.logger
         self.messages: list[dict] = []
         self.tools: dict[str, AgentTool] = {}
+        self.pending_images: list[dict] = []
+        self.sent_images: set[str] = set()
 
     def build_system_prompt(self) -> str:
         return ""
@@ -71,6 +73,7 @@ class BaseAgent:
             prompt = json.dumps(prompt, ensure_ascii=False)
         self.messages = [{"role": "system", "content": self.build_system_prompt()},
             {"role": "user", "content": prompt}]
+        self.pending_images, self.sent_images = [], set()
         return self.messages
 
     def step(self, *, tool_choice: str | dict = "auto"):
@@ -124,6 +127,14 @@ class BaseAgent:
             results.append(record)
             record_tool_execution(call.model_dump(mode="json"),
                 json.loads(record["content"]), logger=self.logger)
+        # Tool messages must stay contiguous after the call, so screenshots follow as one user message.
+        fresh = list({item["reference"]: item for item in self.pending_images
+            if item["reference"] not in self.sent_images}.values())
+        self.pending_images = []
+        if fresh:
+            self.sent_images.update(item["reference"] for item in fresh)
+            self.messages.append({"role": "user", "content": image_content(
+                "Compressed reference screenshots requested by the preceding tool results.", fresh)})
         return results
 
     def tool_error_feedback(self, call, error):

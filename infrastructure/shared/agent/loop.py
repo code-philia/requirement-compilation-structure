@@ -46,6 +46,9 @@ def run_file_agent(model, instructions: str, task: dict, files: FileTools, gate,
         raise ValueError("--max-turns must be positive")
     if feedback_filter is None:
         feedback_filter = compact_feedback
+    attachments = task.get("_images")
+    if "_images" in task:
+        task = {key: value for key, value in task.items() if key != "_images"}
     context_result = None
     test_reference = testing_reference(task)
     read_observations = {}
@@ -101,6 +104,8 @@ def run_file_agent(model, instructions: str, task: dict, files: FileTools, gate,
                         "broad_discovery_batches_remaining": max(0, 4-context_batches),
                         "next_action": "Implement now if evidence is sufficient; do not spend the remaining budget by default."},
                     "last_acceptance": last_acceptance}
+                if attachments:
+                    request['_images'] = attachments
                 if test_reference:
                     request['test_tool_reference'] = test_reference
                 if files.discovery_cache:

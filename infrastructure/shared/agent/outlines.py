@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from infrastructure.shared.models.text import TextModel
+from infrastructure.stages.requirements.images import read_compressed, attach_images
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 
@@ -32,7 +33,7 @@ def fingerprint(value):
 def input_hashes(arc_dir, kind):
     names = ['requirements.json', 'db_schema.json', 'backend_foundation.json']
     if kind == 'frontend':
-        names += ['backend_endpoints.json', 'ui_evidence.json', 'visual_analysis.json']
+        names += ['backend_endpoints.json', 'ui_evidence.json', 'compressed_images.json']
     return {name: hashlib.sha256((arc_dir / name).read_bytes()).hexdigest() if (arc_dir / name).is_file() else None for name in names}
 
 
@@ -140,12 +141,16 @@ Reuse existing authentication components/endpoints only when actually supplied.'
     backend = read_artifact(arc_dir, backend_path.name) if kind == 'frontend' and backend_path.is_file() else None
     foundation = read_artifact(arc_dir, 'backend_foundation.json')
     plan['global_design'] = foundation.get('global_design', {})
+    stored = read_compressed(arc_dir) if kind == 'frontend' else {}
     plan['diagnostics'] = []
     for rid in tree.leaves:
         request = {'requirement': contexts[rid], 'inventory': plan['items'],
             'global_design': plan['global_design'],
             'existing_sources': {key: read_artifact(arc_dir, key) for key in
                 ('requirement_files.json', 'backend_implementation_files.json') if (arc_dir / key).is_file()}}
+        attachments = attach_images(stored, contexts[rid].get('images', {})) if stored else []
+        if attachments:
+            request['_images'] = attachments
         if backend:
             request['backend_inventory'] = {aid: {'description': api.get('description', aid), 'signature': api.get('signature', {}), 'usage': api.get('usage', '')}
                 for aid, api in backend['apis'].items()}
