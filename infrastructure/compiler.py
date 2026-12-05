@@ -5,7 +5,8 @@ import traceback
 
 from infrastructure.pipeline.project_initialization import project_initialization
 from infrastructure.pipeline.database_build import build_database
-from infrastructure.pipeline.backend_joint import build_backend
+from infrastructure.pipeline.backend_design import design_backend
+from infrastructure.pipeline.backend_implementation import implement_backend
 from infrastructure.pipeline.frontend_build import build_frontend
 from infrastructure.pipeline.stages import canonical_stage
 from infrastructure.utils.presentation.console import show_panel
@@ -18,7 +19,8 @@ from infrastructure.utils.presentation.events import begin_run, finish_run, begi
 PIPELINE = (
     ("project_initialization", project_initialization, "project_files"),
     ("build_database", build_database, "database_build"),
-    ("build_backend", build_backend, "backend_checks"),
+    ("design_backend", design_backend, "backend_design"),
+    ("implement_backend", implement_backend, "backend_checks"),
     ("build_frontend", build_frontend, "frontend_e2e"),
 )
 STAGE_MAP = {name: (name, function, artifact) for name, function, artifact in PIPELINE}
@@ -82,7 +84,8 @@ class Compiler:
     def _missing_prerequisites(self, stage):
         required = {
             "build_database": [".arc/requirements.json", "backend/package.json"],
-            "build_backend": [".arc/requirements.json", ".arc/db_schema.json"],
+            "design_backend": [".arc/requirements.json", ".arc/db_schema.json"],
+            "implement_backend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_design.json"],
             "build_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_endpoints.json"],
         }
         missing = [path for path in required.get(stage, []) if not (self.output_dir / path).is_file()]
@@ -136,8 +139,8 @@ class Compiler:
                     continue
                 if function is project_initialization:
                     result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause)
-                elif function is build_backend:
-                    result = self._run(name, function, self.arc_dir, input_dir=self.input_dir, pause=self.pause)
+                elif function in (design_backend, implement_backend):
+                    result = self._run(name, function, self.arc_dir, pause=self.pause)
                 else:
                     result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 # One bounded recovery sweep after neighboring requirements have
