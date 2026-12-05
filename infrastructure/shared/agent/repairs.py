@@ -7,8 +7,8 @@ from infrastructure.utils.files import save_json
 
 TARGETS = {
     "database_correction": "build_database",
-    "schema": "build_database", "backend_foundation": "build_backend",
-    "obligations": "build_backend", "backend_api": "build_backend",
+    "schema": "build_database", "backend_foundation": "design_backend",
+    "obligations": "design_backend", "backend_api": "implement_backend",
     "ui_design": "build_frontend", "triggers": "build_frontend",
     "acceptance": "build_frontend", "validation_data": "build_database",
     "input_evidence": "project_initialization", "compiler_runtime": "compiler_maintenance",

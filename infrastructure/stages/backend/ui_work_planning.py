@@ -135,6 +135,6 @@ def prepare_ui_work(arc_dir, input_dir, raw, tree, schema):
             planner.model.client.close()
     if not complete:
         inventory.setdefault('planning_note', 'UI assignment ended before completion; unassigned entries remain open.')
-    inventory.update(input_sha256=digest, status='complete' if complete else 'partial', producer='build_backend')
+    inventory.update(input_sha256=digest, status='complete' if complete else 'partial', producer='design_backend')
     save_json(arc_dir/ARTIFACT, inventory)
     return inventory

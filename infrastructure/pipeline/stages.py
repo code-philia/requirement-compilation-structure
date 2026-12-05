@@ -23,13 +23,6 @@ STAGE_ALIASES = {
     '03_infer_db_obligations': 'build_database',
     'analyze_db_requirements': 'build_database',
     '04_implement_db': 'build_database',
-    '05_build_backend': 'design_backend',
-    '06_implement_backend': 'implement_backend',
-    '02_design_backend_foundation': 'design_backend',
-    '05_design_backend_joint': 'design_backend',
-    '05_design_backend_apis': 'design_backend',
-    '06_implement_backend_tdd': 'implement_backend',
-    'build_backend': 'design_backend',  # Old unified stage maps to design
     '06_build_frontend': 'build_frontend',
     '07_build_frontend': 'build_frontend',
     '07_design_frontend_joint': 'build_frontend',
