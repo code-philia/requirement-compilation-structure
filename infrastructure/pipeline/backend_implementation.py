@@ -40,23 +40,8 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, *, batch_size=1)
     tree, schema = load_context(arc_dir)
     design = load_backend_design(arc_dir)
 
-    # Initialize module structure
+    # Initialize module structure (no longer pre-generating module IDs)
     order = tree.leaves
-    groups = [{
-        'id': f"requirement-{hashlib.sha256(rid.encode()).hexdigest()[:12]}",
-        'owner': rid,
-        'requirements': [rid]
-    } for rid in order]
-
-    for group in groups:
-        group['registry'] = f"backend/src/api/modules/{group['id']}/register.ts"
-
-    # Publish registries (create module directories and registration)
-    console.show('Backend Implementation | Setup',
-                 f'Setting up {len(groups)} module directories')
-
-    if not publish_registries(output, groups):
-        raise ValueError('Backend registrar could not connect to application entrypoint')
 
     # Install dependencies
     install_dependencies(output)
@@ -89,7 +74,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, *, batch_size=1)
     # Implement each requirement
     accepted = []
 
-    for idx, (rid, group) in enumerate(zip(order, groups), 1):
+    for idx, rid in enumerate(order, 1):
         console.show(
             f'Backend Implementation | {rid} ({idx}/{len(order)})',
             f'Implementing from primitives'
@@ -137,15 +122,13 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, *, batch_size=1)
                 primitives=primitives,
                 schema=schema,
                 output_dir=output,
-                module_id=group['id'],
                 max_turns=max_turns,
                 model=TextModel(json_mode=False)
             )
 
             # Run implementation
             task = {
-                'requirement_id': rid,
-                'module_id': group['id']
+                'requirement_id': rid
             }
 
             result = agent.run(task, console=console, max_turns=max_turns)

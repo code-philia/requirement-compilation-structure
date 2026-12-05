@@ -85,18 +85,17 @@ Place new modules consistently with existing patterns.
 
 
 class BackendImplementationAgent(BaseAgent):
-    """Agent for implementing backend code from API primitives."""
+    """Agent for implementing backend code with flexible architecture."""
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
-                 output_dir: Path, module_id: str, *, max_turns: int = 40, **options):
+                 output_dir: Path, *, max_turns: int = 40, **options):
         """Initialize implementation agent.
 
         Args:
-            requirement_id: Requirement ID
+            requirement_id: Requirement ID (for tracking only)
             primitives: List of API primitives to implement
             schema: Database schema
             output_dir: Output directory (project root)
-            module_id: Module ID for file organization
             max_turns: Maximum implementation iterations
         """
         super().__init__(**options)
@@ -104,12 +103,11 @@ class BackendImplementationAgent(BaseAgent):
         self.primitives = primitives
         self.schema = schema
         self.output_dir = output_dir
-        self.module_id = module_id
         self.max_turns = max_turns
 
         self.implementation_complete = False
         self.code_files = {}
-        self.tool_adapter = None  # Unified tool adapter
+        self.tool_adapter = None
 
     def build_system_prompt(self) -> str:
         """Build system prompt with tool usage guide."""
@@ -139,18 +137,23 @@ class BackendImplementationAgent(BaseAgent):
                 "fields": fields_detail
             }
 
+        # Extract API signatures for quick analysis
+        api_signatures = [p.get("signature", "") for p in self.primitives]
+
         prompt = {
-            "task": f"Implement backend code for requirement {self.requirement_id}",
-            "module_id": self.module_id,
-            "module_path": f"backend/src/api/modules/{self.module_id}",
+            "task": f"Implement backend APIs for requirement {self.requirement_id}",
+            "requirement_id": self.requirement_id,
+            "total_apis": len(self.primitives),
+            "api_signatures": api_signatures,
             "primitives": self.primitives,
-            "schema_inventory": schema_inventory,
-            "project_structure": {
-                "routes_file": f"backend/src/api/modules/{self.module_id}/routes.ts",
-                "controllers_file": f"backend/src/api/modules/{self.module_id}/controllers.ts",
-                "services_file": f"backend/src/api/modules/{self.module_id}/services.ts",
-                "register_file": f"backend/src/api/modules/{self.module_id}/register.ts"
-            }
+            "database_schema": schema_inventory,
+            "instructions": [
+                "1. Analyze API signatures and identify business domains",
+                "2. Use list_files to explore backend/src structure",
+                "3. Choose meaningful module names (NOT requirement IDs)",
+                "4. Implement code with proper file organization",
+                "5. Satisfy all data-flow and control-flow obligations"
+            ]
         }
 
         return json.dumps(prompt, ensure_ascii=False, indent=2)
@@ -229,12 +232,12 @@ class BackendImplementationAgent(BaseAgent):
         return tools
 
     def _collect_code_files(self) -> dict:
-        """Collect all code files in the module directory."""
+        """Collect all TypeScript files in backend/src directory."""
         code_files = {}
-        module_dir = self.output_dir / "backend/src/api/modules" / self.module_id
+        backend_src = self.output_dir / "backend/src"
 
-        if module_dir.exists():
-            for file_path in module_dir.rglob("*.ts"):
+        if backend_src.exists():
+            for file_path in backend_src.rglob("*.ts"):
                 relative_path = file_path.relative_to(self.output_dir)
                 try:
                     code_files[str(relative_path)] = file_path.read_text(encoding='utf-8')
