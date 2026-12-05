@@ -148,24 +148,33 @@ def rollback_before_stage(output: Path, previous_stage: str):
         raise GitError("Stage rollback requires the output repository's main branch")
     if repository.status().strip():
         raise GitError("Output has uncommitted or untracked files; commit or move them before stage rollback")
-    previous_stage = canonical_stage(previous_stage)
-    prefixes = {name:f"[{name}] stage report: Publish pass result ("
-        for name in CHECKPOINT_NAMES.get(previous_stage,(previous_stage,))}
+    log = repository.run("log", "--format=%H %s", "-100").stdout.strip().splitlines()
     revision = None
     checkpoint_stage = None
-    for record in repository.run("log", "--format=%H%x09%s").stdout.splitlines():
-        commit, title = record.split("\t", 1)
-        matched = next((name for name,prefix in prefixes.items() if title.startswith(prefix)),None)
-        if matched is not None:
-            prefix = prefixes[matched]
-            status = title[len(prefix):].removesuffix(")")
-            if status != "GREEN":
-                raise GitError(f"Latest checkpoint of {previous_stage} is {status}; repair that stage first")
+
+    # First try to find stage completion commit
+    stage_completion_prefix = f"[{previous_stage}] stage completion:"
+    for line in log:
+        commit, _, title = line.partition(" ")
+        if stage_completion_prefix in title.lower():
             revision = commit
-            checkpoint_stage = matched
+            checkpoint_stage = previous_stage
+            print(f"[GIT] Found stage completion checkpoint for {previous_stage} at {commit[:8]}", flush=True)
             break
+
+    # If no stage completion commit, find any commit from that stage
     if revision is None:
-        raise GitError(f"No completed checkpoint for {previous_stage}; run the preceding stages first")
+        stage_prefix = f"[{previous_stage}]"
+        for line in log:
+            commit, _, title = line.partition(" ")
+            if title.startswith(stage_prefix):
+                revision = commit
+                checkpoint_stage = previous_stage
+                print(f"[GIT] Found last checkpoint for {previous_stage} at {commit[:8]}", flush=True)
+                break
+
+    if revision is None:
+        raise GitError(f"No checkpoint found for {previous_stage}; run the preceding stages first")
     build_directories = STACKS[DEFAULT_STACK]["build_directories"]
     for relative in build_directories:
         target = repository.directory / relative

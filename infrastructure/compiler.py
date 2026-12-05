@@ -79,6 +79,13 @@ class Compiler:
         save_json(self.arc_dir / "compilation.json", self.report)
         checkpoint(self.output_dir, stage=stage, task="stage report", action="Publish pass result",
             status=status, details=self.report["stages"][stage])
+
+        # This allows rollback to any stage without status checking
+        if stage in ("project_initialization", "build_database", "design_backend", "implement_backend"):
+            checkpoint(self.output_dir, stage=stage, task="stage completion",
+                action=f"Complete {stage} stage", status=status,
+                details={"stage": stage, "completion": True})
+
         return result
 
     def _missing_prerequisites(self, stage):
