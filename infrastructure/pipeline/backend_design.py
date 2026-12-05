@@ -43,16 +43,6 @@ def design_backend(arc_dir: Path, pause=False, max_turns=30, *, input_dir=None):
         console.show('Backend Design | Images',
                      f'Loaded {len(compressed_images)} compressed images')
 
-    # Prepare UI work if available
-    ui_work_path = arc_dir / 'ui_work.json'
-    if ui_work_path.is_file():
-        console.show('Backend Design | UI work', 'Loading existing UI work assignments')
-        ui_work = read_artifact(arc_dir, 'ui_work.json')
-    else:
-        console.show('Backend Design | UI work preparation',
-                     'Analyzing requirements to identify frontend needs')
-        ui_work = prepare_ui_work(arc_dir, input_dir or output, raw, tree, schema)
-
     # Initialize design report
     report = {
         'version': 'v1_obligation_based_design',
