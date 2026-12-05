@@ -9,6 +9,11 @@ from infrastructure.shared.agent.feedback import compact_feedback
 from infrastructure.shared.agent.tools import FileToolError
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.utils.presentation.console import DemoConsole
+from infrastructure.shared.tools import (
+    create_file_tools_for_agent,
+    ToolDefinition,
+    ToolParameter
+)
 
 
 class DatabaseFileAgent(BaseAgent):
@@ -57,56 +62,76 @@ native function arguments, never wrapped in an arguments/tool_calls JSON text ob
         return {key: value for key, value in result.items() if value}
 
     def build_tools(self):
-        tools = []
-        for schema in self.files.schemas():
-            name = schema["tool"]
-            if name not in {"read_file", "list_files", "search_files", "edit_file"}:
-                continue
-            parameters = deepcopy(schema["parameters"])
-            parameters["properties"].pop("tool", None)
-            parameters["required"] = [key for key in parameters["required"] if key != "tool"]
+        """Build tools using unified tool system with custom tracking for database agent."""
+        # Use unified tool system to create base file tools
+        tool_adapter = create_file_tools_for_agent(self.files)
 
-            def bind_handler(tool_name):
-                def execute(**arguments):
-                    adapted = {}
-                    if tool_name == "edit_file":
-                        self.accepted = None
-                        # Unambiguous common aliases do not need a wasted model round.
-                        # Canonical arguments, scope and exact-span checks still apply.
-                        for old, new in [('new_string', 'new_content'), ('old_string', 'old_content')]:
-                            if old in arguments and new not in arguments:
-                                arguments[new] = arguments.pop(old)
-                                adapted[old] = new
+        # Get AgentTool instances
+        tools = tool_adapter.get_agent_tools()
+
+        # Wrap edit_file tool to add change tracking
+        for i, tool in enumerate(tools):
+            if tool.name == "edit_file":
+                original_handler = tool.handler
+
+                def wrapped_edit_handler(**arguments):
+                    self.accepted = None
                     try:
-                        result = self.files.execute([{"tool": tool_name, **arguments}])
-                        if tool_name == 'edit_file':
+                        result = original_handler(**arguments)
+                        # Track file changes
+                        if hasattr(self.files, 'last_changes'):
                             for change in self.files.last_changes:
                                 if change['before'] != change['after']:
                                     version = (change['path'], hashlib.sha256(change['after'].encode()).hexdigest())
                                     if version not in self._seen_writes:
                                         self._turn_progress = True
                                         self._seen_writes.add(version)
-                        if any('error' in item for item in result):
+                        # Check for errors in result
+                        if isinstance(result, list):
+                            if any('error' in item for item in result):
+                                self._turn_failed = True
+                                self.last_feedback = next(item['error'] for item in result if 'error' in item)
+                        elif isinstance(result, dict) and 'error' in result:
                             self._turn_failed = True
-                            self.last_feedback = next(item['error'] for item in result if 'error' in item)
-                        return {'results': result, 'normalized_arguments': adapted} if adapted else result
+                            self.last_feedback = result['error']
+                        return result
                     except FileToolError as error:
                         self._turn_failed = True
                         self.last_feedback = error.feedback
                         return {"status": "NEEDS_REPAIR", "feedback": error.feedback}
-                return execute
 
-            # Native protocol wording must not teach the old JSON tool envelope.
-            description = schema["description"].replace("in diagnosis.reason", "briefly in your explanation").replace(
-                "using separate read_file entries in one tool_calls array (at most eight context calls total)",
-                "using several native read_file calls in the same response")
-            if name == 'edit_file' and getattr(self.files, 'replaceable_files', None):
-                description = ("Edit shared source/build/client wiring using operation and unique exact old_content for replace. "
-                    "If write_sql is advertised, use it for table/seed SQL instead; it needs no operation/old_content. "
-                    "Other existing files require local edits.")
-            tools.append(AgentTool(name, description, parameters, bind_handler(name)))
-        tools.append(AgentTool("finish_implementation", "Run the task's real publication/initialization checks and receive repair feedback.",
-            {"type": "object", "properties": {}, "additionalProperties": False}, self.finish))
+                # Replace handler
+                tools[i] = AgentTool(
+                    name=tool.name,
+                    description=tool.description,
+                    parameters=tool.parameters,
+                    handler=wrapped_edit_handler
+                )
+                break
+
+        # Update edit_file description for replaceable files
+        for i, tool in enumerate(tools):
+            if tool.name == 'edit_file' and getattr(self.files, 'replaceable_files', None):
+                tools[i] = AgentTool(
+                    name=tool.name,
+                    description=(
+                        "Edit shared source/build/client wiring using operation and unique exact old_content for replace. "
+                        "If write_sql is advertised, use it for table/seed SQL instead; it needs no operation/old_content. "
+                        "Other existing files require local edits."
+                    ),
+                    parameters=tool.parameters,
+                    handler=tool.handler
+                )
+                break
+
+        # Add finish_implementation tool
+        tools.append(AgentTool(
+            "finish_implementation",
+            "Run the task's real publication/initialization checks and receive repair feedback.",
+            {"type": "object", "properties": {}, "additionalProperties": False},
+            self.finish
+        ))
+
         return tools
 
     def finish(self):

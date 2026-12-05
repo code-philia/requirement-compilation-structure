@@ -5,6 +5,11 @@ from pathlib import Path
 from infrastructure.shared.agent import BaseAgent, AgentLoopExhausted
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
+from infrastructure.shared.tools import (
+    create_file_tools_for_agent,
+    ToolDefinition,
+    ToolParameter
+)
 
 
 IMPLEMENTATION_PROMPT = """
@@ -72,12 +77,96 @@ If primitive specifies `callees: ["api-auth-session"]`, your implementation MUST
 4. Ensure all obligations are satisfied
 5. Call `finish_implementation` when complete
 
-## Tools Available
+## Tools Available and Usage Examples
 
-- `read_file`: Read existing code
-- `write_file`: Write new files
-- `edit_file`: Modify existing files
-- `finish_implementation`: Mark implementation complete (triggers obligation verification)
+### read_file - Read a file's contents
+```json
+{
+  "path": "backend/src/app.ts",
+  "start_line": 1,
+  "end_line": 50
+}
+```
+
+### list_files - List files in a directory
+```json
+{
+  "path": "backend/src/api/modules"
+}
+```
+
+### search_files - Search for text in files
+```json
+{
+  "path": "backend/src",
+  "pattern": "registerModuleApis"
+}
+```
+
+### edit_file - Create or modify files
+**CRITICAL**: Use correct parameter names!
+
+**Create a new file**:
+```json
+{
+  "path": "backend/src/api/modules/{module_id}/routes.ts",
+  "operation": "create",
+  "new_content": "import express from 'express';\n..."
+}
+```
+
+**Replace text in existing file**:
+```json
+{
+  "path": "backend/src/api/modules/{module_id}/routes.ts",
+  "operation": "replace",
+  "old_content": "// exact text to replace",
+  "new_content": "// new text"
+}
+```
+
+**Append to file**:
+```json
+{
+  "path": "backend/src/api/modules/{module_id}/routes.ts",
+  "operation": "append",
+  "new_content": "\n// additional content"
+}
+```
+
+**Prepend to file**:
+```json
+{
+  "path": "backend/src/api/modules/{module_id}/routes.ts",
+  "operation": "prepend",
+  "new_content": "// header content\n"
+}
+```
+
+### finish_implementation - Mark implementation complete
+```json
+{
+  "summary": "Implemented 3 API endpoints with database access"
+}
+```
+
+## Critical Tool Usage Rules
+
+1. **Parameter names are exact**:
+   - Use `new_content` NOT `content`
+   - Use `old_content` NOT `old_string`
+   - Use `path` NOT `file_path`
+
+2. **Operation types**:
+   - `create`: Create new file (path must not exist)
+   - `replace`: Replace exact text span in existing file (requires `old_content`)
+   - `append`: Add to end of file
+   - `prepend`: Add to beginning of file
+
+3. **For replace operations**:
+   - `old_content` must be copied EXACTLY from the file
+   - Must be unique (appears only once in file)
+   - Include enough context to be unique
 
 ## Critical Rules
 
@@ -86,6 +175,7 @@ If primitive specifies `callees: ["api-auth-session"]`, your implementation MUST
 3. **Follow existing patterns**: Read similar code to understand project conventions
 4. **Type safety**: Ensure TypeScript types match schema
 5. **Error handling**: Handle all error cases gracefully
+6. **Use correct tool parameters**: Double-check parameter names before calling tools
 """
 
 
@@ -114,9 +204,18 @@ class BackendImplementationAgent(BaseAgent):
 
         self.implementation_complete = False
         self.code_files = {}
+        self.tool_adapter = None  # Unified tool adapter
 
     def build_system_prompt(self) -> str:
-        return IMPLEMENTATION_PROMPT
+        """Build system prompt with tool usage guide."""
+        base_prompt = IMPLEMENTATION_PROMPT
+
+        # If tool adapter is available, append usage guide
+        if self.tool_adapter:
+            usage_guide = self.tool_adapter.get_usage_guide_for_prompt()
+            return base_prompt + "\n\n" + usage_guide
+
+        return base_prompt
 
     def build_user_prompt(self, task: dict) -> str:
         """Build implementation task prompt."""
@@ -152,8 +251,8 @@ class BackendImplementationAgent(BaseAgent):
         return json.dumps(prompt, ensure_ascii=False, indent=2)
 
     def build_tools(self) -> list:
-        """Build tools for file manipulation and completion."""
-        # Use FileTools for backend directory access
+        """Build tools using unified tool system."""
+        # Create FileTools instance
         file_tools = FileTools(
             output=self.output_dir,
             scope=['backend'],
@@ -162,16 +261,17 @@ class BackendImplementationAgent(BaseAgent):
             discovery=True
         )
 
-        tools = file_tools.tools()
+        # Use unified tool system
+        self.tool_adapter = create_file_tools_for_agent(file_tools)
 
-        # Add finish_implementation tool
+        # Define finish_implementation tool
         def finish_handler(summary: str):
             self.implementation_complete = True
 
             # Collect all written code files
             self.code_files = self._collect_code_files()
 
-            # Verify obligations (TODO: currently placeholder, always returns True)
+            # Verify obligations
             verification = verify_all_obligations(
                 self.code_files,
                 self.primitives,
@@ -192,25 +292,35 @@ class BackendImplementationAgent(BaseAgent):
                 "verification": verification
             }
 
-        from infrastructure.shared.agent import AgentTool
-        finish_tool = AgentTool(
-            "finish_implementation",
-            "Complete implementation after all primitives are implemented and obligations are satisfied.",
-            {
-                "type": "object",
-                "properties": {
-                    "summary": {
-                        "type": "string",
-                        "description": "Summary of what was implemented"
+        finish_tool_def = ToolDefinition(
+            name="finish_implementation",
+            description="Mark implementation complete after all code is written and verified.",
+            category="completion",
+            handler=finish_handler,
+            parameters=[
+                ToolParameter(
+                    name="summary",
+                    type="string",
+                    description="Brief summary of what was implemented",
+                    required=True
+                )
+            ],
+            examples=[
+                {
+                    "description": "Complete implementation",
+                    "arguments": {
+                        "summary": "Implemented 3 API endpoints with database access"
                     }
-                },
-                "required": ["summary"],
-                "additionalProperties": False
-            },
-            finish_handler
+                }
+            ]
         )
 
-        tools.append(finish_tool)
+        # Register finish tool in adapter's local registry
+        self.tool_adapter.registry.register(finish_tool_def)
+
+        # Get all tools (file tools + finish tool)
+        tools = self.tool_adapter.get_agent_tools()
+
         return tools
 
     def _collect_code_files(self) -> dict:
