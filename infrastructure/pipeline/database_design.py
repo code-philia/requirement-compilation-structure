@@ -7,6 +7,7 @@ from pathlib import Path
 from infrastructure.shared.agent import AgentTool
 from infrastructure.shared.project.git import checkpoint
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCHEMA_RULES, schema_issues
+from infrastructure.stages.database.fixed_auth import FIXED_AUTH_ENTITIES
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
 from infrastructure.stages.requirements.images import input_file, attach_images
@@ -29,6 +30,208 @@ def er_sources(input_dir):
 
 def source_fingerprint(sources):
     return hashlib.sha256(json.dumps(sources, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def collect_requirement_nodes(raw):
+    """Flatten requirement tree into list of nodes."""
+    nodes = []
+    def visit(node, parent=None):
+        nodes.append({key: value for key, value in node.items()
+            if key != "children" and not (key == "data" and isinstance(value, list))} | {"parent": parent})
+        for child in node.get("children", []) or []:
+            visit(child, node["id"])
+    visit(raw)
+    return nodes
+
+
+def identify_top_modules(raw):
+    """Get top-level modules (ROOT's direct children)."""
+    return raw.get("children", [])
+
+
+def collect_module_descendants(module):
+    """Collect module and all its descendants as flat list."""
+    result = [module]
+    for child in module.get("children", []):
+        result.extend(collect_module_descendants(child))
+    return result
+
+
+class BaselineSchemaAgent(DatabaseDesignAgent):
+    """Build baseline schema from ER sources and fixed auth."""
+
+    def __init__(self, schema, sources, root_data, inserts, **options):
+        super().__init__(schema, sources, mode="er", **options)
+        self.root_data = root_data
+        self.inserts = inserts
+
+    def build_system_prompt(self):
+        return SCHEMA_RULES + INSERT_RULES + """
+BASELINE SCHEMA CONSTRUCTION
+
+Convert ALL entities from ER sources to schema. Create insertion IR for root SEED data.
+
+Steps:
+1. Convert every entity in ER sources using upsert_entity
+2. Map user_ref fields to user.id FK references
+3. Add created_at, updated_at to all entities
+4. For each root SEED data entry, create insertion IR row using upsert_row
+5. Call finish_schema when complete
+
+Fixed auth entities (user, user_role, user_session) are injected automatically.
+Root SEED data MUST be mapped to insertion IR - this is critical for validation.
+"""
+
+    def build_user_prompt(self, input):
+        prompt = super().build_user_prompt(input)
+        prompt["fixed_auth_entities"] = list(FIXED_AUTH_ENTITIES.keys())
+        prompt["root_seed_data"] = self.root_data
+        return prompt
+
+    def build_tools(self):
+        base_tools = super().build_tools()
+        return [*base_tools, *self.inserts.tools()]
+
+
+def build_baseline_schema(sources, root_data, raw, arc_dir):
+    """Build baseline schema from ER and inject fixed auth."""
+    schema = {
+        "entities": {},
+        "requirements": {},
+        "decisions": [],
+        "er_design": {
+            "mode": "three_phase",
+            "phase": "baseline",
+            "source_sha256": source_fingerprint(sources),
+            "sources": list(sources)
+        }
+    }
+
+    # Inject fixed auth entities
+    for name, entity in FIXED_AUTH_ENTITIES.items():
+        schema["entities"][name] = entity
+
+    # Create InsertIR for root data
+    inserts = InsertIR(arc_dir, schema, raw)
+
+    agent = BaselineSchemaAgent(
+        schema=schema,
+        sources=sources,
+        root_data=root_data,
+        inserts=inserts,
+        persist=lambda: (save_json(arc_dir / "db_schema.json", schema), inserts.save())
+    )
+
+    result = agent.run({
+        "task": "Convert all ER entities to schema, create insertion IR for root SEED data"
+    }, max_turns=30)
+
+    if schema_issues(schema):
+        raise ValueError(f"Baseline schema has issues: {schema_issues(schema)}")
+
+    inserts.validate()
+    schema["er_design"]["baseline_summary"] = result.get("summary", "")
+    return schema, inserts
+
+
+class SchemaRefinementAgent(DatabaseDesignAgent):
+    """Refine schema based on a batch of requirements (one module)."""
+
+    def __init__(self, schema, sources, batch_nodes, visuals, tests, stored, **options):
+        super().__init__(schema, sources, mode="er", **options)
+        self.batch_nodes = batch_nodes
+        self.visuals = visuals
+        self.tests = tests
+        self.stored = stored
+        self.pending_images = []
+
+    def build_system_prompt(self):
+        return SCHEMA_RULES + f"""
+SCHEMA REFINEMENT - MODULE BATCH
+
+Reviewing {len(self.batch_nodes)} requirements from one module to refine schema.
+
+Analyze:
+1. Requirements descriptions and scenarios
+2. ER references in requirements
+3. Test expectations
+4. Current schema coverage
+
+Identify gaps:
+- Missing entities (new business concepts)
+- Missing fields in existing entities
+- Missing relationships/FKs
+- Missing constraints
+
+ONLY add what is clearly needed by these requirements.
+Do NOT remove existing entities/fields.
+Call finish_schema when done reviewing this batch.
+"""
+
+    def build_user_prompt(self, input):
+        prompt = super().build_user_prompt(input)
+        prompt["batch_requirements"] = [
+            {
+                "id": n["id"],
+                "name": n.get("name"),
+                "type": n.get("type"),
+                "description": n.get("description", {}),
+                "scenarios": n.get("scenarios", [])
+            }
+            for n in self.batch_nodes
+        ]
+        return prompt
+
+    def build_tools(self):
+        base_tools = [t for t in super().build_tools() if t.name in ("retrieve_entity", "upsert_entity", "finish_schema")]
+
+        return [
+            *base_tools,
+            AgentTool(
+                "read_requirement_visuals",
+                "Read screenshot evidence for specific requirement",
+                {"type": "object", "properties": {"requirement_id": STRING},
+                 "required": ["requirement_id"], "additionalProperties": False},
+                self.read_visuals
+            )
+        ]
+
+    def read_visuals(self, requirement_id):
+        evidence = self.visuals.get(requirement_id, {})
+        self.pending_images.extend(attach_images(self.stored, [{"reference": ref} for ref in evidence]))
+        return {"visual_evidence": evidence}
+
+
+def refine_schema_by_modules(schema, sources, raw, visuals, tests, stored, arc_dir):
+    """Refine schema by processing each top-level module."""
+    modules = identify_top_modules(raw)
+
+    console = DemoConsole(False)
+    console.show("Schema Refinement", f"Processing {len(modules)} top-level modules")
+
+    for idx, module in enumerate(modules, 1):
+        module_name = module.get("name", module["id"])
+        batch_nodes = collect_module_descendants(module)
+
+        console.show(f"Module {idx}/{len(modules)}: {module_name}",
+                    f"Reviewing {len(batch_nodes)} requirements")
+
+        agent = SchemaRefinementAgent(
+            schema=schema,
+            sources=sources,
+            batch_nodes=batch_nodes,
+            visuals=visuals,
+            tests=tests,
+            stored=stored,
+            persist=lambda: save_json(arc_dir / "db_schema.json", schema)
+        )
+
+        agent.run({
+            "task": f"Review module '{module_name}' requirements and refine schema if needed"
+        }, max_turns=10 + len(batch_nodes))
+
+    schema["er_design"]["phase"] = "refined"
+    return schema
 
 
 AUTHORIZATION_FIELDS = {
@@ -115,6 +318,168 @@ def set_request_session_reads(schema, read):
     schema["request_session_read"] = effects["read"]
 
 
+class ObligationRecordingAgent(DatabaseDesignAgent):
+    """Record obligations for a batch of requirements with locked schema."""
+
+    def __init__(self, schema, sources, batch_nodes, visuals, tests, stored, inserts,
+                 authorization_by_requirement, workflow_by_requirement, **options):
+        super().__init__(schema, sources, mode="obligation", **options)
+        self.batch_nodes = batch_nodes
+        self.visuals = visuals
+        self.tests = tests
+        self.stored = stored
+        self.inserts = inserts
+        self.authorization_by_requirement = authorization_by_requirement
+        self.workflow_by_requirement = workflow_by_requirement
+        self.pending_images = []
+        self.cursor = 0
+
+    def build_system_prompt(self):
+        return SCHEMA_RULES + INSERT_RULES + f"""
+OBLIGATION RECORDING - SCHEMA LOCKED
+
+Schema is LOCKED. Record read/write obligations for {len(self.batch_nodes)} requirements.
+
+For each requirement:
+1. Analyze description, scenarios, tests
+2. Identify table.field symbols READ (existing values needed)
+3. Identify table.field symbols WRITTEN (created/updated/deleted)
+4. Record authorization if applicable
+5. Record workflow if applicable
+6. Identify required startup data rows
+
+Use ONLY existing schema entities: {list(self.schema['entities'].keys())}
+
+If requirement needs data not in schema, record in assumptions.
+Call record_database_review for each requirement.
+After all requirements, call finish_batch_obligations.
+"""
+
+    def build_user_prompt(self, input):
+        prompt = super().build_user_prompt(input)
+        if self.cursor < len(self.batch_nodes):
+            node = self.batch_nodes[self.cursor]
+            prompt["current_requirement"] = {
+                "id": node["id"],
+                "name": node.get("name"),
+                "description": node.get("description", {}),
+                "scenarios": node.get("scenarios", []),
+                "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
+                "workflow_evidence": self.workflow_by_requirement.get(node["id"], {}),
+                "source_tests": self.tests.get(node["id"], [])
+            }
+            prompt["progress"] = f"{self.cursor + 1}/{len(self.batch_nodes)}"
+        return prompt
+
+    def build_tools(self):
+        return [
+            AgentTool(
+                "retrieve_entity",
+                "Get entity definition from locked schema",
+                {"type": "object", "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+                 "required": ["names"], "additionalProperties": False},
+                self.retrieve_entity
+            ),
+            AgentTool(
+                "read_requirement_visuals",
+                "Read screenshots for specific requirement",
+                {"type": "object", "properties": {"requirement_id": STRING},
+                 "required": ["requirement_id"], "additionalProperties": False},
+                self.read_visuals
+            ),
+            *self.inserts.tools(),
+            AgentTool(
+                "record_database_review",
+                "Record obligation for current requirement",
+                {"type": "object", "properties": REVIEW_FIELDS,
+                 "required": ["requirement_id", "entities", "read", "write", "rows", "reason"],
+                 "additionalProperties": False},
+                self.record_review
+            ),
+            AgentTool(
+                "finish_batch_obligations",
+                "Complete obligation recording for this batch",
+                {"type": "object", "properties": {"summary": STRING},
+                 "required": ["summary"], "additionalProperties": False},
+                self.finish_batch
+            )
+        ]
+
+    def read_visuals(self, requirement_id):
+        evidence = self.visuals.get(requirement_id, {})
+        self.pending_images.extend(attach_images(self.stored, [{"reference": ref} for ref in evidence]))
+        return {"visual_evidence": evidence}
+
+    def record_review(self, requirement_id, **review):
+        if self.cursor >= len(self.batch_nodes):
+            raise ValueError("All requirements in batch already recorded")
+        current = self.batch_nodes[self.cursor]
+        if current["id"] != requirement_id:
+            raise ValueError(f"Expected {current['id']}, got {requirement_id}")
+
+        save_review(self.inserts, requirement_id, **review)
+        self.cursor += 1
+
+        if self.cursor < len(self.batch_nodes):
+            return {"recorded": requirement_id, "next": self.batch_nodes[self.cursor]["id"]}
+        else:
+            return {"recorded": requirement_id, "next": "call finish_batch_obligations"}
+
+    def finish_batch(self, summary):
+        if self.cursor != len(self.batch_nodes):
+            raise ValueError(f"Only recorded {self.cursor}/{len(self.batch_nodes)}")
+        self.completed = {"summary": summary, "recorded": self.cursor}
+        return self.completed
+
+
+def record_obligations_by_modules(schema, raw, visuals, tests, stored, inserts,
+                                  authorization_by_requirement, workflow_by_requirement, arc_dir):
+    """Record obligations for all requirements, organized by module."""
+    modules = identify_top_modules(raw)
+
+    console = DemoConsole(False)
+    console.show("Obligation Recording", f"Processing {len(modules)} modules")
+
+    # Set request_session_read once before recording obligations
+    # Use template default: user session reads user.id, user.username, user_role fields
+    if "request_session_read" not in schema:
+        set_request_session_reads(schema, [
+            "user.id", "user.username", "user.is_active",
+            "user_role.role", "user_role.unit"
+        ])
+
+    for idx, module in enumerate(modules, 1):
+        module_name = module.get("name", module["id"])
+        all_nodes = collect_module_descendants(module)
+        # Only process ATOMIC requirements
+        atomic_nodes = [n for n in all_nodes if n.get("type") == "ATOMIC"]
+
+        if not atomic_nodes:
+            continue
+
+        console.show(f"Module {idx}/{len(modules)}: {module_name}",
+                    f"Recording {len(atomic_nodes)} atomic requirements")
+
+        agent = ObligationRecordingAgent(
+            schema=schema,
+            sources={},  # Schema locked, no need for ER sources
+            batch_nodes=atomic_nodes,
+            visuals=visuals,
+            tests=tests,
+            stored=stored,
+            inserts=inserts,
+            authorization_by_requirement=authorization_by_requirement,
+            workflow_by_requirement=workflow_by_requirement,
+            persist=lambda: None  # No schema changes
+        )
+
+        agent.run({
+            "task": f"Record obligations for module '{module_name}'"
+        }, max_turns=5 + len(atomic_nodes) * 3)
+
+    return inserts
+
+
 def sync_requirement_support(schema, inserts):
     if "request_session_read" in schema:
         set_request_session_reads(schema, schema["request_session_read"])
@@ -137,200 +502,16 @@ def sync_requirement_support(schema, inserts):
     schema["requirement_support"] = support
 
 
-class DatabasePlanAgent(DatabaseDesignAgent):
-    """One shared design context, with an explicit sequential review cursor."""
-
-    def __init__(self, schema, sources, inserts, nodes, tests, visuals, authorization_by_requirement=None, workflow_by_requirement=None, stored=None, **options):
-        super().__init__(schema, sources, **options)
-        self.inserts, self.nodes, self.tests, self.visuals = inserts, nodes, tests, visuals
-        self.stored = stored or {}
-        self.authorization_by_requirement = authorization_by_requirement or {}
-        self.workflow_by_requirement = workflow_by_requirement or {}
-        self.cursor = 0
-        self.initialized = False
-        self.completion_tool_name = "finish_initial_plan"
-
-    def build_system_prompt(self):
-        return SCHEMA_RULES + INSERT_RULES + """
-First build an initial schema and insertion IR from ER and root data. Call
-finish_initial_plan, then use the returned current requirement, including its
-matching external specs. For each requirement, review missing durable state
-and test prerequisites separately.
-Record data_actions from the current requirement's text, scenarios and cited evidence:
-which actions actually read/write persistent data, depend on initial data or enforce
-authorization. Include behavior described inside a broad requirement even if it is
-named alongside menus or described mostly through screenshots. Distinguish a visible
-control from reliable evidence of its persistence or permission semantics. Leave
-menu/page/action ownership, URLs and rendering to backend preparation and frontend.
-Keep data actions and their effects tied to the reviewed requirement. Parent nodes
-can retain evidence, but source-backed persistent behavior needed by a leaf must
-be represented in the actual leaf review; do not assume reviewing the parent is enough.
-Determine what must survive requests/reloads
-and what can be derived, externally supplied, or kept in UI state. Record those
-choices in reason so backend and frontend follow the same design. Repair the schema
-and IR as needed. Declare the complete production backend read/write obligation for
-this requirement as exact table.field symbols, including credential checks, authorization,
-FK lookups, predicates, joins, uniqueness checks and effects of shared modules.
-For each required selector or stateful action, follow the positive path from a fresh
-installation. Record business_prerequisites: which eligible rows/values are needed
-(active state, authorized scope and relationship filters) and their source-backed
-startup IR rows or earlier user action that creates them. List actual startup row IDs
-in rows. Check consistency across related data, such as history and current balances
-when both are persisted. Distinguish source dictionaries/defaults from business data
-earned through earlier actions. A table existing or containing an ineligible row does
-not satisfy a required choice. Keep valid business rejection rules. Never seed an
-operation's expected outcome. After visiting all leaves, revisit a consumer review if
-a later producer changes its prerequisites. For uncertain facts record assumptions
-and use a source-backed preparation path where available.
-At finish_initial_plan record request_session_read ONCE: exact canonical fields read by
-the shared per-request session guard (including session predicates, account validity,
-returned principal and CSRF state). Use [] when it reads no database. Follow the template's
-request_session_read reference when using its unmodified storage/projection, or map to
-the planned canonical schema. Keep login credential verification and session creation,
-business role/organization policy and feature data OUT of this shared baseline.
-For each review set uses_request_session when any action invokes the shared guard.
-The compiler unions the same baseline into every such leaf's obligation; do not infer
-a separate projection for each leaf. Keep any independent handler reads in read even
-if they overlap the baseline. Login-only/API-public/UI-only actions do not inherit it.
-AUTHORIZATION HANDOFF
-Read the current authorization_evidence and the initial authorization catalog/model,
-policy.csv policies and hierarchy. Source p rows express role, resource, action, scope
-and effect; they are required behavior, not optional examples. For every protected
-requirement record authorization: trusted subject/session and membership resolution,
-source-to-runtime role/resource/action mapping, scope predicates/hierarchy, policy
-resolution, one shared enforcement_entry, precise policy_refs and startup_rows IR IDs.
-Cover every action in this requirement's description.text and scenarios, not only CRUD
-names or tested actions. Resolve policy/prose scope differences explicitly using source
-evidence. Preserve source deny/default and administrator semantics; never grant roles
-merely to make a scenario pass. All requirements sharing a policy model must reuse the
-same authoritative resolver and key mappings, rather than inventing a second table or
-local role-name guard. Choose its concrete module/function hint once and reuse it.
-If the resolver queries persisted policies, create the actual grants, roles, memberships
-and hierarchy IR rows now, with consistent keys and FKs. Do not mark an existing source
-grant as 'configure later'. If the resolver reads immutable source policy instead,
-specify exactly how that evidence reaches runtime; no fallback to an empty policy table.
-Include action-specific scope/policy reads in the review. A shared policy entry may
-branch by action/scope: charge hierarchy reads only where those reads actually run.
-Exclude startup writes. List supporting IR IDs in authorization.startup_rows and rows.
-For public requirements explicitly record required=false with empty mappings/refs/rows.
-Parent context identifies the containing module. Review ALL actions in the current
-node's own text and scenarios; never assume an action belongs to a parent or sibling
-just because its name resembles another module. Pure UI actions need no DB effects.
-List fields actually changed by inserts/updates; for deletes include fields removed
-by the operation (including required cascades). Keep SELECT projections narrow;
-include fields needed for the result and all supporting reads. Exclude startup,
-test setup and test-only observations. Return [] for a mode with no database effects.
-Backend API/module effects must match exactly; never use a bare table or wildcard.
-Use read_requirement_visuals if the current test needs more concrete data evidence.
-Call record_database_review once per requirement even when no change is needed.
-It returns the next requirement. After traversal you may revise an earlier review by ID.
-Do not simulate a traversal in a single summary.
-WORKFLOW HANDOFF
-For workflow requirements record workflow.processes, reusing the same process IDs,
-persistence model and shared enforcement_entry across leaves. Review the source BPMN,
-text, scenarios and tests together. Default to forward linear execution; conditional
-(exclusive choice with priority/default) and parallel (fork/join of activated branches)
-are separate node kinds and may coexist. Approval all/any is PER TASK, not per process.
-Record participant resolution from trusted identity/membership and snapshot participants
-on activation; one decision per participant/task. All means all eligible participants
-approve; any means one approves. Specify rejection and zero-participant behavior
-separately, never silently bypass approval. Preserve source-specific behavior and record
-assumptions rather than silently converting unsupported constructs.
-Allocate all necessary durable instances, tasks, decisions, join progress and concurrency
-fields now, with exact obligation reads/writes and required insertion IR rows. Reuse
-business tables when sufficient. Cover atomic side effects, idempotency and restart.
-The backend cannot add schema or startup data. Read earlier reviews before choosing a
-second representation for a shared process. No workflow requirement: processes may be
-empty; absent workflow on old reviews is unknown, not a negative assertion.
-Resolve data gaps while reviewing the requirement. If a test expects a pre-existing
-record, add or update its IR row and required related rows now, filling unobserved
-values with the smallest consistent assumptions. Record those assumptions with the
-review and cite the test and related schema/requirement as evidence. A test that
-creates its own records needs no startup row for those records. Never write SQL during
-design. Once traversal finishes, call finish_database_plan.
-"""
-
-    def build_tools(self):
-        tools = [tool for tool in super().build_tools() if tool.name != "finish_schema"]
-        empty = {"type": "object", "properties": {}, "additionalProperties": False}
-        return [*tools, *self.inserts.tools(),
-            AgentTool("read_requirement_visuals", "Read screenshot evidence for one requirement when needed to resolve specific prerequisites. The compressed screenshots arrive as images in the next message.",
-                {"type": "object", "properties": {"requirement_id": STRING}, "required": ["requirement_id"],
-                    "additionalProperties": False}, self.read_visuals),
-            AgentTool("finish_initial_plan", "Record the shared per-request session reads and start the requirement traversal.",
-                {"type": "object", "properties": {"request_session_read": STRINGS},
-                    "required": ["request_session_read"], "additionalProperties": False}, self.finish_initial_plan),
-            AgentTool("record_database_review", "Record the current requirement decision and advance to the next node.",
-                {"type": "object", "properties": REVIEW_FIELDS, "required": [key for key in REVIEW_FIELDS if key not in {"workflow", "business_prerequisites"}], "additionalProperties": False},
-                self.record_review),
-            AgentTool("finish_database_plan", "Validate both designs after every requirement has been reviewed.",
-                {"type": "object", "properties": {"summary": STRING}, "required": ["summary"], "additionalProperties": False},
-                self.finish_database_plan)]
-
-    def read_visuals(self, requirement_id):
-        if not self.initialized:
-            raise ValueError("Finish the initial plan before reading requirement-specific visual evidence")
-        evidence = self.visuals.get(requirement_id, {})
-        self.pending_images.extend(attach_images(self.stored, [{"reference": ref} for ref in evidence]))
-        return {"visual_evidence": evidence}
-
-    def current_requirement(self):
-        if self.cursor == len(self.nodes):
-            return {"next_action": "Call finish_database_plan"}
-        node = self.nodes[self.cursor]
-        return {"position": self.cursor + 1, "total": len(self.nodes), "requirement": node,
-            "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
-            "workflow_evidence": self.workflow_by_requirement.get(node["id"], {}),
-            "source_tests": self.tests.get(node["id"], [])}
-
-    def finish_initial_plan(self, request_session_read):
-        if not self.initialized:
-            self.ensure_complete()
-            self.inserts.validate()
-            set_request_session_reads(self.schema, request_session_read)
-            self.persist()
-            self.initialized = True
-            self.completion_tool_name = "record_database_review"
-        return self.current_requirement()
-
-    def record_review(self, requirement_id, **review):
-        revising = self.cursor == len(self.nodes) and requirement_id in self.inserts.document["requirement_reviews"]
-        current = self.cursor < len(self.nodes) and self.nodes[self.cursor]["id"] == requirement_id
-        if self.completed is not None or not self.initialized or not (current or revising):
-            raise ValueError("Review the current cursor requirement after finishing the initial plan")
-        save_review(self.inserts, requirement_id, **review)
-        if not revising:
-            self.cursor += 1
-        if self.cursor == len(self.nodes):
-            self.completion_tool_name = "finish_database_plan"
-        return self.current_requirement()
-
-    def finish_database_plan(self, summary):
-        if not self.initialized or self.cursor != len(self.nodes):
-            return self.current_requirement()
-        self.ensure_complete()
-        self.inserts.validate()
-        sync_requirement_support(self.schema, self.inserts)
-        self.persist()
-        self.completed = {"summary": summary}
-        return {"status": "COMPLETE", "reviewed": self.cursor}
-
-
 def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
+    """Three-phase database design: baseline → refinement → obligation recording."""
     sources = er_sources(input_dir)
     raw = read_artifact(arc_dir, "requirements.json")
     from infrastructure.shared.project.authentication import contract
     from infrastructure.stages.backend.evidence import compile_evidence, scoped_evidence
     from infrastructure.stages.frontend.source_tests import ROOT, SourceTests
 
-    nodes = []
-    def visit(node, parent=None):
-        nodes.append({key: value for key, value in node.items()
-            if key != "children" and not (key == "data" and isinstance(value, list))} | {"parent": parent})
-        for child in node.get("children", []) or []:
-            visit(child, node["id"])
-    visit(raw)
-
+    # Prepare common data
+    nodes = collect_requirement_nodes(raw)
     source_tests = SourceTests(input_dir, arc_dir.parent, [node["id"] for node in nodes])
     tests = {}
     for rid, paths in source_tests.bindings.items():
@@ -338,22 +519,38 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
             tests[rid] = [
                 {"path": relative, "content": input_file(input_dir, relative).read_text(encoding="utf-8-sig")}
                 for relative in ("tests/" + path.removeprefix(ROOT + "/") for path in paths)]
+
     visual_path = arc_dir / "compressed_images.json"
     stored = read_artifact(arc_dir, visual_path.name) if visual_path.is_file() else {}
-    analyzed = {ref: {key: value for key, value in item.items() if key != "data"} for ref, item in stored.items() if isinstance(item, dict)}
+    analyzed = {ref: {key: value for key, value in item.items() if key != "data"}
+                for ref, item in stored.items() if isinstance(item, dict)}
     visuals = {}
     for node in nodes:
         description = node.get("description", {})
         if isinstance(description, dict):
             refs = [item.get("reference") for item in description.get("ui", []) if isinstance(item, dict)]
             visuals[node["id"]] = {ref: analyzed[ref] for ref in refs if ref in analyzed}
+
     evidence = compile_evidence(raw, input_dir)
-    design_input = {"template_auth": contract(arc_dir.parent), "source_data": raw.get("data", []),
-        "authorization": evidence.get("authorization", {}), "processes": evidence.get("processes", {})}
-    signature = source_fingerprint({"version": "schema_insert_ir_v9_business_prerequisites", "evidence": design_input,
-        "requirements": nodes, "test_files": source_tests.files, "er": sources, "visuals": visuals})
+    design_input = {
+        "template_auth": contract(arc_dir.parent),
+        "source_data": raw.get("data", []),
+        "authorization": evidence.get("authorization", {}),
+        "processes": evidence.get("processes", {})
+    }
+
+    # Check cache
+    signature = source_fingerprint({
+        "version": "schema_insert_ir_v10_three_phase",
+        "evidence": design_input,
+        "requirements": nodes,
+        "test_files": source_tests.files,
+        "er": sources,
+        "visuals": visuals
+    })
     save_json(arc_dir / "backend_evidence.json", evidence)
     schema_path, ir_path = arc_dir / "db_schema.json", arc_dir / "db_insert_ir.json"
+
     if schema_path.is_file() and ir_path.is_file():
         previous = read_artifact(arc_dir, schema_path.name)
         design = previous.get("er_design", {})
@@ -365,14 +562,38 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
                 save_json(arc_dir / "db_requirement_support.json", previous["requirement_support"])
                 return previous
 
-    schema = {"entities": {}, "requirements": {}, "decisions": [],
-        "er_design": {"mode": "agent", "identity_model": "source_driven",
-            "source_sha256": source_fingerprint(sources), "sources": list(sources),
-            "startup_sha256": signature, "status": "BUILDING"}}
+    console = DemoConsole(pause)
+    console.show("Database | Three-Phase Design", f"{len(nodes)} requirements, {len(identify_top_modules(raw))} modules")
+
+    # === Phase 1: Build baseline schema ===
+    console.show("Phase 1: Baseline Schema", "Converting ER to schema + fixed auth")
+    schema, inserts = build_baseline_schema(sources, raw.get("data", []), raw, arc_dir)
+    schema["er_design"]["startup_sha256"] = signature
+    schema["er_design"]["status"] = "BUILDING"
     save_json(schema_path, schema)
-    inserts = InsertIR(arc_dir, schema, raw)
-    inserts.save()
-    DemoConsole(pause).show("Database | Schema and insertion IR", f"Review {len(nodes)} requirement nodes before generating SQL.")
+    checkpoint(arc_dir.parent, task="Baseline schema", action="Convert ER and inject fixed auth",
+              status="GREEN", details={"entities": len(schema["entities"])})
+
+    # === Phase 2: Refine schema by modules ===
+    console.show("Phase 2: Schema Refinement", "Processing modules to complete schema")
+    schema = refine_schema_by_modules(schema, sources, raw, visuals, tests, stored, arc_dir)
+    save_json(schema_path, schema)
+    checkpoint(arc_dir.parent, task="Schema refinement", action="Complete schema by modules",
+              status="GREEN", details={"entities": len(schema["entities"])})
+
+    # === Phase 3: Lock schema ===
+    schema["locked"] = True
+    schema["er_design"]["phase"] = "locked"
+    if schema_issues(schema):
+        raise ValueError(f"Schema has unresolved issues: {schema_issues(schema)}")
+    save_json(schema_path, schema)
+    checkpoint(arc_dir.parent, task="Lock schema", action="Lock schema for obligation recording",
+              status="GREEN")
+
+    # === Phase 4: Record obligations ===
+    console.show("Phase 4: Obligation Recording", "Recording read/write for all requirements")
+    # Reuse inserts from baseline phase - it already contains root data IR
+
     authorization_by_requirement = {}
     workflow_by_requirement = {}
     for node in nodes:
@@ -381,14 +602,24 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
         authorization = scoped.get("authorization", {})
         authorization_by_requirement[node["id"]] = {
             key: authorization[key] for key in ("policies", "hierarchy") if key in authorization}
-    agent = DatabasePlanAgent(schema, sources, inserts, nodes, tests, visuals,
-        authorization_by_requirement=authorization_by_requirement, workflow_by_requirement=workflow_by_requirement,
-        stored=stored, persist=lambda: save_json(schema_path, schema))
-    result = agent.run({"task": "Build initial schema and insertion IR, then review each requirement's data actions.", **design_input},
-        max_turns=max_turns + 5 * len(nodes))
+
+    record_obligations_by_modules(
+        schema, raw, visuals, tests, stored, inserts,
+        authorization_by_requirement, workflow_by_requirement, arc_dir
+    )
+
+    inserts.validate()
+    inserts.save()
+    sync_requirement_support(schema, inserts)
     save_json(arc_dir / "db_requirement_support.json", schema["requirement_support"])
-    schema["er_design"].update(status="GREEN", summary=result["summary"])
+
+    schema["er_design"]["status"] = "GREEN"
     save_json(schema_path, schema)
-    checkpoint(arc_dir.parent, task="Database design", action="Publish schema and reviewed insertion IR", status="GREEN",
-        details={"entities": list(schema["entities"]), "reviewed": len(nodes), "insert_rows": len(inserts.document["rows"])})
+    checkpoint(arc_dir.parent, task="Database design", action="Complete three-phase database design",
+              status="GREEN", details={
+                  "entities": list(schema["entities"]),
+                  "reviewed": len([n for n in nodes if n.get("type") == "ATOMIC"]),
+                  "insert_rows": len(inserts.document["rows"])
+              })
+
     return schema
