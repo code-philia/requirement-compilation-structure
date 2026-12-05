@@ -1,13 +1,13 @@
-"""Backend API design agent with obligation-based verification."""
+"""Backend API design agent - simplified to only design, verification is external."""
 
 import json
 from infrastructure.shared.agent import BaseAgent, AgentTool, AgentLoopExhausted
 from infrastructure.stages.backend.primitives import BackendPrimitives
-from infrastructure.stages.backend.design_prompts import DESIGN_SYSTEM_PROMPT, finish_design_tool
+from infrastructure.stages.backend.design_prompts import DESIGN_SYSTEM_PROMPT, fix_design_prompt, finish_design_tool
 
 
 class BackendDesignAgent(BaseAgent):
-    """Agent for designing backend APIs with obligation conservation verification."""
+    """Agent for designing backend primitives. External program handles verification."""
 
     def __init__(self, requirement_id: str, requirement: dict, schema: dict,
                  *, max_turns: int = 30, model=None, **options):
@@ -39,10 +39,14 @@ class BackendDesignAgent(BaseAgent):
             schema=schema
         )
 
-        self.design_complete = False
-        self.design_summary = None
+        self.design_signaled = False
+        self.fix_mode = False
+        self.verification_report = None
 
     def build_system_prompt(self) -> str:
+        """Build system prompt - either design or fix mode."""
+        if self.fix_mode and self.verification_report:
+            return fix_design_prompt(self.verification_report)
         return DESIGN_SYSTEM_PROMPT
 
     def build_user_prompt(self, task: dict) -> str:
@@ -88,7 +92,7 @@ class BackendDesignAgent(BaseAgent):
         backend_evidence = self.requirement.get("backend_evidence", {})
 
         prompt = {
-            "task": "Design backend APIs for this requirement",
+            "task": "Fix design issues" if self.fix_mode else "Design backend primitives for this requirement",
             "requirement": {
                 "id": self.requirement_id,
                 "name": self.requirement.get("name", ""),
@@ -112,95 +116,120 @@ class BackendDesignAgent(BaseAgent):
         return json.dumps(prompt, ensure_ascii=False, indent=2)
 
     def build_tools(self) -> list[AgentTool]:
-        """Build tools for API primitive management and design completion."""
+        """Build tools for primitive management and design completion signal."""
         tools = self.primitives.tools()
 
-        def finish_handler(summary: str):
-            # Verify obligations before finishing
-            verification = self.primitives.verify_obligations()
-            if not verification["satisfied"]:
-                raise ValueError(
-                    f"Cannot finish: obligation conservation not satisfied.\n"
-                    f"Requirement check: {json.dumps(verification['requirement_check'], indent=2)}\n"
-                    f"Call verify_obligation_conservation to see detailed report."
-                )
+        # Remove the verification tool since external program handles it
+        tools = [t for t in tools if t.name != "verify_obligation_conservation"]
 
-            self.design_complete = True
-            self.design_summary = summary
+        def signal_handler():
+            """Signal that design is complete - no verification here."""
+            self.design_signaled = True
             return {
-                "status": "complete",
-                "summary": summary,
-                "primitives_count": len(self.primitives.primitives),
-                "verification": verification
+                "status": "signaled",
+                "message": "Design complete signal received. External verification will run.",
+                "primitives_count": len(self.primitives.primitives)
             }
 
-        tools.append(finish_design_tool(finish_handler))
+        tools.append(finish_design_tool(signal_handler))
         return tools
 
-    def run(self, task: dict, console=None, max_turns: int = None) -> dict:
-        """Run the design process.
-
-        Args:
-            task: Design task with images, etc.
-            console: Optional console for progress display
-            max_turns: Override max_turns from init
+    def design(self, task: dict, max_turns: int = None) -> dict:
+        """Run initial design pass.
 
         Returns:
-            Design result with primitives only
+            {"completed": bool, "primitives": list}
         """
+        self.fix_mode = False
+        self.design_signaled = False
+
         if max_turns is None:
             max_turns = self.max_turns
 
-        if console:
-            console.show(
-                f"Backend Design | {self.requirement_id}",
-                f"Designing APIs with obligation conservation"
-            )
-
         try:
             self.start(task)
-            self.run_loop(max_turns=max_turns)
+            self._run_until_signal(max_turns)
         except AgentLoopExhausted:
-            if not self.design_complete:
-                return {
-                    "status": "INCOMPLETE",
-                    "error": f"Design loop exhausted after {max_turns} turns without completion"
-                }
+            return {
+                "completed": False,
+                "error": f"Design loop exhausted after {max_turns} turns without completion"
+            }
 
-        # Design completed - return only primitives
-        result = {
-            "status": "COMPLETE",
-            "requirement_id": self.requirement_id,
+        return {
+            "completed": self.design_signaled,
             "primitives": list(self.primitives.primitives.values())
         }
 
-        if console:
-            console.show(
-                f"Backend Design Complete | {self.requirement_id}",
-                f"Designed {len(self.primitives.primitives)} APIs"
-            )
+    def fix(self, verification_report: dict, max_turns: int = None) -> dict:
+        """Run fix pass with verification report.
 
-        return result
+        Args:
+            verification_report: Verification failure details
+            max_turns: Maximum fix iterations
 
-    def run_loop(self, *, max_turns: int):
-        """Execute iterative design loop until finish_design is called."""
+        Returns:
+            {"completed": bool, "primitives": list}
+        """
+        self.fix_mode = True
+        self.verification_report = verification_report
+        self.design_signaled = False
+
+        if max_turns is None:
+            max_turns = self.max_turns
+
+        # Create a minimal task for fix mode
+        task = {"images": []}
+
+        try:
+            self.start(task)
+            self._run_until_signal(max_turns)
+        except AgentLoopExhausted:
+            return {
+                "completed": False,
+                "error": f"Fix loop exhausted after {max_turns} turns without completion"
+            }
+
+        return {
+            "completed": self.design_signaled,
+            "primitives": list(self.primitives.primitives.values())
+        }
+
+    def _run_until_signal(self, max_turns: int):
+        """Execute loop until signal_design_complete is called."""
         for turn in range(max_turns):
-            if self.design_complete:
+            if self.design_signaled:
                 return
 
             message = self.step()
 
             if not message.tool_calls:
-                # Model stopped without calling finish - shouldn't happen
+                # Model stopped without signaling - shouldn't happen
                 raise AgentLoopExhausted(
-                    f"Design agent stopped without calling finish_design at turn {turn+1}"
+                    f"Agent stopped without calling signal_design_complete at turn {turn+1}"
                 )
 
             self.execute_tools(message)
 
-            if self.design_complete:
+            if self.design_signaled:
                 return
 
         raise AgentLoopExhausted(
-            f"Design loop reached maximum {max_turns} turns without completion"
+            f"Loop reached maximum {max_turns} turns without completion signal"
         )
+
+    # Keep old run() method for compatibility temporarily
+    def run(self, task: dict, console=None, max_turns: int = None) -> dict:
+        """Run the design process - delegates to design() method."""
+        result = self.design(task, max_turns)
+        
+        if result["completed"]:
+            return {
+                "status": "COMPLETE",
+                "requirement_id": self.requirement_id,
+                "primitives": result["primitives"]
+            }
+        else:
+            return {
+                "status": "INCOMPLETE",
+                "error": result.get("error", "Design did not complete")
+            }

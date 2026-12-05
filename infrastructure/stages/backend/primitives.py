@@ -6,20 +6,21 @@ from infrastructure.shared.agent import AgentTool
 PRIMITIVE_SCHEMA = {
     "type": "object",
     "properties": {
-        "id": {"type": "string", "description": "Stable primitive ID (e.g., 'API-search-trains')"},
-        "signature": {"type": "string", "description": "API signature: method and path (e.g., 'GET /api/trains/search')"},
-        "description": {"type": "string", "description": "What this API does"},
+        "id": {"type": "string", "description": "Stable primitive ID (e.g., 'api-search-trains' or 'db-get-train')"},
+        "primitive_type": {"type": "string", "enum": ["api", "db_access"], "description": "Type: 'api' for HTTP endpoints, 'db_access' for database operations"},
+        "signature": {"type": "string", "description": "API signature (method+path) or DB operation name"},
+        "description": {"type": "string", "description": "What this primitive does"},
         "input": {"type": "object", "description": "Request/input data schema"},
         "output": {"type": "object", "description": "Response/output data schema"},
         "read": {"type": "array", "items": {"type": "string"}, "description": "DB fields to read (table.field format)"},
         "write": {"type": "array", "items": {"type": "string"}, "description": "DB fields to write (table.field format)"},
         "precondition": {"type": "string", "description": "Conditions that must be true before execution"},
         "postcondition": {"type": "string", "description": "Conditions that must be true after execution"},
-        "callers": {"type": "array", "items": {"type": "string"}, "description": "Who calls this API (frontend pages/components or other APIs)"},
-        "callees": {"type": "array", "items": {"type": "string"}, "description": "What this API calls (other API IDs or external services)"},
-        "reason": {"type": "string", "description": "Why this API is needed and how it fulfills requirement obligations"}
+        "callers": {"type": "array", "items": {"type": "string"}, "description": "Primitive IDs that call this (e.g., 'ui-login-page', 'api-auth-login')"},
+        "callees": {"type": "array", "items": {"type": "string"}, "description": "Primitive IDs this calls (e.g., 'db-get-user', 'api-send-email')"},
+        "reason": {"type": "string", "description": "Why this primitive is needed and how it fulfills requirement obligations"}
     },
-    "required": ["id", "signature", "description", "read", "write", "reason"],
+    "required": ["id", "primitive_type", "signature", "description", "read", "write", "reason"],
     "additionalProperties": False
 }
 
@@ -45,6 +46,73 @@ def validate_obligations(primitives: list[dict], schema: dict) -> None:
             validate_obligation_field(field, schema)
 
 
+def verify_layer_obligations(primitives: list[dict]) -> dict:
+    """Verify that API obligations equal the union of their DB Access callees' obligations.
+
+    For each API primitive, verify:
+    - API.read = ⋃(DBAccess.read for all callees)
+    - API.write = ⋃(DBAccess.write for all callees)
+
+    Returns:
+        {
+            "satisfied": bool,
+            "api_checks": {api_id: {"read": {...}, "write": {...}}}
+        }
+    """
+    # Index primitives by ID and type
+    primitives_by_id = {p["id"]: p for p in primitives}
+    apis = [p for p in primitives if p.get("primitive_type") == "api"]
+
+    api_checks = {}
+    all_satisfied = True
+
+    for api in apis:
+        api_id = api["id"]
+        api_read = set(api.get("read", []))
+        api_write = set(api.get("write", []))
+        callees = api.get("callees", [])
+
+        # Aggregate obligations from DB Access callees
+        db_read = set()
+        db_write = set()
+        for callee_id in callees:
+            callee = primitives_by_id.get(callee_id)
+            if callee and callee.get("primitive_type") == "db_access":
+                db_read.update(callee.get("read", []))
+                db_write.update(callee.get("write", []))
+
+        # Verify API obligations match DB Access obligations
+        read_check = {
+            "api_obligation": sorted(api_read),
+            "db_access_aggregate": sorted(db_read),
+            "missing_in_api": sorted(db_read - api_read),
+            "missing_in_db": sorted(api_read - db_read),
+            "satisfied": api_read == db_read
+        }
+
+        write_check = {
+            "api_obligation": sorted(api_write),
+            "db_access_aggregate": sorted(db_write),
+            "missing_in_api": sorted(db_write - api_write),
+            "missing_in_db": sorted(api_write - db_write),
+            "satisfied": api_write == db_write
+        }
+
+        api_checks[api_id] = {
+            "read": read_check,
+            "write": write_check,
+            "callees": callees
+        }
+
+        if not (read_check["satisfied"] and write_check["satisfied"]):
+            all_satisfied = False
+
+    return {
+        "satisfied": all_satisfied,
+        "api_checks": api_checks
+    }
+
+
 def check_obligation_conservation(
     requirement_obligation: dict,
     step_obligations: dict,
@@ -56,15 +124,17 @@ def check_obligation_conservation(
         {
             "satisfied": bool,
             "requirement_check": {"read": {...}, "write": {...}},
-            "step_checks": {step_id: {"read": {...}, "write": {...}}}
+            "step_checks": {step_id: {"read": {...}, "write": {...}}},
+            "layer_check": {"satisfied": bool, "api_checks": {...}}
         }
     """
-    # Aggregate API obligations
+    # Aggregate API-level obligations (only from API primitives)
     api_read = set()
     api_write = set()
-    for api in primitives:
-        api_read.update(api.get("read", []))
-        api_write.update(api.get("write", []))
+    for primitive in primitives:
+        if primitive.get("primitive_type") == "api":
+            api_read.update(primitive.get("read", []))
+            api_write.update(primitive.get("write", []))
 
     # Check requirement-level conservation
     req_read = set(requirement_obligation.get("read", []))
@@ -110,17 +180,22 @@ def check_obligation_conservation(
             }
         }
 
+    # Check layer-wise obligation conservation (API → DB Access)
+    layer_check = verify_layer_obligations(primitives)
+
     all_satisfied = (
         req_check["read"]["satisfied"] and
         req_check["write"]["satisfied"] and
         all(check["read"]["satisfied"] and check["write"]["satisfied"]
-            for check in step_checks.values())
+            for check in step_checks.values()) and
+        layer_check["satisfied"]
     )
 
     return {
         "satisfied": all_satisfied,
         "requirement_check": req_check,
-        "step_checks": step_checks
+        "step_checks": step_checks,
+        "layer_check": layer_check
     }
 
 
@@ -135,13 +210,17 @@ class BackendPrimitives:
         self.schema = schema
         self.primitives = {}
 
-    def upsert(self, id: str, signature: str, description: str, read: list, write: list,
-               reason: str, input: dict = None, output: dict = None,
+    def upsert(self, id: str, primitive_type: str, signature: str, description: str,
+               read: list, write: list, reason: str, input: dict = None, output: dict = None,
                precondition: str = "", postcondition: str = "",
                callers: list = None, callees: list = None) -> dict:
-        """Create or update an API primitive."""
+        """Create or update a primitive (API or DB Access)."""
+        if primitive_type not in ("api", "db_access"):
+            raise ValueError(f"primitive_type must be 'api' or 'db_access', got: {primitive_type}")
+
         primitive = {
             "id": id,
+            "primitive_type": primitive_type,
             "signature": signature,
             "description": description,
             "input": input or {},
@@ -162,7 +241,7 @@ class BackendPrimitives:
             validate_obligation_field(field, self.schema)
 
         self.primitives[id] = primitive
-        return {"saved": id, "signature": signature}
+        return {"saved": id, "type": primitive_type, "signature": signature}
 
     def read_primitives(self, ids: list = None) -> dict:
         """Read defined primitives."""
@@ -201,36 +280,37 @@ class BackendPrimitives:
         OBJECT = {"type": "object"}
 
         return [
-            tool("upsert_api_primitive",
-                 "Define or update one backend API primitive with its signature, I/O, obligations and reason.",
+            tool("upsert_primitive",
+                 "Define or update one backend primitive (API or DB Access) with its type, signature, I/O, obligations and reason.",
                  {
-                     "id": {**STRING, "description": "Stable primitive ID"},
-                     "signature": {**STRING, "description": "API signature: method and path (e.g., 'GET /api/trains/search')"},
-                     "description": {**STRING, "description": "What this API does"},
+                     "id": {**STRING, "description": "Stable primitive ID (e.g., 'api-search-trains' or 'db-get-train')"},
+                     "primitive_type": {**STRING, "description": "Type: 'api' for HTTP endpoints, 'db_access' for database operations"},
+                     "signature": {**STRING, "description": "API signature (method+path like 'GET /api/trains') or DB operation name (like 'getUserByUsername')"},
+                     "description": {**STRING, "description": "What this primitive does"},
                      "read": {**STRINGS, "description": "DB fields to read (table.field format)"},
                      "write": {**STRINGS, "description": "DB fields to write (table.field format)"},
-                     "reason": {**STRING, "description": "Why this API is needed and how it fulfills obligations"},
+                     "reason": {**STRING, "description": "Why this primitive is needed and how it fulfills obligations"},
                      "input": {**OBJECT, "description": "Request data schema (optional)"},
                      "output": {**OBJECT, "description": "Response data schema (optional)"},
                      "precondition": {**STRING, "description": "Pre-execution conditions (optional)"},
                      "postcondition": {**STRING, "description": "Post-execution conditions (optional)"},
-                     "callers": {**STRINGS, "description": "Who calls this API (optional)"},
-                     "callees": {**STRINGS, "description": "What this API calls (optional)"}
+                     "callers": {**STRINGS, "description": "Primitive IDs that call this (e.g., 'ui-login-page', 'api-auth-login')"},
+                     "callees": {**STRINGS, "description": "Primitive IDs this calls (e.g., 'db-get-user', 'api-send-email')"}
                  },
                  self.upsert),
 
-            tool("read_api_primitives",
-                 "Read defined API primitives. Pass empty list to read all.",
+            tool("read_primitives",
+                 "Read defined primitives. Pass empty list to read all.",
                  {"ids": {**STRINGS, "description": "Primitive IDs to read, or [] for all"}},
                  self.read_primitives),
 
-            tool("remove_api_primitive",
+            tool("remove_primitive",
                  "Remove a primitive and record the reason.",
                  {"id": STRING, "reason": STRING},
                  self.remove),
 
             tool("verify_obligation_conservation",
-                 "Verify that defined APIs satisfy obligation conservation rule. Returns detailed report.",
+                 "Verify that defined primitives satisfy obligation conservation rule. Returns detailed report.",
                  {},
                  lambda: self.verify_obligations())
         ]
