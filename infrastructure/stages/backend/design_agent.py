@@ -67,13 +67,25 @@ class BackendDesignAgent(BaseAgent):
                 }
             })
 
-        # Build schema inventory
+        # Build complete schema with field definitions
         schema_inventory = {}
         for name, entity in self.schema["entities"].items():
+            fields_detail = {}
+            for field_name, field_def in entity["fields"].items():
+                fields_detail[field_name] = {
+                    "type": field_def["type"],
+                    "nullable": field_def["nullable"],
+                    "references": field_def.get("references"),
+                    "description": field_def.get("description", "")
+                }
             schema_inventory[name] = {
                 "description": entity["description"],
-                "fields": list(entity["fields"].keys())
+                "fields": fields_detail
             }
+
+        # Extract additional context
+        validation_data = self.requirement.get("validation_data", {})
+        backend_evidence = self.requirement.get("backend_evidence", {})
 
         prompt = {
             "task": "Design backend APIs for this requirement",
@@ -88,6 +100,12 @@ class BackendDesignAgent(BaseAgent):
                 "write": self.requirement_obligation.get("write", [])
             },
             "schema_inventory": schema_inventory,
+            "validation_data": {
+                "records": validation_data.get("records", []),
+                "lifecycle_contract": validation_data.get("lifecycle_contract", {})
+            },
+            "authorization": backend_evidence.get("authorization", {}),
+            "processes": backend_evidence.get("processes", []),
             "images": task.get("images", [])
         }
 

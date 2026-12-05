@@ -6,7 +6,7 @@ from pathlib import Path
 
 from infrastructure.stages.backend.context import load_context
 from infrastructure.stages.backend.design_agent import BackendDesignAgent
-from infrastructure.shared.models.text import TextModel
+from infrastructure.shared.models.text import TextModel, image_content
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 
@@ -34,6 +34,14 @@ def design_backend(arc_dir: Path, pause=False, max_turns=30, *, input_dir=None):
                  'Loading requirement tree, database schema, and obligations')
     tree, schema = load_context(arc_dir)
     raw = read_artifact(arc_dir, 'requirements.json')
+
+    # Load compressed images
+    compressed_images_path = arc_dir / 'compressed_images.json'
+    compressed_images = {}
+    if compressed_images_path.is_file():
+        compressed_images = read_artifact(arc_dir, 'compressed_images.json')
+        console.show('Backend Design | Images',
+                     f'Loaded {len(compressed_images)} compressed images')
 
     # Prepare UI work if available
     ui_work_path = arc_dir / 'ui_work.json'
@@ -91,11 +99,32 @@ def design_backend(arc_dir: Path, pause=False, max_turns=30, *, input_dir=None):
         from infrastructure.stages.backend.context import requirement_context
         req_context = requirement_context(tree, rid)
 
+        # Find images for this requirement
+        requirement_images = []
+        req_node = tree.raw.get(rid, {})
+        description = req_node.get("description", {})
+
+        if isinstance(description, dict):
+            # Check for image and ui fields
+            for field in ("image", "ui"):
+                entries = description.get(field, [])
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, dict):
+                            reference = entry.get("reference", "")
+                            if reference in compressed_images:
+                                img_data = compressed_images[reference]
+                                requirement_images.append({
+                                    "reference": reference,
+                                    "mime": img_data["mime"],
+                                    "data": img_data["data"],
+                                    "name": entry.get("name", "")
+                                })
+
         # Build design task
         task = {
             'requirement': req_context,
-            # TODO: Add images if available
-            'images': []
+            'images': requirement_images
         }
 
         # Create and run design agent
