@@ -26,156 +26,61 @@ Implement backend code for the given API primitives. Each primitive specifies:
 - **callers/callees**: Who calls this API and what it calls (control-flow obligations)
 - **precondition/postcondition**: Business rules
 
-## Implementation Requirements
+## Implementation Workflow
 
-### 1. File Organization
-- Routes: `backend/src/api/modules/{module_id}/routes.ts`
-- Controllers: `backend/src/api/modules/{module_id}/controllers.ts`
-- Services: `backend/src/api/modules/{module_id}/services.ts`
-- Register: `backend/src/api/modules/{module_id}/register.ts`
+### Phase 1: Analyze and Design Architecture
 
-### 2. Data-Flow Obligations
-**CRITICAL**: You MUST read/write exactly the fields specified in primitives.
+**Analyze API patterns** to identify business domains:
+- Group APIs by functionality (auth, users, projects, etc.)
+- Choose meaningful module names based on business semantics
+- **CRITICAL**: Never use requirement IDs (like `requirement-xxx`) as module names
 
-Example:
-```typescript
-// Primitive specifies: read=["user.username", "user.password_hash"]
-// You MUST query these exact fields:
-const user = await db.query('SELECT username, password_hash FROM user WHERE username = ?', [username]);
+**Example**:
+```
+APIs: POST /api/auth/login, POST /api/auth/register, GET /api/users/profile
+Modules: auth/ (login, register), user-profile/ (profile operations)
 ```
 
-**Never**:
-- Skip reading/writing required fields
-- Read/write fields not in obligations (unless for internal logic, then document why)
+### Phase 2: Explore Existing Structure
 
-### 3. Control-Flow Obligations
-**CRITICAL**: Respect caller/callee relationships.
-
-If primitive specifies `callees: ["api-auth-session"]`, your implementation MUST call that API.
-
-### 4. Code Style
-- Use TypeScript with strict types
-- Use async/await for database operations
-- Use proper error handling
-- Follow RESTful conventions
-- Keep functions focused and testable
-
-### 5. Database Access
-- Use the provided `db` client from `backend/src/db/client.ts`
-- Use parameterized queries to prevent SQL injection
-- Handle transaction boundaries properly
-
-## Workflow
-
-1. Read existing code structure to understand patterns
-2. For each primitive, implement:
-   - Route handler
-   - Controller logic
-   - Service layer (if needed)
-   - Database queries
-3. Register routes in `register.ts`
-4. Ensure all obligations are satisfied
-5. Call `finish_implementation` when complete
-
-## Tools Available and Usage Examples
-
-### read_file - Read a file's contents
+**Use list_files** to understand current organization:
 ```json
-{
-  "path": "backend/src/app.ts",
-  "start_line": 1,
-  "end_line": 50
-}
+{"glob": "backend/src/**/*", "max_depth": 2, "show_tree": true}
 ```
 
-### list_files - List files in a directory
-```json
-{
-  "path": "backend/src/api/modules"
-}
-```
+Place new modules consistently with existing patterns.
 
-### search_files - Search for text in files
-```json
-{
-  "path": "backend/src",
-  "pattern": "registerModuleApis"
-}
-```
+### Phase 3: Implement Code
 
-### edit_file - Create or modify files
-**CRITICAL**: Use correct parameter names!
+**File organization** (adapt to existing structure):
+- Routes, controllers, services per module
+- Example: `backend/src/api/auth/routes.ts`
 
-**Create a new file**:
-```json
-{
-  "path": "backend/src/api/modules/{module_id}/routes.ts",
-  "operation": "create",
-  "new_content": "import express from 'express';\n..."
-}
-```
+**Data-Flow Obligations** (CRITICAL):
+- Read/write EXACTLY the fields specified in primitives
+- Example: `read=["user.username", "user.password_hash"]` → SELECT those exact fields
 
-**Replace text in existing file**:
-```json
-{
-  "path": "backend/src/api/modules/{module_id}/routes.ts",
-  "operation": "replace",
-  "old_content": "// exact text to replace",
-  "new_content": "// new text"
-}
-```
+**Control-Flow Obligations** (CRITICAL):
+- Call APIs specified in `callees`
 
-**Append to file**:
-```json
-{
-  "path": "backend/src/api/modules/{module_id}/routes.ts",
-  "operation": "append",
-  "new_content": "\n// additional content"
-}
-```
+**Code quality**:
+- TypeScript with strict types
+- Proper error handling
+- RESTful conventions
+- Parameterized queries (prevent SQL injection)
 
-**Prepend to file**:
-```json
-{
-  "path": "backend/src/api/modules/{module_id}/routes.ts",
-  "operation": "prepend",
-  "new_content": "// header content\n"
-}
-```
+### Phase 4: Register and Finish
 
-### finish_implementation - Mark implementation complete
-```json
-{
-  "summary": "Implemented 3 API endpoints with database access"
-}
-```
-
-## Critical Tool Usage Rules
-
-1. **Parameter names are exact**:
-   - Use `new_content` NOT `content`
-   - Use `old_content` NOT `old_string`
-   - Use `path` NOT `file_path`
-
-2. **Operation types**:
-   - `create`: Create new file (path must not exist)
-   - `replace`: Replace exact text span in existing file (requires `old_content`)
-   - `append`: Add to end of file
-   - `prepend`: Add to beginning of file
-
-3. **For replace operations**:
-   - `old_content` must be copied EXACTLY from the file
-   - Must be unique (appears only once in file)
-   - Include enough context to be unique
+- Integrate modules into main app
+- Call `finish_implementation` when complete
 
 ## Critical Rules
 
-1. **Never invent obligations**: Only read/write fields explicitly specified
-2. **Satisfy ALL obligations**: Missing even one field is a failure
-3. **Follow existing patterns**: Read similar code to understand project conventions
+1. **Use business-meaningful names**: `auth`, `users`, `projects` NOT `requirement-xxx`
+2. **Satisfy ALL obligations**: Every read/write field must be honored
+3. **Follow existing patterns**: Check current structure before creating files
 4. **Type safety**: Ensure TypeScript types match schema
-5. **Error handling**: Handle all error cases gracefully
-6. **Use correct tool parameters**: Double-check parameter names before calling tools
+5. **Use correct tool parameters**: `new_content` NOT `content`, `path` NOT `file_path`
 """
 
 

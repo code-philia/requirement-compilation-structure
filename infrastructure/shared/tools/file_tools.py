@@ -12,6 +12,83 @@ from infrastructure.shared.tools.registry import (
 )
 
 
+def _build_tree_view(paths: list, max_depth: int = 3) -> str:
+    """Build a tree view from a list of file paths.
+
+    Args:
+        paths: List of file paths
+        max_depth: Maximum depth to display
+
+    Returns:
+        Tree-formatted string
+    """
+    # Build tree structure
+    tree = {}
+    for path in paths:
+        parts = path.split('/')
+        current = tree
+        for i, part in enumerate(parts):
+            if i >= max_depth:
+                break
+            if part not in current:
+                current[part] = {} if i < len(parts) - 1 else None
+            if current[part] is not None:
+                current = current[part]
+
+    # Format as tree
+    def format_tree(node: dict, prefix: str = "", is_last: bool = True) -> list:
+        lines = []
+        items = sorted(node.items(), key=lambda x: (x[1] is None, x[0]))
+        for i, (name, children) in enumerate(items):
+            is_last_item = (i == len(items) - 1)
+            connector = "└── " if is_last_item else "├── "
+            suffix = "" if children is None else "/"
+            lines.append(f"{prefix}{connector}{name}{suffix}")
+
+            if children is not None:
+                extension = "    " if is_last_item else "│   "
+                lines.extend(format_tree(children, prefix + extension, is_last_item))
+        return lines
+
+    return "\n".join(format_tree(tree))
+
+
+def _smart_filter_paths(paths: list, exclude_large_dirs: bool = True) -> list:
+    """Filter out noise directories like node_modules.
+
+    Args:
+        paths: List of file paths
+        exclude_large_dirs: Whether to exclude large dependency directories
+
+    Returns:
+        Filtered list of paths
+    """
+    if not exclude_large_dirs:
+        return paths
+
+    exclude_patterns = [
+        'node_modules/',
+        'dist/',
+        'build/',
+        '.git/',
+        '__pycache__/',
+        '.pytest_cache/',
+        'coverage/',
+        '.next/',
+        '.nuxt/',
+        'vendor/',
+        '.venv/',
+        'venv/',
+    ]
+
+    filtered = []
+    for path in paths:
+        if not any(pattern in path for pattern in exclude_patterns):
+            filtered.append(path)
+
+    return filtered
+
+
 def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
     """Create file operation tool definitions bound to a FileTools instance.
 
@@ -82,38 +159,122 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
     )
 
     # list_files tool
-    def list_files_handler(path: str = ".") -> Dict[str, Any]:
-        """List files in a directory."""
-        call = {"tool": "list_files", "path": path}
+    def list_files_handler(glob: str = "**/*", max_depth: int = 3,
+                          show_tree: bool = True, exclude_noise: bool = True,
+                          offset: int = 0, limit: int = 100) -> Dict[str, Any]:
+        """List files with depth control and optional tree view."""
+        # Call original list_files
+        call = {"tool": "list_files", "glob": glob, "offset": offset, "limit": limit}
         result = file_tools_instance.execute([call])
-        return result[0] if result else {}
+        base_result = result[0] if result else {}
+
+        if "paths" not in base_result:
+            return base_result
+
+        paths = base_result["paths"]
+
+        # Filter by depth
+        if max_depth > 0:
+            filtered_paths = []
+            for path in paths:
+                depth = len(path.split('/'))
+                if depth <= max_depth:
+                    filtered_paths.append(path)
+            paths = filtered_paths
+
+        # Filter noise directories
+        if exclude_noise:
+            paths = _smart_filter_paths(paths)
+
+        # Build tree view if requested
+        tree_view = None
+        if show_tree and paths:
+            tree_view = _build_tree_view(paths, max_depth=max_depth)
+
+        return {
+            **base_result,
+            "paths": paths,
+            "filtered_count": len(paths),
+            "tree_view": tree_view,
+            "max_depth_applied": max_depth,
+            "noise_filtered": exclude_noise
+        }
 
     list_files_tool = ToolDefinition(
         name="list_files",
-        description="List all files in a directory and its subdirectories.",
+        description="List files in project directories with depth control and tree visualization. Use this to understand project structure before creating new modules.",
         category="file",
         handler=list_files_handler,
         parameters=[
             ToolParameter(
-                name="path",
+                name="glob",
                 type="string",
-                description="Directory path relative to project root. Use '.' for current directory.",
+                description="POSIX glob pattern to match files. Use '**/*' for all files, 'backend/src/**/*' for backend source files.",
                 required=False,
-                default=".",
-                aliases=["directory", "dir"]
+                default="**/*",
+                aliases=["pattern"]
+            ),
+            ToolParameter(
+                name="max_depth",
+                type="integer",
+                description="Maximum directory depth to traverse (default: 3). Set to 0 for unlimited depth.",
+                required=False,
+                default=3,
+                aliases=["depth"]
+            ),
+            ToolParameter(
+                name="show_tree",
+                type="boolean",
+                description="Display results as a tree structure (default: true)",
+                required=False,
+                default=True,
+                aliases=["tree"]
+            ),
+            ToolParameter(
+                name="exclude_noise",
+                type="boolean",
+                description="Exclude large dependency directories like node_modules, dist, .git (default: true)",
+                required=False,
+                default=True,
+                aliases=["filter"]
+            ),
+            ToolParameter(
+                name="offset",
+                type="integer",
+                description="Pagination offset (default: 0)",
+                required=False,
+                default=0
+            ),
+            ToolParameter(
+                name="limit",
+                type="integer",
+                description="Maximum number of files to return (default: 100)",
+                required=False,
+                default=100
             )
         ],
         examples=[
             {
-                "description": "List files in backend/src",
+                "description": "Get overview of backend source structure (tree view)",
                 "arguments": {
-                    "path": "backend/src"
+                    "glob": "backend/src/**/*",
+                    "max_depth": 2,
+                    "show_tree": True
                 }
             },
             {
-                "description": "List all files in project",
+                "description": "List all TypeScript files in api directory",
                 "arguments": {
-                    "path": "."
+                    "glob": "backend/src/api/**/*.ts",
+                    "max_depth": 3
+                }
+            },
+            {
+                "description": "See full project structure without depth limit",
+                "arguments": {
+                    "glob": "backend/**/*",
+                    "max_depth": 0,
+                    "exclude_noise": True
                 }
             }
         ]
