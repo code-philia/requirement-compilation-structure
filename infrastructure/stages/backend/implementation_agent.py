@@ -155,8 +155,8 @@ class BackendImplementationAgent(BaseAgent):
         """Build tools for file manipulation and completion."""
         # Use FileTools for backend directory access
         file_tools = FileTools(
-            root=self.output_dir,
-            scopes=['backend'],
+            output=self.output_dir,
+            scope=['backend'],
             requirements=[self.requirement_id],
             stage='backend_implementation',
             discovery=True
