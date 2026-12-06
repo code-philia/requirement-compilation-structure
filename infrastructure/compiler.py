@@ -7,7 +7,8 @@ from infrastructure.pipeline.project_initialization import project_initializatio
 from infrastructure.pipeline.database_build import build_database
 from infrastructure.pipeline.backend_design import design_backend
 from infrastructure.pipeline.backend_implementation import implement_backend
-from infrastructure.pipeline.frontend_build import build_frontend
+from infrastructure.pipeline.frontend_design import design_frontend
+from infrastructure.pipeline.frontend_implementation import implement_frontend
 from infrastructure.pipeline.stages import canonical_stage
 from infrastructure.utils.presentation.console import show_panel
 from infrastructure.utils.presentation.logging import console_log
@@ -21,7 +22,8 @@ PIPELINE = (
     ("build_database", build_database, "database_build"),
     ("design_backend", design_backend, "backend_design"),
     ("implement_backend", implement_backend, "backend_checks"),
-    ("build_frontend", build_frontend, "frontend_e2e"),
+    ("design_frontend", design_frontend, "frontend_design"),
+    ("implement_frontend", implement_frontend, "frontend_implementation"),
 )
 STAGE_MAP = {name: (name, function, artifact) for name, function, artifact in PIPELINE}
 
@@ -81,7 +83,7 @@ class Compiler:
             status=status, details=self.report["stages"][stage])
 
         # This allows rollback to any stage without status checking
-        if stage in ("project_initialization", "build_database", "design_backend", "implement_backend"):
+        if stage in ("project_initialization", "build_database", "design_backend", "implement_backend", "design_frontend", "implement_frontend"):
             checkpoint(self.output_dir, stage=stage, task="stage completion",
                 action=f"Complete {stage} stage", status=status,
                 details={"stage": stage, "completion": True})
@@ -93,7 +95,8 @@ class Compiler:
             "build_database": [".arc/requirements.json", "backend/package.json"],
             "design_backend": [".arc/requirements.json", ".arc/db_schema.json"],
             "implement_backend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_design.json"],
-            "build_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_endpoints.json"],
+            "design_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_design.json"],
+            "implement_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/ui_primitives.json"],
         }
         missing = [path for path in required.get(stage, []) if not (self.output_dir / path).is_file()]
         names = [name for name, _, _ in PIPELINE]
@@ -146,8 +149,10 @@ class Compiler:
                     continue
                 if function is project_initialization:
                     result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause)
-                elif function in (design_backend, implement_backend):
+                elif function in (design_backend, implement_backend, design_frontend):
                     result = self._run(name, function, self.arc_dir, pause=self.pause)
+                elif function is implement_frontend:
+                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 else:
                     result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 # One bounded recovery sweep after neighboring requirements have
@@ -155,7 +160,7 @@ class Compiler:
                 # the existing content/dependency checkpoints, not regenerated.
                 # Design requirements map to API/page ID lists, not status records.
                 # Inspect requirement outcomes only for implementation reports.
-                if function is not build_frontend:
+                if function is not implement_frontend:
                     continue
                 entries = result.get('requirements', {}) if isinstance(result, dict) else {}
                 if not isinstance(entries, dict):
