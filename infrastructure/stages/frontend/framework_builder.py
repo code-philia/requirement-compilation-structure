@@ -15,6 +15,7 @@ from infrastructure.stages.frontend.ui_primitives import (
     build_element_tree
 )
 from infrastructure.shared.models.text import TextModel
+from infrastructure.stages.requirements.images import read_compressed, attach_images
 from infrastructure.utils.files import save_json
 
 
@@ -50,6 +51,8 @@ You are designing the UI framework for a web application. Your task is to analyz
 
 **Scenarios**:
 {scenarios}
+
+{ui_reference_instructions}
 
 ## Existing UI Framework
 
@@ -223,22 +226,27 @@ Now analyze the requirement and generate the JSON output.
 class UIFrameworkBuilder:
     """Builds UI framework incrementally by analyzing requirements."""
 
-    def __init__(self, requirements, schema, backend, model=None, console=None):
+    def __init__(self, requirements, schema, backend, arc_dir=None, model=None, console=None):
         """Initialize the builder.
 
         Args:
             requirements: Parsed requirements.json
             schema: Database schema (db_schema.json)
             backend: Backend endpoints (backend_endpoints.json)
+            arc_dir: Arc directory for loading compressed images
             model: Text model for LLM calls
             console: Console for logging
         """
         self.requirements = requirements
         self.schema = schema
         self.backend = backend
+        self.arc_dir = arc_dir
         self.tree = RequirementTree(requirements)
         self.model = model or TextModel(json_mode=True)
         self.console = console
+
+        # Load compressed images for UI references
+        self.compressed_images = read_compressed(arc_dir) if arc_dir else {}
 
         # Core data structure
         self.framework = {
@@ -364,20 +372,59 @@ class UIFrameworkBuilder:
         else:
             requirement_description = str(description) if description else ""
 
+        # Prepare UI reference images if available
+        ui_reference_instructions = ""
+        image_attachments = []
+
+        if self.compressed_images:
+            # Get images for this requirement
+            req_images = requirement.get("images", {})
+            if req_images:
+                attachments = attach_images(self.compressed_images, req_images)
+                if attachments:
+                    image_attachments = attachments
+                    ui_reference_instructions = f"""
+## UI Reference Images
+
+This requirement includes {len(attachments)} UI reference screenshot(s).
+**IMPORTANT**: Analyze these screenshots carefully to understand:
+1. The overall page layout and structure
+2. What UI components are used (tables, forms, buttons, inputs, etc.)
+3. The visual hierarchy and component relationships
+4. Labels, placeholders, and static text
+5. Interactive elements and their purposes
+
+When designing the UI framework:
+- **Replicate the layout and components** you see in the screenshots
+- Use appropriate Arco Design components that match what you see
+- Maintain the same visual hierarchy and component structure
+- Extract labels and static text from the screenshots
+- Identify all interactive elements (buttons, inputs, etc.)
+
+The screenshots show the DESIRED UI that you should aim to create.
+"""
+
         # Build prompt
         prompt = FRAMEWORK_ANALYSIS_PROMPT.format(
             requirement_id=rid,
             requirement_name=requirement["name"],
             requirement_description=requirement_description,
             scenarios=scenarios_text,
+            ui_reference_instructions=ui_reference_instructions,
             existing_pages=json.dumps(context["existing_pages"], ensure_ascii=False, indent=2),
             relevant_pages=json.dumps(context["relevant_pages"], ensure_ascii=False, indent=2),
             dependency_ui=json.dumps(context["dependency_ui"], ensure_ascii=False, indent=2)
         )
 
-        # Call LLM
+        # Call LLM with images if available
         try:
-            response = self.model.generate_json(prompt, {})
+            if image_attachments:
+                # Use image-aware model call
+                response = self.model.generate_json(prompt, {"_images": image_attachments})
+            else:
+                # Regular text-only call
+                response = self.model.generate_json(prompt, {})
+
             response_text = json.dumps(response) if isinstance(response, dict) else response
             proposal = response if isinstance(response, dict) else json.loads(response_text)
 

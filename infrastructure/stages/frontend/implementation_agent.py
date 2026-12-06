@@ -19,6 +19,8 @@ FRONTEND_IMPLEMENTATION_PROMPT = """
 You are implementing React frontend components based on UI and Trigger primitives.
 You have access to ADVANCED ERROR ANALYSIS tools that provide comprehensive fix strategies.
 
+{ui_reference_instructions}
+
 ## Implementation Workflow
 
 ### Phase 1: Explore Structure
@@ -129,14 +131,29 @@ class FrontendImplementationAgent(BaseAgent):
     """Frontend agent with global error analysis and batch fix capabilities."""
 
     def __init__(self, requirement_id: str, ui_elements: dict, triggers: dict,
-                 pages: dict, output_dir: Path, *, max_turns: int = 50, **options):
-        """Initialize frontend implementation agent."""
+                 pages: dict, output_dir: Path, arc_dir: Path = None,
+                 requirement: dict = None, *, max_turns: int = 50, **options):
+        """Initialize frontend implementation agent.
+
+        Args:
+            requirement_id: Requirement ID
+            ui_elements: UI elements dict
+            triggers: Triggers dict
+            pages: Pages dict
+            output_dir: Output directory
+            arc_dir: Arc directory for loading images
+            requirement: Original requirement dict (for images)
+            max_turns: Maximum turns
+            **options: Additional options
+        """
         super().__init__(**options)
         self.requirement_id = requirement_id
         self.ui_elements = ui_elements
         self.triggers = triggers
         self.pages = pages
         self.output_dir = output_dir
+        self.arc_dir = arc_dir
+        self.requirement = requirement or {}
         self.max_turns = max_turns
 
         self.frontend_dir = output_dir / "frontend"
@@ -151,9 +168,61 @@ class FrontendImplementationAgent(BaseAgent):
         self.error_history = []
         self.fix_attempts = 0
 
+        # Load compressed images for UI references
+        from infrastructure.stages.requirements.images import read_compressed
+        self.compressed_images = read_compressed(arc_dir) if arc_dir else {}
+
     def build_system_prompt(self) -> str:
         """Build system prompt with global analysis instructions."""
-        base_prompt = FRONTEND_IMPLEMENTATION_PROMPT
+        # Check if we have UI reference images
+        ui_reference_instructions = ""
+        if self.compressed_images and self.requirement:
+            from infrastructure.stages.requirements.images import attach_images
+            req_images = self.requirement.get("images", {})
+            if req_images:
+                attachments = attach_images(self.compressed_images, req_images)
+                if attachments:
+                    ui_reference_instructions = f"""
+## 🎨 UI REFERENCE SCREENSHOTS
+
+This requirement includes {len(attachments)} UI reference screenshot(s).
+
+**CRITICAL IMPLEMENTATION GUIDANCE:**
+
+1. **Study the Screenshots First**
+   - Carefully examine the layout, components, and visual hierarchy
+   - Identify all UI components visible in the screenshots
+   - Note the styling, spacing, colors, and alignment
+
+2. **Replicate with Arco Design**
+   - Use appropriate Arco Design components that match what you see
+   - Match the component structure and hierarchy from the screenshots
+   - Preserve the visual layout and styling as much as possible
+
+3. **Component Selection Strategy**
+   - Table → use Arco Table with appropriate columns
+   - Form → use Arco Form with Form.Item for each field
+   - Buttons → use Arco Button with correct type/style
+   - Inputs → use Arco Input, Input.Search, Select, DatePicker, etc.
+   - Layout → use Arco Layout, Card, Space for structure
+
+4. **Read Arco Documentation**
+   - Use search_files to find relevant Arco component docs in references/arco/
+   - Read references/arco/components/<ComponentName>.md for usage patterns
+   - Check references/arco/api/2.66.18/ for exact TypeScript definitions
+
+5. **Implementation Principles**
+   - Create components that look and behave like the screenshots
+   - Match visual styling (spacing, alignment, colors)
+   - Implement all visible features from the screenshots
+   - Ensure responsive and accessible implementation
+
+**The screenshots show your TARGET UI - replicate it as closely as possible using Arco components.**
+"""
+
+        base_prompt = FRONTEND_IMPLEMENTATION_PROMPT.format(
+            ui_reference_instructions=ui_reference_instructions
+        )
 
         if self.tool_adapter:
             usage_guide = self.tool_adapter.get_usage_guide_for_prompt()
@@ -205,6 +274,20 @@ class FrontendImplementationAgent(BaseAgent):
                 "6. Call finish_implementation when build succeeds"
             ]
         }
+
+        # Add UI reference images if available
+        if self.compressed_images and self.requirement:
+            from infrastructure.stages.requirements.images import attach_images
+            req_images = self.requirement.get("images", {})
+            if req_images:
+                attachments = attach_images(self.compressed_images, req_images)
+                if attachments:
+                    prompt["_images"] = attachments
+                    prompt["ui_reference_note"] = (
+                        f"⚠️ IMPORTANT: This requirement includes {len(attachments)} UI reference screenshot(s). "
+                        "Study these carefully to understand the desired UI layout, components, and styling. "
+                        "Use Arco Design components to replicate what you see in the screenshots as closely as possible."
+                    )
 
         return json.dumps(prompt, ensure_ascii=False, indent=2)
 

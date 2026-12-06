@@ -100,7 +100,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         console.show("Frontend Design | Phase 1: UI Framework Construction", "Building global UI structure")
 
         model = TextModel(json_mode=True)
-        builder = UIFrameworkBuilder(requirements, schema, backend, model, console)
+        builder = UIFrameworkBuilder(requirements, schema, backend, arc_dir, model, console)
         ui_framework = builder.build(arc_dir)
 
         # Save Phase 1 output

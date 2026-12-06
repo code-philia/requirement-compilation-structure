@@ -158,6 +158,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 triggers=triggers,
                 pages=pages,
                 output_dir=output_dir,
+                arc_dir=arc_dir,
+                requirement=requirement,
                 max_turns=max_turns
             )
 
