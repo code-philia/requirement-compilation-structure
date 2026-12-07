@@ -19,13 +19,14 @@ from infrastructure.pipeline.backend_design import load_backend_design, get_requ
 STAGE = 'implement_backend'
 
 
-def implement_backend(arc_dir: Path, pause=False, max_turns=40, *, batch_size=1):
+def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iterations=3, *, batch_size=1):
     """Implement backend APIs from pre-designed primitives with obligation verification.
 
     Args:
         arc_dir: Arc directory with backend_design.json
         pause: Whether to pause at checkpoints
         max_turns: Maximum turns per requirement implementation
+        max_fix_iterations: Maximum iterations to fix build/test failures
         batch_size: Number of requirements to implement before verification (future optimization)
 
     Returns:
@@ -137,39 +138,146 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, *, batch_size=1)
             entry.update(result)
 
             if result['status'] == 'COMPLETE':
-                # Verify compilation
-                console.show(
-                    f'Backend Implementation | {rid} - Verifying compilation',
-                    'Running TypeScript compilation'
-                )
+                # Verify compilation with iteration
+                fix_iteration = 0
 
-                typecheck_result = cached.run('typecheck', [])
-                if typecheck_result['returncode'] != 0:
-                    entry['status'] = 'COMPILE_FAILED'
-                    entry['typecheck_error'] = typecheck_result['stderr']
-                    report['summary']['failed'] += 1
+                while fix_iteration <= max_fix_iterations:
                     console.show(
-                        f'Backend Implementation | {rid} - COMPILE_FAILED',
-                        'TypeScript compilation failed'
+                        f'Backend Implementation | {rid} - Verifying compilation',
+                        f'Running TypeScript compilation (attempt {fix_iteration + 1}/{max_fix_iterations + 1})'
                     )
-                else:
-                    build_result = checks.build()
-                    if build_result['returncode'] != 0:
-                        entry['status'] = 'BUILD_FAILED'
-                        entry['build_error'] = build_result['stderr']
-                        report['summary']['failed'] += 1
+
+                    typecheck_result = cached.run('typecheck', [])
+
+                    if typecheck_result['returncode'] == 0:
+                        # Typecheck passed, verify build
                         console.show(
-                            f'Backend Implementation | {rid} - BUILD_FAILED',
-                            'Build failed'
+                            f'Backend Implementation | {rid} - Verifying build',
+                            'Running build'
                         )
+
+                        build_result = checks.build()
+
+                        if build_result['returncode'] == 0:
+                            # Both typecheck and build passed
+                            entry['status'] = 'COMPLETE'
+                            accepted.append(rid)
+                            report['summary']['completed'] += 1
+                            console.show(
+                                f'Backend Implementation | {rid} - COMPLETE',
+                                f"Implemented {len(primitives)} APIs successfully"
+                            )
+                            break
+                        else:
+                            # Build failed
+                            if fix_iteration == 0:
+                                entry['status'] = 'BUILD_FAILED'
+                                entry['build_error'] = build_result['stderr']
+
+                            console.show(
+                                f'Backend Implementation | {rid} - BUILD_FAILED',
+                                f'Attempt {fix_iteration + 1}: Build failed'
+                            )
+
+                            # Try to fix
+                            if fix_iteration < max_fix_iterations:
+                                fix_iteration += 1
+                                console.show(
+                                    f'Backend Implementation | {rid} - Attempting fix',
+                                    f'Iteration {fix_iteration}: Analyzing build errors'
+                                )
+
+                                build_feedback = {
+                                    "type": "build_error",
+                                    "iteration": fix_iteration,
+                                    "error": "Build failed",
+                                    "stderr": build_result.get('stderr', ''),
+                                    "instruction": (
+                                        "The build failed with the errors shown above. "
+                                        "Please analyze and fix the build errors."
+                                    )
+                                }
+
+                                try:
+                                    # Re-run agent with feedback
+                                    fix_result = agent.run(build_feedback, console=console, max_turns=max_turns // 2)
+                                    if fix_result['status'] != 'COMPLETE':
+                                        console.show(
+                                            f'Backend Implementation | {rid} - Fix attempt failed',
+                                            fix_result.get('error', 'Could not fix build errors')
+                                        )
+                                        break
+                                except Exception as e:
+                                    console.show(
+                                        f'Backend Implementation | {rid} - Fix attempt error',
+                                        f'{type(e).__name__}: {str(e)}'
+                                    )
+                                    break
+                            else:
+                                console.show(
+                                    f'Backend Implementation | {rid} - Max iterations reached',
+                                    f'Build still failing after {max_fix_iterations} attempts'
+                                )
+                                break
                     else:
-                        entry['status'] = 'COMPLETE'
-                        accepted.append(rid)
-                        report['summary']['completed'] += 1
+                        # Typecheck failed
+                        if fix_iteration == 0:
+                            entry['status'] = 'COMPILE_FAILED'
+                            entry['typecheck_error'] = typecheck_result['stderr']
+
                         console.show(
-                            f'Backend Implementation | {rid} - COMPLETE',
-                            f"Implemented {len(primitives)} APIs successfully"
+                            f'Backend Implementation | {rid} - COMPILE_FAILED',
+                            f'Attempt {fix_iteration + 1}: TypeScript compilation failed'
                         )
+
+                        # Try to fix
+                        if fix_iteration < max_fix_iterations:
+                            fix_iteration += 1
+                            console.show(
+                                f'Backend Implementation | {rid} - Attempting fix',
+                                f'Iteration {fix_iteration}: Analyzing compilation errors'
+                            )
+
+                            typecheck_feedback = {
+                                "type": "typecheck_error",
+                                "iteration": fix_iteration,
+                                "error": "TypeScript compilation failed",
+                                "stderr": typecheck_result.get('stderr', ''),
+                                "instruction": (
+                                    "TypeScript compilation failed with the errors shown above. "
+                                    "Please analyze and fix the type errors."
+                                )
+                            }
+
+                            try:
+                                # Re-run agent with feedback
+                                fix_result = agent.run(typecheck_feedback, console=console, max_turns=max_turns // 2)
+                                if fix_result['status'] != 'COMPLETE':
+                                    console.show(
+                                        f'Backend Implementation | {rid} - Fix attempt failed',
+                                        fix_result.get('error', 'Could not fix compilation errors')
+                                    )
+                                    break
+                            except Exception as e:
+                                console.show(
+                                    f'Backend Implementation | {rid} - Fix attempt error',
+                                    f'{type(e).__name__}: {str(e)}'
+                                )
+                                break
+                        else:
+                            console.show(
+                                f'Backend Implementation | {rid} - Max iterations reached',
+                                f'Compilation still failing after {max_fix_iterations} attempts'
+                            )
+                            break
+
+                # Record iteration count
+                if fix_iteration > 0:
+                    entry['fix_iterations'] = fix_iteration
+
+                # If still failed, increment failure count
+                if entry.get('status') in ['COMPILE_FAILED', 'BUILD_FAILED']:
+                    report['summary']['failed'] += 1
             else:
                 report['summary']['failed'] += 1
                 console.show(

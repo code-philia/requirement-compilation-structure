@@ -172,7 +172,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         paths.discard('backend/src/api/register.ts')
         files = FileTools(arc_dir.parent, ['backend/src/db', 'backend/src/auth', 'backend/src/app.ts', 'backend/scripts', 'backend/src/server.ts',
             'package.json', 'backend/package.json', 'backend/tsconfig.json'],
-            stage='database', files=sorted(paths), writable=paths, readable=paths)
+            stage='database', files=sorted(paths), writable=paths, readable=paths, discovery=True)
         files.defer_context_files = True
         files.replaceable_files = {p for p in paths if p.endswith('.sql')}
         self.design = DatabaseDesignAgent(schema, {}, mode='implementation',

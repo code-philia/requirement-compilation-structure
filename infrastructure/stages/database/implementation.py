@@ -76,7 +76,7 @@ def implement_startup_data(arc_dir, schema, model, console, failures, max_turns=
             return {'status':'GENERATED','source_records':len(_expected),'observed_rows':len(assertions)}
         label = 'startup data / batch '+str(index)
         batch_files = FileTools(output,['backend/src/db'],requirements=sorted(related),stage='database',
-            files=sorted(readable),writable=writable,readable=readable)
+            files=sorted(readable),writable=writable,readable=readable,discovery=True)
         batch_files.defer_context_files = True
         with failures.task(label):
             DatabaseImplementationAgent('seeds',DATA_INSTRUCTIONS+SEED_RULES,batch_files,generated,
@@ -180,7 +180,7 @@ def verify_database_runtime(arc_dir, schema, model, console, max_turns=10):
     allowed = {*WIRING, *sql_paths.values(), *insert_paths.values()}
     protected = {"backend/src/app.ts", "backend/src/api/register.ts"} if (output / "backend/src/platform/settings.ts").is_file() else set()
     workspace = FileTools(output, ["backend", "package.json"], requirements=list(schema.get("requirements", {})),
-        stage="database", files=WIRING, writable=allowed-protected, readable=allowed | {MANIFEST})
+        stage="database", files=WIRING, writable=allowed-protected, readable=allowed | {MANIFEST}, discovery=True)
     task = {"table_order": [name for group in implementation_groups(schema) for name in group],
         "startup_data_loader": SEED_PATH, "seed_evidence": MANIFEST,
         "insertion_directory": "backend/src/db/seeds",

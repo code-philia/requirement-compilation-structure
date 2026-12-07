@@ -5,6 +5,7 @@ React components with data flow and event handling logic, then validates
 with E2E tests.
 """
 
+import subprocess
 import traceback
 from pathlib import Path
 
@@ -16,6 +17,170 @@ from infrastructure.utils.presentation.console import DemoConsole
 
 
 STAGE = 'implement_frontend'
+
+
+def verify_frontend_build(frontend_dir: Path, console: DemoConsole) -> dict:
+    """Verify frontend build independently of test manager.
+
+    Args:
+        frontend_dir: Frontend directory path
+        console: Console for logging
+
+    Returns:
+        Dict with status and optional error message
+    """
+    try:
+        result = subprocess.run(
+            ['npm', 'run', 'build'],
+            cwd=frontend_dir,
+            capture_output=True,
+            text=True,
+            timeout=180  # 3 minutes timeout
+        )
+
+        if result.returncode == 0:
+            return {"status": "PASSED"}
+        else:
+            # Extract meaningful error from stderr
+            stderr = result.stderr
+            # Get last 500 chars which usually contain the actual error
+            error_msg = stderr[-500:] if len(stderr) > 500 else stderr
+            return {
+                "status": "FAILED",
+                "error": "Build compilation failed",
+                "stderr": error_msg
+            }
+
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "FAILED",
+            "error": "Build timeout (>3 minutes)"
+        }
+    except Exception as e:
+        return {
+            "status": "FAILED",
+            "error": f"Build error: {type(e).__name__}: {str(e)}"
+        }
+
+
+def ensure_npm_dependencies(output_dir: Path, console: DemoConsole) -> bool:
+    """Ensure npm dependencies are installed in the frontend directory.
+
+    Args:
+        output_dir: Output directory containing frontend/
+        console: Console for logging
+
+    Returns:
+        True if dependencies are ready, False on failure
+    """
+    frontend_dir = output_dir / "frontend"
+
+    if not frontend_dir.exists():
+        console.show('Frontend Implementation | Dependency check FAILED',
+                    f'Frontend directory not found: {frontend_dir}')
+        return False
+
+    package_json = frontend_dir / "package.json"
+    if not package_json.exists():
+        console.show('Frontend Implementation | Dependency check FAILED',
+                    'package.json not found')
+        return False
+
+    # Check for node_modules in both frontend/ and project root (workspace support)
+    # In workspace projects, node_modules is at the root
+    frontend_node_modules = frontend_dir / "node_modules"
+    root_node_modules = output_dir / "node_modules"
+
+    # Use root node_modules if it exists, otherwise frontend node_modules
+    node_modules = root_node_modules if root_node_modules.exists() else frontend_node_modules
+
+    # Check if main dependencies exist
+    # We check for critical packages that should always be there
+    critical_packages = [
+        node_modules / "react",
+        node_modules / "@arco-design" / "web-react",
+        node_modules / "vite"
+    ]
+
+    has_deps = all(pkg.exists() for pkg in critical_packages)
+
+    if has_deps:
+        console.show('Frontend Implementation | Dependencies OK',
+                    'npm packages already installed')
+        return True
+
+    # Check if npm is available first
+    try:
+        npm_check = subprocess.run(['npm', '--version'],
+                                   capture_output=True,
+                                   timeout=5)
+        if npm_check.returncode != 0:
+            console.show('Frontend Implementation | npm not available',
+                        'npm command failed. Please install Node.js')
+            return False
+    except FileNotFoundError:
+        console.show('Frontend Implementation | npm not found',
+                    'npm command not available. Please install Node.js')
+        return False
+    except Exception as e:
+        console.show('Frontend Implementation | npm check ERROR',
+                    f'{type(e).__name__}: {str(e)}')
+        return False
+
+    # Need to install
+    console.show('Frontend Implementation | Installing dependencies',
+                'Running npm install (this may take a few minutes)')
+
+    try:
+        result = subprocess.run(
+            ['npm', 'install'],
+            cwd=frontend_dir,
+            capture_output=True,
+            text=True,
+            timeout=600  # 10 minutes timeout
+        )
+
+        if result.returncode != 0:
+            console.show('Frontend Implementation | npm install FAILED',
+                        f'Exit code: {result.returncode}')
+            if result.stderr:
+                # Show more of stderr for debugging
+                console.show('Frontend Implementation | npm stderr',
+                            result.stderr[:1000])
+            if result.stdout:
+                console.show('Frontend Implementation | npm stdout',
+                            result.stdout[:1000])
+            return False
+
+        # Verify installation succeeded
+        if not all(pkg.exists() for pkg in critical_packages):
+            console.show('Frontend Implementation | Installation incomplete',
+                        'Some critical packages missing after npm install')
+            # Show which packages are missing
+            missing = [pkg.name for pkg in critical_packages if not pkg.exists()]
+            console.show('Frontend Implementation | Missing packages',
+                        f'Still missing: {", ".join(missing)}')
+            return False
+
+        console.show('Frontend Implementation | Dependencies installed',
+                    '✓ npm install completed successfully')
+        return True
+
+    except subprocess.TimeoutExpired:
+        console.show('Frontend Implementation | npm install TIMEOUT',
+                    'Installation took longer than 10 minutes')
+        return False
+    except FileNotFoundError:
+        console.show('Frontend Implementation | npm not found',
+                    'npm command not available. Please install Node.js')
+        return False
+    except Exception as e:
+        console.show('Frontend Implementation | npm install ERROR',
+                    f'{type(e).__name__}: {str(e)}')
+        import traceback
+        console.show('Frontend Implementation | Traceback',
+                    traceback.format_exc()[:1000])
+        return False
 
 
 def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_turns: int = 50, max_test_iterations: int = 3):
@@ -66,6 +231,20 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 f'Requirements: {len(tree.leaves)}, '
                 f'UI Elements: {len(ui_primitives.get("elements", {}))}, '
                 f'Triggers: {len(trigger_primitives.get("triggers", {}))}')
+
+    # Ensure npm dependencies are installed
+    console.show('Frontend Implementation | Checking dependencies',
+                'Verifying npm packages')
+
+    deps_ok = ensure_npm_dependencies(output_dir, console)
+    if not deps_ok:
+        console.show('Frontend Implementation | FAILED',
+                    'npm dependencies not available')
+        return {
+            "status": "FAILED",
+            "error": "npm dependencies not installed",
+            "requirements": {}
+        }
 
     # Prepare test environment
     test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir)
@@ -171,21 +350,76 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             if result["status"] == "COMPLETE":
                 accepted.append(rid)
 
-                # Verify build
-                console.show(f'Frontend Implementation | {rid} - Verifying build',
-                            'Running npm run build')
+                # Verify build with iteration (up to max_test_iterations)
+                build_iteration = 0
+                max_build_iterations = max_test_iterations  # Use same iteration limit
 
-                build_result = test_manager.verify_build() if test_manager else {"status": "SKIPPED"}
-                entry["build"] = build_result
+                while build_iteration <= max_build_iterations:
+                    console.show(f'Frontend Implementation | {rid} - Verifying build',
+                                f'Running npm run build (attempt {build_iteration + 1}/{max_build_iterations + 1})')
 
+                    build_result = verify_frontend_build(output_dir / "frontend", console)
+                    entry["build"] = build_result
+
+                    if build_result["status"] == "PASSED":
+                        # Build successful, proceed to tests
+                        break
+
+                    # Build failed
+                    if build_iteration == 0:
+                        # First failure, record it
+                        entry["status"] = "BUILD_FAILED"
+
+                    console.show(f'Frontend Implementation | {rid} - BUILD_FAILED',
+                                f'Attempt {build_iteration + 1}: {build_result.get("error", "Build compilation errors")}')
+                    if "stderr" in build_result:
+                        console.show(f'Frontend Implementation | {rid} - Build stderr',
+                                    build_result["stderr"][:500])
+
+                    # Try to fix build errors
+                    if build_iteration < max_build_iterations:
+                        build_iteration += 1
+                        console.show(f'Frontend Implementation | {rid} - Attempting fix',
+                                    f'Iteration {build_iteration}: Analyzing build errors')
+
+                        # Prepare feedback for agent
+                        build_feedback = {
+                            "type": "build_error",
+                            "iteration": build_iteration,
+                            "error": build_result.get("error", "Build failed"),
+                            "stderr": build_result.get("stderr", ""),
+                            "instruction": (
+                                "The build failed with the errors shown above. "
+                                "Please analyze the errors and fix the issues. "
+                                "Focus on TypeScript errors, import issues, and syntax problems."
+                            )
+                        }
+
+                        # Re-run agent with build feedback
+                        try:
+                            fix_result = agent.run(build_feedback, console=console, max_turns=max_turns // 2)
+                            if fix_result["status"] != "COMPLETE":
+                                console.show(f'Frontend Implementation | {rid} - Fix attempt failed',
+                                            fix_result.get("error", "Agent could not fix the build errors"))
+                                break
+                        except Exception as e:
+                            console.show(f'Frontend Implementation | {rid} - Fix attempt error',
+                                        f'{type(e).__name__}: {str(e)}')
+                            break
+                    else:
+                        # Max iterations reached
+                        console.show(f'Frontend Implementation | {rid} - Max build iterations reached',
+                                    f'Build still failing after {max_build_iterations} attempts')
+                        break
+
+                # Check final build status
                 if build_result["status"] == "FAILED":
                     entry["status"] = "BUILD_FAILED"
+                    entry["build_iterations"] = build_iteration
                     report["summary"]["failed"] += 1
-                    console.show(f'Frontend Implementation | {rid} - BUILD_FAILED',
-                                'Build compilation errors')
                     continue
 
-                # Run E2E tests
+                # Run E2E tests (only if test_manager is available)
                 if test_manager:
                     console.show(f'Frontend Implementation | {rid} - Running tests',
                                 'Executing E2E tests')
@@ -201,12 +435,58 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                     f"Failed: {test_result['failed']}/{test_result['total']}")
 
                         # Get feedback for agent
-                        feedback = test_manager.get_test_feedback(test_result)
+                        test_feedback = test_manager.get_test_feedback(test_result)
 
-                        # TODO: Run agent again with feedback to fix issues
-                        # This requires agent.run() to accept feedback parameter
-                        # For now, just record the failure
-                        break
+                        # Add instruction for fixing tests
+                        test_feedback_with_instruction = {
+                            "type": "test_failure",
+                            "iteration": test_iteration,
+                            "failed_count": test_result.get('failed', 0),
+                            "total_count": test_result.get('total', 0),
+                            "feedback": test_feedback,
+                            "instruction": (
+                                f"E2E tests failed: {test_result.get('failed', 0)} of {test_result.get('total', 0)} tests. "
+                                "Please analyze the test failures and fix the issues. "
+                                "Focus on API responses, component behavior, and user interactions."
+                            )
+                        }
+
+                        # Re-run agent with test feedback
+                        try:
+                            console.show(f'Frontend Implementation | {rid} - Attempting test fix',
+                                        f'Iteration {test_iteration}: Re-running agent with test feedback')
+
+                            fix_result = agent.run(test_feedback_with_instruction, console=console, max_turns=max_turns // 2)
+
+                            if fix_result["status"] != "COMPLETE":
+                                console.show(f'Frontend Implementation | {rid} - Fix attempt failed',
+                                            fix_result.get("error", "Agent could not fix the test failures"))
+                                break
+
+                            # Re-verify build after fixes
+                            build_check = verify_frontend_build(output_dir / "frontend", console)
+                            if build_check["status"] == "FAILED":
+                                console.show(f'Frontend Implementation | {rid} - Build broken by fix',
+                                            'Fixes introduced new build errors')
+                                entry["status"] = "BUILD_FAILED"
+                                break
+
+                            # Re-run tests to check if fixed
+                            test_result = test_manager.run_requirement_tests(rid)
+                            entry["test_result"] = test_result
+
+                            if test_result["status"] == "PASSED":
+                                console.show(f'Frontend Implementation | {rid} - Tests PASSED',
+                                            f'All tests passing after {test_iteration} iteration(s)')
+                                break
+
+                        except Exception as e:
+                            console.show(f'Frontend Implementation | {rid} - Test fix error',
+                                        f'{type(e).__name__}: {str(e)}')
+                            break
+
+                    # Record final test iteration count
+                    entry["test_iterations"] = test_iteration
 
                     if test_result["status"] == "PASSED":
                         report["summary"]["completed"] += 1
