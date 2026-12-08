@@ -48,6 +48,10 @@ uv run main.py input --output-dir outputs/demo
 
 Add `--model-log` to display and save detailed model input/output, or `--port 33000` to change the backend port (default: 3000). Token usage and model latency are always shown.
 
+Predefined login is on by default. It provides account, role membership and session tables, a login page, and startup accounts from the requirements. When no source accounts are declared, the module can generate a local demo account with credentials in `backend/data/predefined-login.json`.
+
+Use `--no-predefined-login` or set `predefined_login: false` at the root of `requirements.yaml` to start from the scaffold without predefined users. Explicit CLI flags take precedence over YAML. Switching modes requires a fresh output directory. Source authorization from `reference/authorization` is configured independently.
+
 ### Stages and debugging
 
 The same four named stages run in this order; stage numbers are no longer used:

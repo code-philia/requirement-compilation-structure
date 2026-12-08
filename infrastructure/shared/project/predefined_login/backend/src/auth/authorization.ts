@@ -1,9 +1,7 @@
 // Shared authorization protocol. Implement the resolver from this application's DB handoff.
 // This file defines no business roles, organization fields, policy tables or default grants.
-import type { Principal } from './runtime.js';
-
 export interface AuthorizationRequest {
-  principal: Principal;
+  principal: { id: string | number; roles?: readonly string[]; bindings?: readonly unknown[] };
   resource: string;
   action: string;
 }

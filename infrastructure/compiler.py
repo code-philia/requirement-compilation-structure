@@ -33,7 +33,7 @@ class Compiler:
     """Own shared paths, configuration, and results for one compilation."""
 
     def __init__(self, input_dir: Path, output_dir: Path, model_log: bool = False,
-            port: int = 3000, pause: bool = False) -> None:
+            port: int = 3000, pause: bool = False, *, predefined_login: bool | None = None) -> None:
         if not 1 <= port <= 65535:
             raise ValueError("Backend port must be between 1 and 65535")
         self.input_dir = Path(input_dir).expanduser().resolve()
@@ -42,6 +42,7 @@ class Compiler:
         self.model_log = model_log
         self.port = port
         self.pause = pause
+        self.predefined_login = predefined_login
         self.current_stage: str | None = None
         self.report = {"status": "NOT_STARTED", "stages": {}}
         self.debug_session: CompilerDebugSession | None = None
@@ -162,6 +163,9 @@ class Compiler:
             names = [name for name, _, _ in PIPELINE]
             index = names.index(selected)
             if index > 0:
+                if self.predefined_login is not None:
+                    from infrastructure.shared.project.authentication import ensure_login_mode
+                    ensure_login_mode(self.output_dir, self.predefined_login)
                 # TODO: Implement rollback using debugging module
                 # For now, skip rollback functionality
                 print(f"[WARNING] Stage rollback not yet implemented in debugging module", flush=True)
@@ -192,7 +196,8 @@ class Compiler:
                     self._blocked(name, missing)
                     continue
                 if function is project_initialization:
-                    result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause)
+                    result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause,
+                                       predefined_login=self.predefined_login)
                 elif function in (design_backend, implement_backend, design_frontend):
                     result = self._run(name, function, self.arc_dir, pause=self.pause)
                 elif function is implement_frontend:

@@ -18,13 +18,12 @@ from infrastructure.stages.database.file_agent import DatabaseFileAgent
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES
 from infrastructure.stages.database.runtime import initializer_source, seed_source
 from infrastructure.stages.database.testing import DatabaseChecks
-from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.utils.files import read_artifact, save_json, save_text
 from infrastructure.utils.files import read_source, normalize_newlines
 from infrastructure.utils.presentation.console import DemoConsole
 
 
-from infrastructure.shared.project.authentication import POLICY as TEMPLATE_AUTH_POLICY
+from infrastructure.shared.project.authentication import contract
 
 WIRING = (
     "backend/src/db/client.ts", "backend/src/db/initialize.ts", "backend/src/db/setup.ts",
@@ -32,7 +31,7 @@ WIRING = (
     "backend/scripts/copy-db.mjs", "package.json", "backend/package.json", "backend/tsconfig.json",
 )
 
-IMPLEMENTATION_RULES = TEMPLATE_AUTH_POLICY + INSERT_RULES + '''Implement the complete reviewed database in ONE conversation.
+IMPLEMENTATION_RULES = INSERT_RULES + '''Implement the complete reviewed database in ONE conversation.
 The schema already considers the full ER, all requirements, authorization/process evidence
 and source startup facts. Use next_schema_batch to obtain complete definitions; implement
 the supplied DDL files in dependency order, batching independent writes. Then call read_root_data
@@ -41,6 +40,8 @@ with read_insert_rows and write idempotent startup INSERTs. Implement every IR r
 required pre-existing test data. Preserve source values, all accounts and memberships;
 hash credentials securely using actual code or explicitly supplied helpers. Scenario-created
 records are not startup seeds. Keep the reviewed design unless initialization proves a defect.
+When template_auth.enabled is false, implement only source-required identity data in the
+reviewed schema. When enabled, reuse the compiler's bootstrap accounts and their IDs.
 Before adapting authentication bootstrap/memberships, use read_database_review for the
 relevant authorization_requirements. Preserve its subject/role/resource/action/scope and
 policy key mappings. Implement all referenced authorization IR rows; existing source grants
@@ -75,10 +76,11 @@ def fingerprint(value):
 def synchronize_loaders(arc_dir, schema):
     from infrastructure.pipeline.database import table_batches
     output = arc_dir.parent
+    predefined_login = contract(output)["enabled"]
     order = [name for batch in table_batches(schema) for name in batch]
     paths = {name: {'path': f'backend/src/db/tables/{name}.sql'} for name in order}
     for relative, rendered, variable in (
-        ('backend/src/db/initialize.ts', initializer_source(paths), 'tableFiles'),
+        ('backend/src/db/initialize.ts', initializer_source(paths, predefined_login=predefined_login), 'tableFiles'),
         ('backend/src/db/seed.ts', seed_source(order), 'seedFiles'),
     ):
         path = output / relative
@@ -110,7 +112,6 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         self.inserts = InsertIR(arc_dir, schema, raw, read_artifact(arc_dir, ir_path.name))
         self.design_repair_allowed = False
         from infrastructure.pipeline.database import table_batches
-        from infrastructure.shared.project.authentication import contract
         self.authentication = contract(arc_dir.parent)
         self.batches = table_batches(schema)
         paths = set(WIRING) | {f'backend/src/db/{kind}/{name}.sql'
@@ -129,7 +130,8 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         files.replaceable_files = {p for p in paths if p.endswith('.sql')}
         self.design = DatabaseDesignAgent(schema, {}, mode='implementation',
             persist=lambda: save_json(arc_dir / 'db_schema.json', schema))
-        super().__init__(IMPLEMENTATION_RULES, files, self.check_database, **options)
+        rules = self.authentication.get("policy", "")
+        super().__init__(rules + "\n" + IMPLEMENTATION_RULES, files, self.check_database, **options)
 
     def build_tools(self):
         tools = super().build_tools()
@@ -303,16 +305,14 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         if self.batch_index < len(self.batches):
             raise ValueError('Implement the remaining schema batches before reading root data')
         self.root_read = True
-        accounts = [row for row in source_data_records(self.raw)
-                    if row['entity'] == 'test account' and row['lifecycle'] == 'SEED']
-        return {'template_auth': self.authentication, 'source_accounts': accounts,
+        return {'template_auth': self.authentication,
             'request_session_read': self.schema.get('request_session_read'),
             'authorization_requirements': [rid for rid, review in self.inserts.document['requirement_reviews'].items()
                 if review.get('authorization', {}).get('required')],
             'insert_inventory': {row['id']: row['entity'] for row in self.inserts.document['rows'].values()},
             'instruction': 'Read IR rows by table with read_insert_rows. Implement their exact values. '
-                'Use source accounts only for secure auth bootstrap. Read relevant authorization reviews '
-                'with read_database_review before adapting account/role/membership mappings.'}
+                'Read relevant authorization reviews with read_database_review before adapting '
+                'account/role/membership mappings. Bootstrap accounts are inserted before business seed SQL.'}
 
     def finish(self):
         result = super().finish()

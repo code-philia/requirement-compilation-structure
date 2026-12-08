@@ -9,7 +9,7 @@ import re
 from infrastructure.shared.agent import AgentTool
 from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCHEMA_RULES, schema_issues
-from infrastructure.stages.database.fixed_auth import FIXED_AUTH_ENTITIES
+from infrastructure.shared.project.authentication import contract, schema_entities
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
 from infrastructure.stages.requirements.data import source_data_records
@@ -68,11 +68,12 @@ def obligation_batches(raw):
 
 
 class BaselineSchemaAgent(DatabaseDesignAgent):
-    """Build baseline schema from ER sources and fixed auth."""
+    """Build baseline schema from ER sources and any enabled login module."""
 
-    def __init__(self, schema, sources, root_data, **options):
+    def __init__(self, schema, sources, root_data, authentication, **options):
         super().__init__(schema, sources, mode="er", **options)
         self.root_data = root_data
+        self.authentication = authentication
 
     def build_system_prompt(self):
         return SCHEMA_RULES + """
@@ -82,24 +83,26 @@ Convert ALL entities from ER sources to schema. Use startup data as evidence of 
 
 Steps:
 1. Convert every entity in ER sources using upsert_entity
-2. Map user_ref fields to user.id FK references
+2. Resolve identity foreign keys against the source ER and the enabled login module, if any
 3. Add created_at, updated_at to all entities
 4. Call finish_schema when complete
 
-Fixed auth entities (user, user_role, user_session) are injected automatically.
+The template_auth input describes the predefined login module. When enabled, its
+identity, role and session entities are already present. Integrate the source ER
+with those entities. When disabled, design identity storage only if the source requires it.
 Source data is mapped to the final locked schema in a separate phase.
 """
 
     def build_user_prompt(self, input):
         prompt = super().build_user_prompt(input)
-        prompt["fixed_auth_entities"] = list(FIXED_AUTH_ENTITIES.keys())
+        prompt["template_auth"] = self.authentication
         prompt["root_seed_data"] = self.root_data
         return prompt
 
-def build_baseline_schema(sources, root_data, arc_dir):
-    """Build baseline schema from ER and inject fixed auth."""
+def build_baseline_schema(sources, root_data, arc_dir, authentication):
+    """Build the baseline from ER and optionally include predefined login."""
     schema = {
-        "entities": {},
+        "entities": schema_entities() if authentication["enabled"] else {},
         "requirements": {},
         "decisions": [],
         "er_design": {
@@ -110,14 +113,11 @@ def build_baseline_schema(sources, root_data, arc_dir):
         }
     }
 
-    # Inject fixed auth entities
-    for name, entity in FIXED_AUTH_ENTITIES.items():
-        schema["entities"][name] = entity
-
     agent = BaselineSchemaAgent(
         schema=schema,
         sources=sources,
         root_data=root_data,
+        authentication=authentication,
         persist=lambda: save_json(arc_dir / "db_schema.json", schema),
     )
 
@@ -148,6 +148,8 @@ structured records, or observed partial fields. Resolve entity and field aliases
 meaning against retrieve_entity; preserve source business values and provenance.
 Use an existing compatible row when available. Emit only schema-bound insertion rows
 for the supplied sources; scenario-specific prerequisites are reviewed later.
+When a source has bootstrap_user_id, the login module already creates that identity.
+Use the supplied ID for profile foreign keys and seed only the remaining business data.
 If an input describes data created by a scenario or derived later, record that
 lifecycle instead of preloading it. Call finish_startup_data once every source is resolved.
 """
@@ -507,20 +509,15 @@ After all requirements, call finish_batch_obligations.
 
 
 def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
-                                  authorization_by_requirement, workflow_by_requirement, arc_dir):
+                                  authorization_by_requirement, workflow_by_requirement, authentication):
     """Record obligations for all requirements, organized by module."""
     batches = list(obligation_batches(raw))
 
     console = DemoConsole(False)
     console.show("Obligation Recording", f"Processing {len(batches)} modules")
 
-    # Set request_session_read once before recording obligations
-    # Use template default: user session reads user.id, user.username, user_role fields
-    if "request_session_read" not in schema:
-        set_request_session_reads(schema, [
-            "user.id", "user.username", "user.is_active",
-            "user_role.role", "user_role.unit"
-        ])
+    if authentication["enabled"] and "request_session_read" not in schema:
+        set_request_session_reads(schema, authentication["request_session_read"])
 
     for idx, (module, atomic_nodes) in enumerate(batches, 1):
         atomic_nodes = [node for node in atomic_nodes if node["id"] not in inserts.document["requirement_reviews"]]
@@ -575,7 +572,6 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     """Build the locked schema, map startup evidence, and record requirement obligations."""
     sources = er_sources(input_dir)
     raw = read_artifact(arc_dir, "requirements.json")
-    from infrastructure.shared.project.authentication import contract
     from infrastructure.stages.backend.evidence import compile_evidence, scoped_evidence
 
     # Prepare common data
@@ -593,8 +589,9 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
             visuals[node["id"]] = {ref: analyzed[ref] for ref in refs if ref in analyzed}
 
     evidence = compile_evidence(raw, input_dir)
+    authentication = contract(arc_dir.parent)
     design_input = {
-        "template_auth": contract(arc_dir.parent),
+        "template_auth": authentication,
         "source_data": raw.get("data", []),
         "authorization": evidence.get("authorization", {}),
         "processes": evidence.get("processes", {})
@@ -602,7 +599,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
 
     # Check cache
     signature = source_fingerprint({
-        "version": "schema_insert_ir_v11_requirements_only",
+        "version": "schema_insert_ir_v12_predefined_login",
         "evidence": design_input,
         "requirements": nodes,
         "er": sources,
@@ -633,10 +630,11 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
 
     if schema is None:
         # === Phase 1: Build baseline schema ===
-        console.show("Phase 1: Baseline Schema", "Converting ER to schema + fixed auth")
-        root_facts = [record for record in source_data_records(raw) if record["lifecycle"] == "SEED"
-                      and record["entity"] != "test account"]
-        schema = build_baseline_schema(sources, root_facts, arc_dir)
+        console.show("Phase 1: Baseline Schema", "Converting ER and startup data into a schema")
+        root_facts = [{**record, "properties": {key: value for key, value in record["properties"].items()
+                       if key != "password"}} for record in source_data_records(raw)
+                      if record["lifecycle"] == "SEED" and record["entity"] != "test account"]
+        schema = build_baseline_schema(sources, root_facts, arc_dir, authentication)
         inserts = InsertIR(arc_dir, schema, raw)
         inserts.save()
         schema["er_design"]["startup_sha256"] = signature
@@ -646,8 +644,8 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
         debug_session = get_debug_session()
         if debug_session:
             debug_session.checkpoint(
-                "Baseline schema: Convert ER and inject fixed auth",
-                task="Baseline schema", action="Convert ER and inject fixed auth",
+                "Baseline schema: Convert ER and startup evidence",
+                task="Baseline schema", action="Convert ER and startup evidence",
                 status="GREEN", entities=len(schema["entities"])
             )
 
@@ -698,7 +696,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
 
     record_obligations_by_modules(
         schema, raw, visuals, stored, inserts,
-        authorization_by_requirement, workflow_by_requirement, arc_dir
+        authorization_by_requirement, workflow_by_requirement, authentication
     )
 
     inserts.validate()

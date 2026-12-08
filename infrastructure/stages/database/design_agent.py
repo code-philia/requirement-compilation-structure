@@ -32,9 +32,7 @@ RECORD = {"type": "object", "properties": {
     for key in ("read", "write", "observation_read")},
     "required": ["read", "write"], "additionalProperties": False}
 
-from infrastructure.shared.project.authentication import POLICY as TEMPLATE_AUTH_POLICY
-
-SCHEMA_RULES = TEMPLATE_AUTH_POLICY + "\n" + """Maintain one logical database schema, NOT SQL or application code.
+SCHEMA_RULES = """Maintain one logical database schema, NOT SQL or application code.
 The COMPLETE original ER Mermaid source is supplied directly in each er_sources entry's content.
 Use it as evidence, not an executable contract. No file lookup, path arguments or
 paginated reads are needed. Source paths are citation labels only.
@@ -60,10 +58,10 @@ for required values/PKs. Exact decimals can use type=string, sqlite_type=TEXT wi
 explicit exact-arithmetic constraint; do not invent precision or silently use floats.
 Use actual SQLite storage types where helpful. JSON/list checks must be SQLite scalar
 checks; cross-row rules belong to application code. Do not store UI-only state.
-There are NO preset user, role, organization, session, ownership, audit or platform tables.
-Infer whether each responsibility needs persisted data from the ER and current requirement
-evidence. user_ref/unit_ref imply a relationship to identify and model, not permission to
-inject a fixed platform schema. Create the smallest coherent source-required definitions.
+The predefined login module, when enabled, supplies user, role membership and session tables.
+Reuse those existing identity tables where they fit the source. Infer additional
+responsibilities and relationships from the ER and requirement evidence. Create the
+smallest coherent source-required definitions.
 Use the source authorization catalog as evidence for user types, roles and relationships,
 not a mandatory table layout. A role is not automatically a separate user table or a public
 registration choice. Do not invent administrators, user types, default accounts, sessions,

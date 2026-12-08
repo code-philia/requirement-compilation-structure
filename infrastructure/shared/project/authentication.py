@@ -2,23 +2,28 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 import secrets
 from pathlib import Path
 
 from infrastructure.stages.requirements.data import source_data_records
+from infrastructure.stages.database.fixed_auth import FIXED_AUTH_ENTITIES
 from infrastructure.utils.files import save_json
 
-ENTITIES = {'auth_account', 'auth_session'}
+ENTITIES = set(FIXED_AUTH_ENTITIES)
+BOOTSTRAP = "backend/src/auth/bootstrap.ts"
+MANAGED_BOOTSTRAP = "// Managed predefined-login accounts. Credentials come from source or local bootstrap."
+LOCAL_CREDENTIALS = "backend/data/predefined-login.json"
 POLICY = """template_auth is an EDITABLE INITIAL REFERENCE, not a mandatory authentication contract.
 Requirements, ER and source account facts take precedence over every example name, table,
 field, endpoint, login identifier, role, user type, page and route in this reference.
 Reuse working mechanics where appropriate; adapt or replace them when source evidence requires it.
-Account credentials, identities and memberships come from this application's source data, not a
-fixed account list. The initial bootstrap covers conventional test-account SEED records only;
-other source shapes must be interpreted semantically against requirements and the final schema.
+The predefined login module owns bootstrap account IDs and password hashes. Use that
+inventory for source account profiles and do not generate an alternate password or seed
+a competing credential for an account in the inventory.
 
-DATABASE DESIGN: consider reference_schema as examples, not preinstalled/reserved entities.
-Choose ONE coherent canonical credential/session model, including source ER user tables if
+DATABASE DESIGN: reference_schema describes the starter identity tables inserted during baseline design.
+Choose one coherent canonical credential/session model, including source ER user tables if
 appropriate. Include the chosen auth persistence in the final schema. Do not retain a duplicate
 credential store just to satisfy the starter template. Model roles, profiles and memberships
 from source evidence. Business foreign keys must target the chosen canonical identity model.
@@ -59,18 +64,42 @@ def installed(output):
     backend, frontend = output/'backend/src/app.ts', output/'frontend/src/App.tsx'
     return (backend.is_file() and frontend.is_file()
         and 'registerAuthRoutes' in backend.read_text(encoding='utf-8-sig')
-        and 'ApplicationRoot' in frontend.read_text(encoding='utf-8-sig'))
+        and 'SessionProvider' in frontend.read_text(encoding='utf-8-sig'))
 
 
 def contract(output):
     path = Path(output)/'.arc/auth_contract.json'
     if path.is_file():
         value = json.loads(path.read_text())
+        if not value.get('predefined_login', value.get('enabled', True)):
+            return value
         # Never revive an older immutable policy when continuing an earlier output.
         return {**value, 'version':3, 'reference_only':True, 'editable':True, 'policy':POLICY,
             'protected_api':protected_api_contract(output),
             'authority':'Current requirements and actual implementation override these starter examples.'}
     return {**base_contract(), 'protected_api':protected_api_contract(output)} if installed(output) else {'enabled': False, 'reference_only': True}
+
+
+def ensure_login_mode(output, enabled):
+    """Do not overlay a different starter on top of generated application files."""
+    config = Path(output) / ".arc/auth_contract.json"
+    if config.is_file():
+        value = json.loads(config.read_text(encoding="utf-8"))
+        previous = value.get("predefined_login", value.get("enabled", True))
+    elif installed(output):
+        previous = True
+    else:
+        return
+    if previous != enabled:
+        raise ValueError("Changing predefined_login requires a fresh output directory")
+
+
+def is_managed_bootstrap(output, relative):
+    path = Path(output) / relative
+    if relative != BOOTSTRAP or not path.is_file():
+        return False
+    with path.open(encoding="utf-8") as stream:
+        return stream.readline().rstrip() == MANAGED_BOOTSTRAP
 
 
 def protected_api_contract(output=None):
@@ -87,12 +116,12 @@ def protected_api_contract(output=None):
 
 
 def base_contract():
-    return {'enabled':True, 'version':3, 'reference_only':True, 'editable':True, 'policy':POLICY,
+    return {'enabled':True, 'predefined_login':True, 'version':3, 'reference_only':True, 'editable':True, 'policy':POLICY,
         'protected_api':protected_api_contract(),
         'authority':'Current requirements and actual implementation override these starter examples.',
-        'request_session_read':['auth_session.account_id','auth_session.csrf_token','auth_session.token_hash',
-            'auth_session.expires_at','auth_account.id','auth_account.enabled','auth_account.username',
-            'auth_account.display_name','auth_account.bindings_json'],
+        'request_session_read':['user_session.user_id','user_session.token','user_session.expires_at',
+            'user.id','user.is_active','user.username','user.display_name',
+            'user_role.user_id','user_role.role','user_role.unit'],
         'reference_schema':schema_entities(),
         'tables':sorted(ENTITIES),
         'api': {'login':{'method':'POST','path':'/api/auth/login','body':{'username':'string','password':'string'}},
@@ -105,12 +134,19 @@ def base_contract():
         'bootstrap_accounts':[]}
 
 
-def publish(output, raw):
+def publish(output, raw, *, enabled=True):
     """Seed the initial reference once; later agents may adapt it without being overwritten."""
     output=Path(output)
-    if not installed(output) or (output/'.arc/auth_contract.json').is_file():
+    if (output/'.arc/auth_contract.json').is_file():
         return []
-    target=output/'backend/src/auth/bootstrap.ts'
+    if not enabled:
+        save_json(output/'.arc/auth_contract.json', {
+            'enabled': False, 'predefined_login': False, 'protected_api': {'enabled': False},
+        })
+        return ['.arc/auth_contract.json']
+    if not installed(output):
+        return []
+    target=output / BOOTSTRAP
     try:
         previous=json.loads(target.read_text().partition(' = ')[2].strip().removesuffix(';'))
     except (ValueError, IndexError):
@@ -120,9 +156,11 @@ def publish(output, raw):
     unresolved=[]
     conflicts=set()
     for row in source_data_records(raw):
-        if row.get('entity')!='test account' or row.get('lifecycle')!='SEED':
+        if row.get('lifecycle') != 'SEED':
             continue
         properties=row.get('properties',{})
+        if row.get('entity') != 'test account' and not ('username' in properties and 'password' in properties):
+            continue
         username,password=properties.get('username'),properties.get('password')
         if not isinstance(username,str) or not username.strip() or not isinstance(password,str) or not password:
             unresolved.append({'id':row.get('id'),'reason':'Resolve source login identifier/credential fields against requirements; conventional username/password are not both present.'})
@@ -147,6 +185,7 @@ def publish(output, raw):
             roles=properties.get('roles',[])
             for binding in roles if isinstance(roles,list) else [roles]:
                 if binding not in current['bindings']: current['bindings'].append(binding)
+            current["source_refs"].append(row["id"])
             continue
         value=old.get(username,{}).get('passwordHash','')
         parts=value.split('$')
@@ -157,28 +196,42 @@ def publish(output, raw):
         bindings=properties.get('roles',[])
         accounts[username]={'id':'auth_'+hashlib.sha256(username.encode()).hexdigest()[:24], 'username':username,
             'displayName':str(properties.get('displayName') or properties.get('display_name') or username),
-            'passwordHash':hashed,'bindings':bindings if isinstance(bindings,list) else [bindings]}
+            'passwordHash':hashed,'bindings':bindings if isinstance(bindings,list) else [bindings],
+            'source_refs': [row["id"]]}
+    value = base_contract()
+    if not accounts and not unresolved and not (os.getenv("AUTH_BOOTSTRAP_USERNAME") and os.getenv("AUTH_BOOTSTRAP_PASSWORD")):
+        local = output / LOCAL_CREDENTIALS
+        local.parent.mkdir(parents=True, exist_ok=True)
+        gitignore = local.parent / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text("predefined-login.json\n", encoding="utf-8")
+        elif "predefined-login.json" not in gitignore.read_text(encoding="utf-8").splitlines():
+            with gitignore.open("a", encoding="utf-8") as stream:
+                stream.write("\npredefined-login.json\n")
+        try:
+            fd = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            credentials = json.loads(local.read_text(encoding="utf-8"))
+        else:
+            credentials = {"username": "demo", "password": secrets.token_urlsafe(18)}
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(credentials, stream, indent=2)
+        salt = secrets.token_bytes(16)
+        digest = hashlib.scrypt(credentials["password"].encode(), salt=salt, n=16384, r=8, p=1, dklen=64)
+        username = credentials["username"]
+        accounts[username] = {"id": "auth_" + hashlib.sha256(username.encode()).hexdigest()[:24],
+            "username": username, "displayName": username,
+            "passwordHash": "$".join(("scrypt", salt.hex(), digest.hex())), "bindings": [], "source_refs": []}
+        value["local_credentials_file"] = LOCAL_CREDENTIALS
     values=list(accounts.values())
-    target.write_text('''// Editable initial source-account bootstrap. Passwords are hashed; no plaintext credentials.
-export const bootstrapAccounts: readonly {id:string; username:string; displayName:string; passwordHash:string; bindings:unknown[]}[] = '''+json.dumps(values,ensure_ascii=False,indent=2)+';\n')
-    value=base_contract()
+    target.write_text(MANAGED_BOOTSTRAP + "\n"
+        + 'export const bootstrapAccounts: readonly {id:string; username:string; displayName:string; passwordHash:string; bindings:unknown[]; source_refs:string[]}[] = '
+        + json.dumps(values, ensure_ascii=False, indent=2) + ';\n', encoding="utf-8")
     value['accounts_requiring_interpretation']=unresolved
-    value['bootstrap_accounts']=[{key:record[key] for key in ('id','username','displayName','bindings')} for record in values]
+    value['bootstrap_accounts']=[{key:record[key] for key in ('id','username','displayName','bindings','source_refs')} for record in values]
     save_json(output/'.arc/auth_contract.json',value)
     return ['backend/src/auth/bootstrap.ts','.arc/auth_contract.json']
 
 
 def schema_entities():
-    def field(name, kind='string', pk=False, unique=False, ref=None):
-        return {'description':name,'type':kind,'sqlite_type':'INTEGER' if kind=='integer' else 'TEXT',
-            'nullable':False,'primary_key':pk,'unique':unique,'references':ref,'constraints':[]}
-    definitions={
-        'auth_account':{'id':field('Template account ID',pk=True),'username':field('Login username',unique=True),
-            'display_name':field('Display name'),'password_hash':field('scrypt password hash'),
-            'bindings_json':field('Source identity bindings','json'),'enabled':field('Enabled flag','integer'),
-            'created_at':field('Epoch milliseconds','integer')},
-        'auth_session':{'token_hash':field('SHA256 of session cookie',pk=True),
-            'account_id':field('Template account ID',ref='auth_account.id'),'csrf_token':field('Session CSRF token'),
-            'created_at':field('Epoch milliseconds','integer'),'expires_at':field('Epoch milliseconds','integer')}}
-    return {name:{'origin':'auth_reference','description':'Editable authentication starter; adapt to requirements and canonical ER',
-        'fields':deepcopy(fields),'unique_constraints':[]} for name,fields in definitions.items()}
+    return deepcopy(FIXED_AUTH_ENTITIES)

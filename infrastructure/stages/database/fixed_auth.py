@@ -1,4 +1,4 @@
-"""Fixed authentication schema that must be included in every database."""
+"""Starter schema for the optional predefined login module."""
 
 FIXED_AUTH_ENTITIES = {
     "user": {
@@ -26,6 +26,15 @@ FIXED_AUTH_ENTITIES = {
                 "description": "密码哈希",
                 "type": "string",
                 "nullable": False,
+                "primary_key": False,
+                "unique": False,
+                "references": None,
+                "constraints": []
+            },
+            "display_name": {
+                "description": "用户显示名称",
+                "type": "string",
+                "nullable": True,
                 "primary_key": False,
                 "unique": False,
                 "references": None,
@@ -69,7 +78,7 @@ FIXED_AUTH_ENTITIES = {
                 "nullable": False,
                 "primary_key": False,
                 "unique": False,
-                "references": {"entity": "user", "field": "id"},
+                "references": "user.id",
                 "constraints": []
             },
             "role": {
@@ -111,7 +120,7 @@ FIXED_AUTH_ENTITIES = {
                 "nullable": False,
                 "primary_key": False,
                 "unique": False,
-                "references": {"entity": "user", "field": "id"},
+                "references": "user.id",
                 "constraints": []
             },
             "token": {

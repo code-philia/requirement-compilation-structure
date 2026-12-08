@@ -7,6 +7,7 @@ from infrastructure.utils.files import save_json
 
 
 DEFAULT_STACK = "react-express-sqlite"
+LOGIN_TEMPLATES = Path(__file__).with_name("predefined_login")
 
 # --- Extension point: technology stacks --------------------------------------
 # Register another template directory and its empty directories here. New
@@ -32,7 +33,8 @@ def enable_import_case_checks(output_dir: Path, workspace: str) -> str:
     return relative
 
 
-def initialize_project(output_dir: Path, stack: str = DEFAULT_STACK, port: int = 3000) -> list[str]:
+def initialize_project(output_dir: Path, stack: str = DEFAULT_STACK, port: int = 3000,
+                       *, predefined_login: bool = True) -> list[str]:
     # Templates contain infrastructure only. Existing application sources and
     # data are preserved; dependencies are installed separately by the TDD step.
     """Copy missing files from the chosen stack template and return their workspace-relative paths; preserve existing files."""
@@ -46,10 +48,10 @@ def initialize_project(output_dir: Path, stack: str = DEFAULT_STACK, port: int =
     if not templates.is_dir():
         raise ValueError(f"Stack templates do not exist: {templates}")
     created = []
-    for source in sorted(templates.rglob("*")):
-        if not source.is_file():
-            continue
-        relative = source.relative_to(templates)
+    layers = (templates, LOGIN_TEMPLATES) if predefined_login else (templates,)
+    sources = {source.relative_to(layer): source for layer in layers
+               for source in layer.rglob("*") if source.is_file()}
+    for relative, source in sorted(sources.items()):
         content = source.read_text(encoding="utf-8-sig")
         if relative.as_posix() == "backend/src/server.ts":
             content = content.replace('process.env.PORT ?? "3000"', f'process.env.PORT ?? "{port}"')

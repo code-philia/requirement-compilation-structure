@@ -1,40 +1,42 @@
 // Editable authentication reference. Adapt persistence, principal and session behavior to source requirements.
 import type Database from 'better-sqlite3';
 import type { Express, Request, Response, RequestHandler } from 'express';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { verifyPassword } from './password.js';
 export { hashPassword } from './password.js';
 
-const COOKIE = 'app_session';
-const MAX_AGE = 8 * 60 * 60 * 1000;
+export const SESSION_COOKIE = 'app_session';
+export const SESSION_MAX_AGE_MS = 8 * 60 * 60 * 1000;
 export interface Principal {
   id: string; username: string; displayName: string; roles: string[]; bindings: unknown[];
 }
 export interface AuthContext { user: Principal; csrfToken: string; tokenHash: string }
-interface PrincipalRow { id: string; username: string; display_name: string; bindings_json: string }
-interface AccountRow extends PrincipalRow { password_hash: string; enabled: number }
-const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
+interface PrincipalRow { id: string; username: string; display_name: string | null }
+interface AccountRow extends PrincipalRow { password_hash: string; is_active: number }
+interface RoleBinding { role: string; unit: string | null }
+export const hashSessionToken = (token: string) => createHash('sha256').update(token).digest('hex');
+export const csrfTokenFor = (hash: string) => createHash('sha256').update('csrf:' + hash).digest('hex');
 
-function principal(row: PrincipalRow): Principal {
-  const bindings: unknown[] = JSON.parse(row.bindings_json);
-  const roles = bindings.flatMap(binding => typeof binding === 'string' ? [binding] :
-    binding && typeof binding === 'object' && 'role' in binding && typeof binding.role === 'string' ? [binding.role] : []);
-  return { id: row.id, username: row.username, displayName: row.display_name, roles: [...new Set(roles)], bindings };
+function principal(connection: Database.Database, row: PrincipalRow): Principal {
+  const bindings = connection.prepare('SELECT role, unit FROM user_role WHERE user_id = ?').all(row.id) as RoleBinding[];
+  return { id: row.id, username: row.username, displayName: row.display_name ?? row.username,
+    roles: [...new Set(bindings.map(binding => binding.role))], bindings };
 }
 function cookieToken(request: Request): string | undefined {
-  const pair = (request.headers.cookie ?? '').split(';').map(value => value.trim()).find(value => value.startsWith(COOKIE+'='));
+  const pair = (request.headers.cookie ?? '').split(';').map(value => value.trim()).find(value => value.startsWith(SESSION_COOKIE+'='));
   if (!pair) return undefined;
-  try { return decodeURIComponent(pair.slice(COOKIE.length+1)); } catch { return undefined; }
+  try { return decodeURIComponent(pair.slice(SESSION_COOKIE.length+1)); } catch { return undefined; }
 }
 export function resolveSession(connection: Database.Database, request: Request): AuthContext | null {
   const token = cookieToken(request);
   if (!token) return null;
-  const session = connection.prepare('SELECT account_id, csrf_token FROM auth_session WHERE token_hash = ? AND expires_at > ?')
-    .get(tokenHash(token), Date.now()) as {account_id: string; csrf_token: string} | undefined;
+  const tokenHash = hashSessionToken(token);
+  const session = connection.prepare('SELECT user_id FROM user_session WHERE token = ? AND expires_at > ?')
+    .get(tokenHash, new Date().toISOString()) as {user_id: string} | undefined;
   if (!session) return null;
-  const account = connection.prepare('SELECT id, username, display_name, bindings_json FROM auth_account WHERE id = ? AND enabled = 1')
-    .get(session.account_id) as PrincipalRow | undefined;
-  return account ? {user: principal(account), csrfToken: session.csrf_token, tokenHash: tokenHash(token)} : null;
+  const account = connection.prepare('SELECT id, username, display_name FROM user WHERE id = ? AND is_active = 1')
+    .get(session.user_id) as PrincipalRow | undefined;
+  return account ? {user: principal(connection, account), csrfToken: csrfTokenFor(tokenHash), tokenHash} : null;
 }
 function sameOrigin(request: Request): boolean {
   const origin = request.get('origin');
@@ -67,21 +69,22 @@ export function registerAuthRoutes(app: Express, connection: Database.Database):
     if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password || username.length>256 || password.length>1024) {
       response.status(400).json({error:'INVALID_CREDENTIALS'}); return;
     }
-    const row = connection.prepare('SELECT id, username, display_name, bindings_json, password_hash, enabled FROM auth_account WHERE username = ?')
+    const row = connection.prepare('SELECT id, username, display_name, password_hash, is_active FROM user WHERE username = ?')
       .get(username.trim()) as AccountRow | undefined;
-    if (!row || !row.enabled || !verifyPassword(password,row.password_hash)) {
+    if (!row || !row.is_active || !verifyPassword(password,row.password_hash)) {
       response.status(401).json({error:'INVALID_CREDENTIALS'}); return;
     }
     const token = randomBytes(32).toString('hex');
-    const csrfToken = randomBytes(32).toString('hex');
+    const tokenHash = hashSessionToken(token);
+    const csrfToken = csrfTokenFor(tokenHash);
     const previous = cookieToken(request);
     connection.transaction(() => {
-      if (previous) connection.prepare('DELETE FROM auth_session WHERE token_hash = ?').run(tokenHash(previous));
-      connection.prepare('INSERT INTO auth_session (token_hash, account_id, csrf_token, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
-        .run(tokenHash(token),row.id,csrfToken,Date.now(),Date.now()+MAX_AGE);
+      if (previous) connection.prepare('DELETE FROM user_session WHERE token = ?').run(hashSessionToken(previous));
+      connection.prepare('INSERT INTO user_session (id, user_id, token, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
+        .run(randomUUID(), row.id, tokenHash, new Date().toISOString(), new Date(Date.now()+SESSION_MAX_AGE_MS).toISOString());
     })();
-    response.cookie(COOKIE,token,{httpOnly:true,sameSite:'lax',secure:request.secure || process.env.AUTH_COOKIE_SECURE==='true',path:'/',maxAge:MAX_AGE});
-    response.json({user:principal(row),csrfToken});
+    response.cookie(SESSION_COOKIE,token,{httpOnly:true,sameSite:'lax',secure:request.secure || process.env.AUTH_COOKIE_SECURE==='true',path:'/',maxAge:SESSION_MAX_AGE_MS});
+    response.json({user:principal(connection,row),csrfToken});
   });
   app.get('/api/auth/me', requireSession(connection), (_request,response) => {
     response.setHeader('Cache-Control','no-store');
@@ -90,8 +93,8 @@ export function registerAuthRoutes(app: Express, connection: Database.Database):
   });
   app.post('/api/auth/logout', requireSession(connection), (_request,response) => {
     const auth = response.locals.auth as AuthContext;
-    connection.prepare('DELETE FROM auth_session WHERE token_hash = ?').run(auth.tokenHash);
-    response.clearCookie(COOKIE,{httpOnly:true,sameSite:'lax',path:'/'});
+    connection.prepare('DELETE FROM user_session WHERE token = ?').run(auth.tokenHash);
+    response.clearCookie(SESSION_COOKIE,{httpOnly:true,sameSite:'lax',path:'/'});
     response.json({loggedOut:true});
   });
 }

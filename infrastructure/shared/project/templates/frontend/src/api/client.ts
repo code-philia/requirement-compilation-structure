@@ -1,4 +1,3 @@
-import { apiRequest } from '../auth/client';
 import { endpoints } from './transport.generated';
 import type { ApiId, Requests, Responses } from './transport.generated';
 
@@ -35,4 +34,19 @@ export function callApi<Id extends ApiId>(id: Id, ...args: CallArgs<NoInfer<Id>>
     method: endpoint.method, headers,
     body: acceptsBody && request.body !== undefined ? JSON.stringify(request.body) : undefined,
   });
+}
+
+export class HttpError extends Error {
+  constructor(public status: number, public body: unknown) { super(`HTTP ${status}`); }
+}
+
+export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !headers.has('Content-Type') && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const response = await fetch(path, { ...options, headers });
+  const body: unknown = response.status === 204 ? null : await response.json().catch(() => null);
+  if (!response.ok) throw new HttpError(response.status, body);
+  return body as T;
 }

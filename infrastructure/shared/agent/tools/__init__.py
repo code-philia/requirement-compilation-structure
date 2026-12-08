@@ -85,6 +85,9 @@ class FileTools:
         return self.is_reference(path) or self.in_scope(path) or path in self.files
 
     def can_write(self, path):
+        from infrastructure.shared.project.authentication import is_managed_bootstrap
+        if is_managed_bootstrap(self.output, path):
+            return False
         if self.is_reference(path):
             return False
         if not self.in_scope(path):

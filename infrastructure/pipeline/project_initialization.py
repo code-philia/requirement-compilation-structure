@@ -12,11 +12,18 @@ from infrastructure.shared.project.initialize import DEFAULT_STACK, initialize_p
 from infrastructure.shared.debugging_integration import get_debug_session
 
 
-def project_initialization(input_dir: Path, output_dir: Path, pause: bool = False, stack: str = DEFAULT_STACK, port: int = 3000) -> list[str]:
+def project_initialization(input_dir: Path, output_dir: Path, pause: bool = False, stack: str = DEFAULT_STACK,
+                           port: int = 3000, *, predefined_login: bool | None = None) -> list[str]:
     input_dir = input_dir.resolve()
     output_dir = output_dir.resolve()
     # Parse before touching the workspace so invalid requirements or images fail early.
     requirements = load_requirements(input_dir / "requirements.yaml")
+    from infrastructure.shared.project.authentication import ensure_login_mode, publish
+    if predefined_login is None:
+        predefined_login = requirements.get("predefined_login", True)
+    if not isinstance(predefined_login, bool):
+        raise ValueError("requirements.predefined_login must be true or false")
+    ensure_login_mode(output_dir, predefined_login)
     catalog = build_image_catalog(requirements, input_dir)
     try:
         text = json.dumps(requirements, ensure_ascii=False, indent=2, allow_nan=False)
@@ -28,9 +35,8 @@ def project_initialization(input_dir: Path, output_dir: Path, pause: bool = Fals
         shutil.copytree(input_dir, output_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests"))
     # Git repository initialization is now handled by DebugSession in compiler.py
     # initialize_repository(output_dir)  # Removed - debugging module handles this
-    created = initialize_project(output_dir, stack, port)
-    from infrastructure.shared.project.authentication import publish
-    created.extend(publish(output_dir, requirements))
+    created = initialize_project(output_dir, stack, port, predefined_login=predefined_login)
+    created.extend(publish(output_dir, requirements, enabled=predefined_login))
     arc_dir = output_dir / ".arc"
     arc_dir.mkdir(parents=True, exist_ok=True)
     save_text(arc_dir / "requirements.json", text + "\n")

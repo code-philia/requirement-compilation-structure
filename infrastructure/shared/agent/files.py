@@ -15,7 +15,11 @@ EXCLUDED = {"node_modules", ".git", ".arc", "dist", "build", "coverage", "__pyca
 def source_paths(output: Path, root: str) -> list[str]:
     """List text files in scope without walking dependencies or build directories."""
     result = []
+    private_runtime = output / "backend/data"
     for directory, folders, filenames in os.walk(output / root, followlinks=False):
+        if Path(directory).is_relative_to(private_runtime):
+            folders.clear()
+            continue
         folders[:] = [name for name in folders if name not in EXCLUDED and not name.startswith(".")
             and not (Path(directory) / name).is_symlink()]
         for name in filenames:
@@ -32,6 +36,7 @@ def editable_application_path(output, relative):
     if relative in MATRIX_FILES and (output / relative).is_file():
         return False
     templates = Path(__file__).resolve().parents[1] / "project/templates"
+    login_templates = templates.with_name("predefined_login")
     if (output / "backend/src/platform/settings.ts").is_file() and (
         relative.startswith("backend/src/platform/") or relative in {
             "backend/src/app.ts", "backend/src/server.ts", "backend/src/api/types.ts",
@@ -40,7 +45,8 @@ def editable_application_path(output, relative):
     if relative.startswith("frontend/src/"):
         return relative not in {"frontend/src/ui-runtime.ts", "frontend/src/design-system.tsx", "frontend/src/components/accessibility.tsx"}
     if relative.startswith("backend/src/"):
-        return (relative in SHARED_SOURCES or relative.startswith('backend/src/auth/') or (not (templates / relative).is_file()
+        return (relative in SHARED_SOURCES or relative.startswith('backend/src/auth/') or (
+            not (templates / relative).is_file() and not (login_templates / relative).is_file()
             and not relative.startswith("backend/src/db/")))
     return (relative.startswith(("backend/tests/", "frontend/tests/"))
         and relative.endswith((".test.ts", ".spec.ts"))

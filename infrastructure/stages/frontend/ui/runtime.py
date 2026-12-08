@@ -101,14 +101,17 @@ def prepare_frontend(output: Path) -> None:
     for relative in ("package.json", "frontend/package.json", "frontend/src/main.tsx", "frontend/tsconfig.json", "frontend/vite.config.ts"):
         if not (output / relative).is_file():
             raise ValueError(f"Missing {relative}; run main.py --stage project_initialization first")
-    template = Path(__file__).resolve().parents[3] / 'shared/project/templates/frontend/src/auth/RegisterPage.tsx'
-    if not (output / 'frontend/src/auth/RegisterPage.tsx').is_file():
-        save_text(output / 'frontend/src/auth/RegisterPage.tsx', template.read_text())
+    from infrastructure.shared.project.authentication import contract
+    project = Path(__file__).resolve().parents[3] / 'shared/project'
+    template = project / 'templates/frontend/src'
+    if contract(output)["enabled"] and not (output / 'frontend/src/auth/RegisterPage.tsx').is_file():
+        registration = project / 'predefined_login/frontend/src/auth/RegisterPage.tsx'
+        save_text(output / 'frontend/src/auth/RegisterPage.tsx', registration.read_text())
     for name in ('menu-target.ts', 'menu-selection.ts'):
         target = output / 'frontend/src' / name
         if not target.is_file():
-            save_text(target, (template.parents[1] / name).read_text())
-    accessibility = template.parents[1] / 'components/accessibility.tsx'
+            save_text(target, (template / name).read_text())
+    accessibility = template / 'components/accessibility.tsx'
     save_text(output / 'frontend/src/components/accessibility.tsx', accessibility.read_text())
     configure_arco(output)
     configure_tailwind(output)

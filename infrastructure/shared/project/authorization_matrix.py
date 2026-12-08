@@ -26,6 +26,10 @@ def publish_authorization_matrix(output, authorization):
             if target.is_file() and target.read_text(encoding="utf-8").startswith(GENERATED):
                 target.unlink()
         return
+    protocol = output / "backend/src/auth/authorization.ts"
+    if not protocol.is_file():
+        template = Path(__file__).with_name("predefined_login") / "backend/src/auth/authorization.ts"
+        save_text(protocol, template.read_text(encoding="utf-8"))
     catalog = authorization["catalog"]
     data = {
         "roles": [entry["id"] for entry in catalog["roles"]],

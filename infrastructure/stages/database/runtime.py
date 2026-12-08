@@ -5,9 +5,10 @@ import re
 from pathlib import Path
 
 
-def initializer_source(implementations: dict) -> str:
+def initializer_source(implementations: dict, *, predefined_login: bool = False) -> str:
     """Render the database initializer template with the SQL filenames in implementation order."""
-    template = Path(__file__).resolve().parents[2] / "shared/project/templates/backend/src/db/initialize.ts"
+    layer = "predefined_login" if predefined_login else "templates"
+    template = Path(__file__).resolve().parents[2] / "shared/project" / layer / "backend/src/db/initialize.ts"
     source = template.read_text(encoding="utf-8-sig")
     marker = r"export const tableFiles: readonly string\[\] = \[[\s\S]*?\];"
     if not re.search(marker, source):

@@ -6,6 +6,7 @@ from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
+from infrastructure.shared.project.authentication import protected_api_contract
 from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
 from infrastructure.shared.tools import (
     create_file_tools_for_agent,
@@ -105,10 +106,14 @@ class BackendImplementationAgent(BaseAgent):
         if task:
             prompt["implementation_task"] = task
         if self.source_context.get("authorization_matrix"):
+            helper = protected_api_contract(self.output_dir)["enabled"]
             prompt["authorization_integration"] = (
                 "Read backend/src/auth/authorization-matrix.generated.ts first. For each business route controlled "
-                "by the source matrix, import matrixPolicy and use "
-                "api.authorized(method, path, matrixPolicy(resource, action), handler). Use the primitive's matrix "
+                "by the source matrix, enforce matrixPolicy with a trusted server-side principal. "
+                + ("Use api.authorized(method, path, matrixPolicy(resource, action), handler). " if helper else
+                   "Wire the matrix resolver to source-defined identity in the route middleware. "
+                   "The predefined session and protected API helper are unavailable. ")
+                + "Use the primitive's matrix "
                 "resource/action when supplied. Never replace the matrix with local grants, username checks, "
                 "or roles inferred from tests. If policies require record-level scope, explicitly use "
                 "matrixPolicy(resource, action, { scoped: true }) and scope.allows with trusted owner, unit and "

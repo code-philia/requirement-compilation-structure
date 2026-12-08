@@ -3,6 +3,7 @@
 import json
 
 from infrastructure.shared.agent import AgentTool
+from infrastructure.shared.project.authentication import contract
 from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.utils.files import save_json
 
@@ -69,8 +70,16 @@ class InsertIR:
         self.arc_dir, self.schema = arc_dir, schema
         self.document = document if document is not None else {
             "version": 1, "rows": {}, "requirement_reviews": {}, "changes": []}
-        self.seed_sources = {row["id"]: row for row in source_data_records(raw)
-                             if row["lifecycle"] == "SEED" and row["entity"] != "test account"}
+        managed = {ref: account["id"] for account in contract(arc_dir.parent).get("bootstrap_accounts", [])
+                   for ref in account.get("source_refs", [])}
+        self.seed_sources = {}
+        for row in source_data_records(raw):
+            if row["lifecycle"] != "SEED" or row["entity"] == "test account":
+                continue
+            if account_id := managed.get(row["id"]):
+                row = {**row, "bootstrap_user_id": account_id,
+                       "properties": {key: value for key, value in row["properties"].items() if key != "password"}}
+            self.seed_sources[row["id"]] = row
         self.source_ids = set(self.seed_sources)
 
     def save(self):
