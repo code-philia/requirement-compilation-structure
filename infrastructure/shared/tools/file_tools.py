@@ -281,46 +281,93 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
     )
 
     # search_files tool
-    def search_files_handler(path: str, pattern: str) -> Dict[str, Any]:
-        """Search for text pattern in files."""
-        call = {"tool": "search_files", "path": path, "pattern": pattern}
+    def search_files_handler(query: str, glob: str = "**/*", offset: int = 0,
+                            limit: int = 20, context: int = 2) -> Dict[str, Any]:
+        """Search for text pattern in files matching glob pattern.
+
+        Args:
+            query: Text to search for (case-insensitive)
+            glob: POSIX glob pattern to filter files (default: "**/*")
+            offset: Pagination offset (default: 0)
+            limit: Maximum results to return (default: 20)
+            context: Lines of context around each match (default: 2)
+        """
+        call = {
+            "tool": "search_files",
+            "query": query,
+            "glob": glob,
+            "offset": offset,
+            "limit": limit,
+            "context": context
+        }
         result = file_tools_instance.execute([call])
         return result[0] if result else {}
 
     search_files_tool = ToolDefinition(
         name="search_files",
-        description="Search for a text pattern in files within a directory.",
+        description="Search for a text pattern in files matching a glob pattern. Returns file paths, line numbers, and context around matches.",
         category="file",
         handler=search_files_handler,
         parameters=[
             ToolParameter(
-                name="path",
+                name="query",
                 type="string",
-                description="Directory path to search in",
+                description="Text to search for (case-insensitive literal search, not regex)",
                 required=True,
-                aliases=["directory", "search_path"]
+                aliases=["pattern", "search_term", "text"]
             ),
             ToolParameter(
-                name="pattern",
+                name="glob",
                 type="string",
-                description="Text pattern to search for (supports regex)",
-                required=True,
-                aliases=["query", "search_term"]
+                description="POSIX glob pattern to filter files. Use '**/*' for all files, 'backend/src/**/*.ts' for TypeScript files in backend/src",
+                required=False,
+                default="**/*",
+                aliases=["path", "file_pattern"]
+            ),
+            ToolParameter(
+                name="offset",
+                type="integer",
+                description="Pagination offset (default: 0)",
+                required=False,
+                default=0
+            ),
+            ToolParameter(
+                name="limit",
+                type="integer",
+                description="Maximum number of matches to return (default: 20)",
+                required=False,
+                default=20
+            ),
+            ToolParameter(
+                name="context",
+                type="integer",
+                description="Number of context lines around each match (0-5, default: 2)",
+                required=False,
+                default=2
             )
         ],
         examples=[
             {
-                "description": "Search for function name",
+                "description": "Search for function name in backend TypeScript files",
                 "arguments": {
-                    "path": "backend/src",
-                    "pattern": "registerModuleApis"
+                    "query": "registerModuleApis",
+                    "glob": "backend/src/**/*.ts"
                 }
             },
             {
-                "description": "Search for import statement",
+                "description": "Search for import in all frontend files with context",
                 "arguments": {
-                    "path": "backend/src/api",
-                    "pattern": "import.*express"
+                    "query": "import",
+                    "glob": "frontend/src/**/*",
+                    "limit": 10,
+                    "context": 1
+                }
+            },
+            {
+                "description": "Search across all project files",
+                "arguments": {
+                    "query": "handleSubmit",
+                    "glob": "**/*"
                 }
             }
         ]

@@ -112,7 +112,21 @@ class BaseAgent:
                 name = call.function.name
                 if name not in self.tools:
                     raise ValueError(f"Unknown tool: {name}")
-                arguments = json.loads(call.function.arguments)
+
+                # Parse JSON arguments with enhanced error reporting
+                raw_args = call.function.arguments
+                try:
+                    arguments = json.loads(raw_args)
+                except json.JSONDecodeError as json_error:
+                    # Log the problematic JSON for debugging
+                    print(f"\n{'='*80}", flush=True)
+                    print(f"JSON PARSING ERROR in tool '{name}'", flush=True)
+                    print(f"Error: {json_error}", flush=True)
+                    print(f"Raw arguments (first 1000 chars):", flush=True)
+                    print(raw_args[:1000], flush=True)
+                    print(f"{'='*80}\n", flush=True)
+                    raise json_error
+
                 if not isinstance(arguments, dict):
                     raise ValueError("Tool arguments must be a JSON object")
                 handler = self.tools[name].handler
@@ -146,10 +160,36 @@ class BaseAgent:
                 allowed_arguments=list(schema.get('properties',{})),
                 instruction='Correct only this call using the listed native argument names; earlier successful calls remain saved.')
         if isinstance(error, json.JSONDecodeError):
-            result.update(tool=call.function.name, line=error.lineno, column=error.colno,
-                near=error.doc[max(0, error.pos-80):error.pos+80],
-                instruction='Retry only this failed call with a smaller valid JSON object. Escape strings correctly. '
-                    'Other successful calls in this batch remain saved; do not resend them.')
+            # Extract context around the error
+            doc = error.doc
+            pos = error.pos
+            line_start = doc.rfind('\n', max(0, pos - 100), pos) + 1
+            line_end = doc.find('\n', pos, min(len(doc), pos + 100))
+            if line_end == -1:
+                line_end = min(len(doc), pos + 100)
+            error_line = doc[line_start:line_end]
+            error_col = pos - line_start
+
+            result.update(
+                tool=call.function.name,
+                line=error.lineno,
+                column=error.colno,
+                error_location=error_line,
+                error_position=error_col,
+                instruction=(
+                    f'JSON PARSE ERROR at line {error.lineno}, column {error.colno}: {error.msg}\n'
+                    f'Error context: ...{error_line}...\n'
+                    f'Position marker: {" " * min(error_col, 50)}^\n\n'
+                    'CRITICAL RULES FOR JSON TOOL ARGUMENTS:\n'
+                    '1. All field names MUST be in double quotes: {"field": value}, NOT {field: value}\n'
+                    '2. String values MUST use double quotes: {"name": "value"}, NOT {\'name\': \'value\'}\n'
+                    '3. No trailing commas: {"a": 1, "b": 2}, NOT {"a": 1, "b": 2,}\n'
+                    '4. Escape special characters in strings: "line\\n", "quote\\"", "backslash\\\\"\n'
+                    '5. For large content, verify JSON is valid before submitting\n'
+                    '6. If content is too large (>5000 chars), split into multiple smaller calls\n\n'
+                    'Retry ONLY this failed call with valid JSON. Other successful calls remain saved.'
+                )
+            )
         return result
 
     def run_loop(self, input: dict, *, max_turns: int = 20,
