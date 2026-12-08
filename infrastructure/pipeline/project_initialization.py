@@ -9,7 +9,7 @@ from infrastructure.stages.requirements.images import build_image_catalog, compr
 from infrastructure.utils.files import save_json, save_text
 from infrastructure.utils.presentation.console import DemoConsole
 from infrastructure.shared.project.initialize import DEFAULT_STACK, initialize_project
-from infrastructure.shared.project.git import initialize_repository, checkpoint
+from infrastructure.shared.debugging_integration import get_debug_session
 
 
 def project_initialization(input_dir: Path, output_dir: Path, pause: bool = False, stack: str = DEFAULT_STACK, port: int = 3000) -> list[str]:
@@ -26,7 +26,8 @@ def project_initialization(input_dir: Path, output_dir: Path, pause: bool = Fals
         if output_dir.is_relative_to(input_dir):
             raise ValueError("Output directory must not be inside the requirements directory")
         shutil.copytree(input_dir, output_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests"))
-    initialize_repository(output_dir)
+    # Git repository initialization is now handled by DebugSession in compiler.py
+    # initialize_repository(output_dir)  # Removed - debugging module handles this
     created = initialize_project(output_dir, stack, port)
     from infrastructure.shared.project.authentication import publish
     created.extend(publish(output_dir, requirements))
@@ -35,8 +36,14 @@ def project_initialization(input_dir: Path, output_dir: Path, pause: bool = Fals
     save_text(arc_dir / "requirements.json", text + "\n")
     save_json(arc_dir / "compressed_images.json", compress_references(catalog, input_dir))
     created.extend([".arc/requirements.json", ".arc/compressed_images.json"])
-    checkpoint(output_dir, stage="project_initialization", task="project", action="Publish application scaffold",
-        details={"stack": stack, "port": port, "created_files": created})
+    # Use debugging module checkpoint
+    debug_session = get_debug_session()
+    if debug_session:
+        debug_session.checkpoint(
+            "[project_initialization] project: Publish application scaffold",
+            stage="project_initialization", task="project", action="Publish application scaffold",
+            stack=stack, port=port, created_files=created
+        )
     DemoConsole(pause).show(
         f"Project initialization | {stack}",
         "\n".join(created) or "Project files already exist; no files replaced.",

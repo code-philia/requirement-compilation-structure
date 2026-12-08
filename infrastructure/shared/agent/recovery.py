@@ -8,8 +8,8 @@ from uuid import uuid4
 from infrastructure.shared.agent.agent import AgentLoopExhausted
 from infrastructure.shared.agent.files import EXCLUDED
 from infrastructure.utils.files import save_bytes, save_json
-from infrastructure.shared.project.git import checkpoint
 from infrastructure.utils.presentation.events import task_scope
+from infrastructure.shared.debugging_integration import get_debug_session
 
 
 def _snapshot(output, extra_paths=()):
@@ -61,6 +61,22 @@ class TaskRecovery:
         if "build" in checks:
             self.evidence["build"] = "GREEN"
 
+        # Log to debugging session
+        debug_session = get_debug_session()
+        if debug_session:
+            debug_session.log_implementation_attempt(
+                stage=metadata.get("stage", "unknown") if metadata else "unknown",
+                iteration=iteration,
+                checks=self.evidence,
+                success=True
+            )
+            debug_session.checkpoint_implementation_validated(
+                stage=metadata.get("stage", "unknown") if metadata else "unknown",
+                iteration=iteration,
+                checks=self.evidence,
+                metadata=metadata or {}
+            )
+
     def record_compiled(self, checks, iteration, metadata):
         """Keep the latest backend checkpoint whose compile and startup checks pass."""
         self.best_runnable = _snapshot(self.output, self.extra_paths)
@@ -68,6 +84,22 @@ class TaskRecovery:
         self.evidence = {"iteration": iteration,
             **{name: "GREEN" for name in ("typecheck", "build", "database_initialization")
                if checks.get(name, {}).get("returncode") == 0}}
+
+        # Log to debugging session
+        debug_session = get_debug_session()
+        if debug_session:
+            debug_session.log_implementation_attempt(
+                stage=metadata.get("stage", "unknown") if metadata else "unknown",
+                iteration=iteration,
+                checks=self.evidence,
+                success=True
+            )
+            debug_session.checkpoint_implementation_validated(
+                stage=metadata.get("stage", "unknown") if metadata else "unknown",
+                iteration=iteration,
+                checks=self.evidence,
+                metadata=metadata or {}
+            )
 
 
 @contextmanager
@@ -121,16 +153,34 @@ def implementation_task(output, entry, console, label, *, extra_paths=()):
                 target = ("runnable checkpoint with the highest test pass rate" if "e2e" in recovery.evidence
                     else "last verified backend checkpoint")
             console.show(label + " | FAILED; continuing", str(error) + f"\nRestored {target}. Failure archive: " + failure["archive"])
-            checkpoint(output, task=label, action=f"Archive failed attempt and restore {target}",
-                status="FAILED", details=failure)
+            # Use debugging module checkpoint
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.checkpoint(
+                    f"{label}: Archive failed attempt and restore {target}",
+                    task=label, action=f"Archive failed attempt and restore {target}",
+                    status="FAILED", details=failure
+                )
         except BaseException as error:
-            checkpoint(output, task=label, action="Record interrupted implementation task",
-                status="INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED",
-                details={"error": str(error), "error_type": type(error).__name__})
+            # Use debugging module checkpoint
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.checkpoint(
+                    f"{label}: Record interrupted implementation task",
+                    task=label, action="Record interrupted implementation task",
+                    status="INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED",
+                    details={"error": str(error), "error_type": type(error).__name__}
+                )
             raise
         else:
-            checkpoint(output, task=label, action="Publish accepted implementation task",
-                status=entry.get("status", "GREEN"), details=entry)
+            # Use debugging module checkpoint
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.checkpoint(
+                    f"{label}: Publish accepted implementation task",
+                    task=label, action="Publish accepted implementation task",
+                    status=entry.get("status", "GREEN"), details=entry
+                )
 
 
 def final_checks(console, **checks):
@@ -149,8 +199,14 @@ def final_checks(console, **checks):
             results[name] = {"status": "FAILED", "result": result, "error": str(error)}
         console.show("Final verification | " + name + " | " + results[name]["status"],
             results[name].get("error") or (result or {}).get("output", "Passed"))
-        checkpoint(task="final verification", action="Run " + name,
-            status=results[name]["status"], details=results[name])
+        # Use debugging module checkpoint
+        debug_session = get_debug_session()
+        if debug_session:
+            debug_session.checkpoint(
+                f"final verification: Run {name}",
+                task="final verification", action="Run " + name,
+                status=results[name]["status"], details=results[name]
+            )
     return results
 
 

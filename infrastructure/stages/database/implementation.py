@@ -8,7 +8,7 @@ from infrastructure.shared.agent.tools import FileTools
 from infrastructure.stages.database.file_agent import DatabaseImplementationAgent
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.project.dependencies import install_dependencies
-from infrastructure.shared.project.git import checkpoint
+from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.stages.database.order import table_dependencies, implementation_groups
 from infrastructure.stages.database.testing import DatabaseChecks
 from infrastructure.stages.requirements.tree import RequirementTree
@@ -163,8 +163,14 @@ def verify_database_runtime(arc_dir, schema, model, console, max_turns=10):
         result = checks.run()
         report.update(status="GREEN" if result["returncode"] == 0 else "FAILED", checks=result)
         save_json(path, report)
-        checkpoint(output, stage="implement_db", task="database runtime", action="Execute real database and startup checks",
-            status=report["status"], details=result)
+        # Use debugging module checkpoint
+        debug_session = get_debug_session()
+        if debug_session:
+            debug_session.checkpoint(
+                "[implement_db] database runtime: Execute real database and startup checks",
+                stage="implement_db", task="database runtime", action="Execute real database and startup checks",
+                status=report["status"], details=result
+            )
         if result["returncode"]:
             raise CheckFailure("Database initialization or startup failed", result)
         return result

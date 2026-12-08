@@ -14,7 +14,7 @@ from infrastructure.shared.agent.repairs import UpstreamRepairRequired
 from infrastructure.shared.agent.tools import FileTools, FileToolError
 from infrastructure.shared.agent.tools.protocol import FILE_TOOL_RULES
 from infrastructure.shared.agent.proposals import RESPONSE_ERRORS, response_feedback
-from infrastructure.shared.project.git import checkpoint
+from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.utils.files import read_source
 
 
@@ -144,9 +144,15 @@ def run_file_agent(model, instructions: str, task: dict, files: FileTools, gate,
                         protocol_retries += 1
                         console.show(label + ' | Response protocol retry',
                             f'{protocol_attempt + 1}/3: {str(error)[:200]}. No source edits or acceptance ran.')
-                        checkpoint(files.output, task=label, action='Retry malformed model response',
-                            status='REJECTED', details={'error': str(error)[:500], 'attempt': protocol_attempt + 1,
-                                'implementation_round': turn, 'acceptance_ran': False})
+                        # Use debugging module checkpoint
+                        debug_session = get_debug_session()
+                        if debug_session:
+                            debug_session.checkpoint(
+                                f"{label}: Retry malformed model response",
+                                task=label, action='Retry malformed model response',
+                                status='REJECTED', error=str(error)[:500], attempt=protocol_attempt + 1,
+                                implementation_round=turn, acceptance_ran=False
+                            )
                         if protocol_attempt == 2:
                             raise ProtocolExhausted(label + ' / response protocol', turn,
                                 {'phase': 'model_protocol', 'error': str(error)[:1000]}) from error
@@ -246,15 +252,27 @@ def run_file_agent(model, instructions: str, task: dict, files: FileTools, gate,
             applied = True
             console.show(f"{label} | Edit round {turn}/{max_turns}",
                 str([change["path"] for change in files.last_changes]))
-            checkpoint(files.output, task=label, action=f"Apply file edits in round {turn}", status="PROPOSED",
-                details={"round": turn, "files": [change["path"] for change in files.last_changes],
-                    "diagnosis": response.get("diagnosis")})
+            # Use debugging module checkpoint
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.checkpoint(
+                    f"{label}: Apply file edits in round {turn}",
+                    task=label, action=f"Apply file edits in round {turn}", status="PROPOSED",
+                    round=turn, files=[change["path"] for change in files.last_changes],
+                    diagnosis=response.get("diagnosis")
+                )
             checking = True
             context_batches = 0  # A real acceptance attempt starts a fresh repair evidence budget.
             checks = gate()
             files.discovery_no_progress = 0
-            checkpoint(files.output, task=label, action=f"Accept edit round {turn}",
-                details={"round": turn, "checks": checks})
+            # Use debugging module checkpoint
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.checkpoint(
+                    f"{label}: Accept edit round {turn}",
+                    task=label, action=f"Accept edit round {turn}",
+                    round=turn, checks=checks
+                )
             return {"turns": turn, "protocol_retries": protocol_retries, "checks": checks, "files": sorted(files.changed_paths)}
         except (UpstreamRepairRequired, ProtocolExhausted, TestSetupRequired):
             raise
@@ -291,9 +309,15 @@ def run_file_agent(model, instructions: str, task: dict, files: FileTools, gate,
                 "error": message[:1600], "details": rejected,
                 "next_action": "Repair the code or evidenced test issue using these fresh check results." if checking
                     else "Resolve this tool/path/target error first. No new compilation or tests ran in this round; do not infer a new business failure from stale checks."}]
-            checkpoint(files.output, task=label, action=f"Reject edit round {turn}", status="REJECTED",
-                details={"round": turn, "applied": applied, "phase": phase,
-                    "acceptance_ran": checking, "last_acceptance_stale": last_acceptance["stale"], "feedback": feedback})
+            # Use debugging module checkpoint
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.checkpoint(
+                    f"{label}: Reject edit round {turn}",
+                    task=label, action=f"Reject edit round {turn}", status="REJECTED",
+                    round=turn, applied=applied, phase=phase,
+                    acceptance_ran=checking, last_acceptance_stale=last_acceptance["stale"], feedback=feedback
+                )
             if not checking and same_tool_failure >= 3:
                 raise RepairStalled(label + ' / repeated tool misuse requires diagnosis', turn, rejected)
             if checking and same_failure >= 3:

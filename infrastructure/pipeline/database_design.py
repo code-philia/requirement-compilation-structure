@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from infrastructure.shared.agent import AgentTool
-from infrastructure.shared.project.git import checkpoint
+from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCHEMA_RULES, schema_issues
 from infrastructure.stages.database.fixed_auth import FIXED_AUTH_ENTITIES
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record
@@ -571,15 +571,26 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     schema["er_design"]["startup_sha256"] = signature
     schema["er_design"]["status"] = "BUILDING"
     save_json(schema_path, schema)
-    checkpoint(arc_dir.parent, task="Baseline schema", action="Convert ER and inject fixed auth",
-              status="GREEN", details={"entities": len(schema["entities"])})
+    # Use debugging module checkpoint
+    debug_session = get_debug_session()
+    if debug_session:
+        debug_session.checkpoint(
+            "Baseline schema: Convert ER and inject fixed auth",
+            task="Baseline schema", action="Convert ER and inject fixed auth",
+            status="GREEN", entities=len(schema["entities"])
+        )
 
     # === Phase 2: Refine schema by modules ===
     console.show("Phase 2: Schema Refinement", "Processing modules to complete schema")
     schema = refine_schema_by_modules(schema, sources, raw, visuals, tests, stored, arc_dir)
     save_json(schema_path, schema)
-    checkpoint(arc_dir.parent, task="Schema refinement", action="Complete schema by modules",
-              status="GREEN", details={"entities": len(schema["entities"])})
+    # Use debugging module checkpoint
+    if debug_session:
+        debug_session.checkpoint(
+            "Schema refinement: Complete schema by modules",
+            task="Schema refinement", action="Complete schema by modules",
+            status="GREEN", entities=len(schema["entities"])
+        )
 
     # === Phase 3: Lock schema ===
     schema["locked"] = True
@@ -587,8 +598,13 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     if schema_issues(schema):
         raise ValueError(f"Schema has unresolved issues: {schema_issues(schema)}")
     save_json(schema_path, schema)
-    checkpoint(arc_dir.parent, task="Lock schema", action="Lock schema for obligation recording",
-              status="GREEN")
+    # Use debugging module checkpoint
+    if debug_session:
+        debug_session.checkpoint(
+            "Lock schema: Lock schema for obligation recording",
+            task="Lock schema", action="Lock schema for obligation recording",
+            status="GREEN"
+        )
 
     # === Phase 4: Record obligations ===
     console.show("Phase 4: Obligation Recording", "Recording read/write for all requirements")
@@ -615,11 +631,15 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
 
     schema["er_design"]["status"] = "GREEN"
     save_json(schema_path, schema)
-    checkpoint(arc_dir.parent, task="Database design", action="Complete three-phase database design",
-              status="GREEN", details={
-                  "entities": list(schema["entities"]),
-                  "reviewed": len([n for n in nodes if n.get("type") == "ATOMIC"]),
-                  "insert_rows": len(inserts.document["rows"])
-              })
+    # Use debugging module checkpoint
+    if debug_session:
+        debug_session.checkpoint(
+            "Database design: Complete three-phase database design",
+            task="Database design", action="Complete three-phase database design",
+            status="GREEN",
+            entities=list(schema["entities"]),
+            reviewed=len([n for n in nodes if n.get("type") == "ATOMIC"]),
+            insert_rows=len(inserts.document["rows"])
+        )
 
     return schema

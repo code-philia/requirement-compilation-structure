@@ -3,7 +3,7 @@
 import json
 
 from infrastructure.shared.agent.discovery import DISCOVERY_RULES, DiscoverySession
-from infrastructure.shared.project.git import checkpoint
+from infrastructure.shared.debugging_integration import get_debug_session
 
 
 RESPONSE_ERRORS = (ValueError, KeyError, TypeError, AttributeError, IndexError)
@@ -74,12 +74,35 @@ def propose_json(model, instructions, request, accept, console, label, max_attem
             accepted = accept(response)
             checkpoint(task=label, action=f"Accept design proposal {attempt}",
                 details={"attempt": attempt, "sections": list(response) if isinstance(response, dict) else []})
+
+            # Log to debugging session
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.log_design_attempt(stage=label, attempt=attempt, success=True)
+                # Create checkpoint for validated design
+                debug_session.checkpoint_design_validated(
+                    stage=label,
+                    attempt=attempt,
+                    design_artifact=str({"sections": list(response) if isinstance(response, dict) else []})
+                )
+
             return accepted, response
         except RESPONSE_ERRORS as error:
             feedback = response_feedback(error, response)
             feedback["failed_attempt"] = attempt
             checkpoint(task=label, action=f"Reject design proposal {attempt}", status="REJECTED", details=feedback)
             console.show(f"{label} | Repair feedback", json.dumps(feedback, ensure_ascii=False, indent=2))
+
+            # Log to debugging session
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.log_design_attempt(
+                    stage=label,
+                    attempt=attempt,
+                    success=False,
+                    error=feedback["error"]
+                )
+
             if attempt >= max_attempts:
                 raise RuntimeError(f"{label} exhausted {max_attempts} proposals: {feedback['error']}") from error
             request["correction"] = feedback

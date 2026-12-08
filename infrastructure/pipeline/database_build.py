@@ -13,7 +13,7 @@ from infrastructure.shared.agent.tasks import TaskFailures
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.project.dependencies import install_dependencies
-from infrastructure.shared.project.git import checkpoint
+from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent
 from infrastructure.stages.database.file_agent import DatabaseFileAgent
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES
@@ -485,8 +485,14 @@ def correct_database(input_dir, arc_dir, pause=False, max_turns=20):
                 'requirements_text': '\n\n---\n\n'.join(requirement_text(node) for node in batch),
                 'schema_inventory': {name: list(entity['fields']) for name, entity in schema['entities'].items()}},
                 max_turns=max_turns, console=console, label='Correct database '+label)
-            checkpoint(arc_dir.parent, stage='correct_db', task=label,
-                action='Publish requirement-driven database code corrections', status='GREEN')
+            # Use debugging module checkpoint
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.checkpoint(
+                    f"[correct_db] {label}: Publish requirement-driven database code corrections",
+                    stage='correct_db', task=label,
+                    action='Publish requirement-driven database code corrections', status='GREEN'
+                )
         report['batches'].append({'requirements': ids, **failures.report['tasks'][label]})
         save_json(path, report)
     report['status'] = 'COMPLETED_WITH_FAILURES' if any(

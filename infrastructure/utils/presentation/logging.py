@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from time import monotonic
 
 from infrastructure.utils.presentation.stages import stage_label
+from infrastructure.shared.debugging_integration import get_debug_session
 
 
 _session = ContextVar("compiler_log_session", default=None)
@@ -68,9 +69,8 @@ def console_log(output_dir: Path, *, debug_model_io: bool = False, model_log: bo
     """Mirror a pass to compiler.log; explicit stage names support in-process compilation."""
     from infrastructure.utils.presentation.console import show_panel, show_dashboard
     from infrastructure.utils.presentation.artifacts import ARTIFACTS
-    from infrastructure.shared.project.git import initialize_repository, checkpoint
     output_dir.mkdir(parents=True, exist_ok=True)
-    initialize_repository(output_dir)
+    # Git repository initialization is now handled by DebugSession in compiler.py
     configure_console()
     with (output_dir / "compiler.log").open("a", encoding="utf-8", newline="\n") as log:
         lock = RLock()
@@ -94,7 +94,13 @@ def console_log(output_dir: Path, *, debug_model_io: bool = False, model_log: bo
             show_panel(f"[START] {stage_label(script)}", f"{timestamp}\nScript: {script}\nLogs: {output_dir / 'compiler.log'}\n{model_logs}")
             show_dashboard(stage_label(script), artifacts)
             outcome, failure = "COMPLETED", None
-            checkpoint(task="stage", action="Begin stage execution", status="RUNNING", details={"script": script})
+            # Use debugging module checkpoint
+            debug_session = get_debug_session()
+            if debug_session:
+                debug_session.checkpoint(
+                    "[stage] Begin stage execution",
+                    task="stage", action="Begin stage execution", status="RUNNING", script=script
+                )
             try:
                 yield
             except BaseException as error:
@@ -107,8 +113,14 @@ def console_log(output_dir: Path, *, debug_model_io: bool = False, model_log: bo
             else:
                 show_panel(f"[DONE] {stage_label(script)}", f"Completed in {monotonic() - started:.1f}s", tone="success")
             finally:
-                checkpoint(task="stage", action="Finish stage execution", status=outcome,
-                    details={"script": script, "error": failure, "seconds": round(monotonic() - started, 2)})
+                # Use debugging module checkpoint
+                debug_session = get_debug_session()
+                if debug_session:
+                    debug_session.checkpoint(
+                        "[stage] Finish stage execution",
+                        task="stage", action="Finish stage execution", status=outcome,
+                        script=script, error=failure, seconds=round(monotonic() - started, 2)
+                    )
                 stdout.flush()
                 stderr.flush()
                 _session.reset(token)
