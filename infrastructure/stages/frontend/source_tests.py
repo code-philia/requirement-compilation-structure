@@ -164,5 +164,20 @@ class SourceE2EChecks(E2EChecks):
         return super().tests(files)
 
     def test_filters(self, files):
-        import re
-        return [re.escape(path) for path in files]
+        """Convert full paths to relative paths from testDir for Playwright CLI.
+
+        Playwright expects paths relative to testDir (./tests/e2e/source).
+        Input: frontend/tests/e2e/source/run-.../REQ-LEAF-CUST-LIST.spec.ts
+        Output: run-.../REQ-LEAF-CUST-LIST.spec.ts
+        """
+        from pathlib import Path
+        relative_paths = []
+        for file_path in files:
+            # Remove the testDir prefix
+            if file_path.startswith("frontend/tests/e2e/source/"):
+                relative = file_path.replace("frontend/tests/e2e/source/", "")
+                relative_paths.append(relative)
+            else:
+                # Fallback: use as-is
+                relative_paths.append(file_path)
+        return relative_paths

@@ -24,6 +24,36 @@ FRAMEWORK_ANALYSIS_PROMPT = """# Task: UI Framework Analysis
 
 You are designing the UI framework for a web application. Your task is to analyze ONE requirement and determine what UI elements it needs, considering the existing UI framework.
 
+## CRITICAL: Infer Complete Application Structure
+
+**IMPORTANT**: Requirements typically focus on business functionality, NOT on overall application structure.
+You MUST infer and design the complete frontend framework, including:
+
+1. **Application Shell/Layout**:
+   - If multiple business pages exist (customers, orders, settings, etc.), you MUST design an application shell with navigation
+   - Create a master layout page (PAGE-APP-LAYOUT or similar) that wraps all business pages
+   - Include navigation menu (sidebar or top nav) listing all major pages
+   - DO NOT wait for requirements to explicitly mention "navigation" or "menu"
+
+2. **Navigation Menu**:
+   - Automatically design a navigation menu when you detect 3+ business pages
+   - Menu should include links to: home/dashboard, main business entities, settings, admin functions
+   - Consider the visual hierarchy: group related pages (e.g., customer list + detail)
+
+3. **Home/Dashboard Page**:
+   - If you create a "workbench", "home", or "dashboard" page, it should NOT be empty
+   - Include quick links or cards to main business modules
+   - Show summary information or shortcuts to common tasks
+   - Reference UI screenshots if available to understand the intended layout
+
+4. **Use UI Screenshots**:
+   - If UI reference images are provided, carefully analyze them to understand:
+     * Overall page layout and structure
+     * Navigation patterns (sidebar, top bar, breadcrumbs)
+     * Visual hierarchy and component organization
+   - Replicate the navigation structure you see in screenshots
+   - Infer missing pages based on what navigation menus show in screenshots
+
 ## Key Concepts
 
 **UI Element Primitive**: A UI component with the following properties:

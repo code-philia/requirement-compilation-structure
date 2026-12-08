@@ -223,7 +223,44 @@ class FrontendChecks:
             raise ValueError(f"Frontend check timed out after {timeout or self.timeout}s") from error
 
     def install_browser(self) -> None:
-        """Install the Chromium browser used by the generated Playwright tests."""
+        """Install the Chromium browser used by the generated Playwright tests.
+
+        Checks if browser is already installed (globally or locally) before installing.
+        """
+        # First, check if browser is already installed
+        try:
+            check_result = self.execute(
+                ["node_modules/@playwright/test/cli.js", "install", "chromium", "--dry-run"],
+                timeout=30
+            )
+            # If dry-run succeeds and indicates browser is already installed, skip
+            if check_result["returncode"] == 0:
+                output = check_result.get("output", "")
+                if "already installed" in output.lower() or "up to date" in output.lower():
+                    print("Playwright Chromium browser already installed, skipping installation", flush=True)
+                    return
+        except Exception:
+            # Dry-run not supported or failed, proceed with installation
+            pass
+
+        # Check if system Playwright installation exists
+        try:
+            import subprocess
+            system_check = subprocess.run(
+                ["playwright", "install", "chromium", "--dry-run"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            if system_check.returncode == 0:
+                print("System Playwright installation detected, project will use it", flush=True)
+                return
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            # System playwright not available, continue with local installation
+            pass
+
+        # Install browser
+        print("Installing Playwright Chromium browser...", flush=True)
         result = self.execute(["node_modules/@playwright/test/cli.js", "install", "chromium"], timeout=600)
         print(result["output"], flush=True)
         if result["returncode"]:

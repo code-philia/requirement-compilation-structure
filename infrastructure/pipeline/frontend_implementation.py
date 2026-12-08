@@ -183,7 +183,7 @@ def ensure_npm_dependencies(output_dir: Path, console: DemoConsole) -> bool:
         return False
 
 
-def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_turns: int = 50, max_test_iterations: int = 3):
+def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_turns: int = 50, max_test_iterations: int = 10):
     """Frontend implementation stage: Generate code from UI and Trigger primitives with testing.
 
     This stage:
@@ -252,14 +252,20 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     console.show('Frontend Implementation | Preparing tests',
                 'Setting up E2E test environment')
 
+    test_prep_ok = True
     try:
         test_prep = test_manager.prepare_tests()
         console.show('Frontend Implementation | Tests ready',
                     f"Found {test_prep.get('test_count', 0)} test files")
     except Exception as e:
-        console.show('Frontend Implementation | Test prep warning',
-                    f'Could not prepare tests: {e}')
-        test_manager = None    
+        test_prep_ok = False
+        console.show('Frontend Implementation | Test prep failed',
+                    f'{type(e).__name__}: {str(e)}')
+        console.show('Frontend Implementation | Tests disabled',
+                    'Build verification will still run, but E2E tests will be skipped')
+        # Keep test_manager for potential future use, but mark it as not ready
+        test_manager.test_checks = None
+
     # Initialize report
     report = {
         "status": "RUNNING",
@@ -419,14 +425,22 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     report["summary"]["failed"] += 1
                     continue
 
-                # Run E2E tests (only if test_manager is available)
-                if test_manager:
+                # Run E2E tests (only if test_manager is available and test_checks is ready)
+                if test_manager and test_manager.test_checks:
                     console.show(f'Frontend Implementation | {rid} - Running tests',
                                 'Executing E2E tests')
 
                     test_iteration = 0
                     test_result = test_manager.run_requirement_tests(rid)
                     entry["test_result"] = test_result
+
+                    # Log test status
+                    if test_result["status"] == "NO_TESTS":
+                        console.show(f'Frontend Implementation | {rid} - No tests',
+                                    test_result.get("message", "No tests found"))
+                    elif test_result["status"] == "NOT_READY":
+                        console.show(f'Frontend Implementation | {rid} - Tests not ready',
+                                    test_result.get("error", "Test environment not prepared"))
 
                     # Iterate to fix test failures
                     while test_result["status"] == "FAILED" and test_iteration < max_test_iterations:

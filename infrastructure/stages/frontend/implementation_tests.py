@@ -50,11 +50,25 @@ class FrontendImplementationWithTests:
 
         self.test_checks = SourceE2EChecks(self.output_dir, self.test_catalog)
 
-        # Install Playwright browser
+        # Install Playwright browser (optional - will retry at test time if fails)
+        browser_installed = False
         if self.test_catalog.specs:
-            self.test_checks.install_browser()
+            try:
+                self.test_checks.install_browser()
+                browser_installed = True
+            except Exception as e:
+                # Browser installation failed, but we can continue
+                # It will be retried when tests actually run
+                print(f"Warning: Playwright browser installation failed: {e}")
+                print("Tests will attempt to install browser when they run")
 
-        return {"status": "READY", "test_count": len(self.test_catalog.specs)}
+        return {
+            "status": "READY",
+            "test_count": len(self.test_catalog.specs),
+            "browser_installed": browser_installed,
+            "matched_requirements": sum(1 for bindings in self.test_catalog.bindings.values() if bindings),
+            "unmatched_tests": len(self.test_catalog.unmatched)
+        }
 
     def verify_build(self):
         """Verify frontend build compiles.
@@ -85,7 +99,10 @@ class FrontendImplementationWithTests:
             Test result with status and details
         """
         if not self.test_checks:
-            return {"status": "NOT_READY", "error": "Tests not prepared"}
+            return {
+                "status": "NOT_READY",
+                "error": "Test environment not prepared (browser installation may have failed)"
+            }
 
         # Get test paths for this requirement
         test_paths = self.test_catalog.bindings.get(requirement_id, [])
@@ -93,18 +110,32 @@ class FrontendImplementationWithTests:
         if not test_paths:
             return {
                 "status": "NO_TESTS",
-                "message": f"No tests found for {requirement_id}"
+                "message": f"No tests found for {requirement_id}",
+                "note": f"{len(self.test_catalog.unmatched)} unmatched test files exist for other requirements"
             }
 
-        # Run tests
-        result = self.test_checks.run(test_paths)
+        # Run tests using tests() method
+        result = self.test_checks.tests(test_paths)
+
+        # Calculate total tests
+        total = result.get('passed', 0) + result.get('failed', 0) + result.get('skipped', 0)
+        passed = result.get('passed', 0)
+        failed = result.get('failed', 0)
+
+        # Determine status
+        if total == 0:
+            status = "NO_TESTS"  # No tests actually ran
+        elif failed > 0:
+            status = "FAILED"
+        else:
+            status = "PASSED"
 
         return {
-            "status": "PASSED" if result.get('passed', 0) == result.get('total', 0) else "FAILED",
-            "total": result.get('total', 0),
-            "passed": result.get('passed', 0),
-            "failed": result.get('failed', 0),
-            "details": result.get('details', []),
+            "status": status,
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "details": result.get('failures', []),  # Use 'failures' from parse_playwright_result
             "test_paths": test_paths
         }
 

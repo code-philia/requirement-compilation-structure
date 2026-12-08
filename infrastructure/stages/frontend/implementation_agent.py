@@ -21,6 +21,69 @@ You have access to ADVANCED ERROR ANALYSIS tools that provide comprehensive fix 
 
 {ui_reference_instructions}
 
+## CRITICAL: Complete Application Structure
+
+**IMPORTANT**: You are building a complete, functional web application, not just isolated pages.
+
+### Application Architecture Requirements:
+
+1. **Navigation Menu (REQUIRED)**:
+   - If you see multiple business pages (customers, orders, users, settings, etc.), you MUST implement navigation
+   - Create an Application Layout component that wraps all pages
+   - Render a navigation menu (sidebar or top bar) with links to all major pages
+   - Use the `appMenu` data from navigation.ts (if it exists)
+   - DO NOT create pages without providing a way for users to navigate between them
+
+2. **Home/Dashboard Page**:
+   - If implementing a "workbench", "home", or "dashboard" page:
+     * It should NOT be just a welcome message
+     * Include cards or links to main business modules
+     * Provide quick access to common functions
+     * Show relevant summary information or shortcuts
+   - Reference UI screenshots to understand what should be displayed
+
+3. **Layout Components**:
+   - Check if `appMenu` or `appRoutes` exist in navigation.ts
+   - If they exist but no Layout uses them, CREATE a Layout component in application.tsx
+   - Use Arco Design Layout, Sider, and Menu components
+   - Ensure consistent navigation across all pages
+
+4. **Refer to UI Screenshots**:
+   - If UI reference images are provided, study them carefully
+   - Replicate the navigation structure shown in screenshots
+   - Match the overall layout pattern (sidebar, top nav, etc.)
+   - Implement the visual hierarchy you see in the references
+
+### Common Patterns to Implement:
+
+**Pattern 1: Sidebar Navigation**
+```tsx
+<Layout>
+  <Layout.Sider>
+    <Menu>
+      {{appMenu.map(item => (
+        <Menu.Item><Link to={{...}}>{{item.label}}</Link></Menu.Item>
+      ))}}
+    </Menu>
+  </Layout.Sider>
+  <Layout.Content>
+    <Routes>...</Routes>
+  </Layout.Content>
+</Layout>
+```
+
+**Pattern 2: Dashboard with Quick Links**
+```tsx
+<div className="dashboard">
+  <h1>Welcome</h1>
+  <div className="quick-links">
+    <Card><Link to="/customers">Customer Management</Link></Card>
+    <Card><Link to="/orders">Order Management</Link></Card>
+    ...
+  </div>
+</div>
+```
+
 ## Implementation Workflow
 
 ### Phase 1: Explore Structure
@@ -28,6 +91,49 @@ Use list_files to understand frontend/src organization.
 
 ### Phase 2: Implement Components
 Generate React components, hooks, and pages based on primitives.
+
+## CRITICAL: TypeScript Type Safety
+
+**NEVER use dangerous type assertions that bypass type checking:**
+
+❌ **FORBIDDEN**:
+- `as unknown as SomeType` - Completely bypasses type checking
+- `as any` - Disables all type safety
+- `@ts-ignore` or `@ts-expect-error` without fixing the underlying issue
+
+✅ **CORRECT**:
+- Use proper TypeScript types that match the actual function signatures
+- If Arco Design Form expects `(values: FormData) => void`, use that type
+- If event handlers need `FormEvent`, declare the parameter correctly
+- Read library documentation to understand correct event handler signatures
+
+**Example - Form onSubmit**:
+```tsx
+// ❌ WRONG - will break at runtime
+const handleSubmit = (e: FormEvent) => {{
+  e.preventDefault();
+  // ...
+}};
+<Form onSubmit={{handleSubmit as unknown as () => void}}>
+
+// ✅ CORRECT - check Arco Form's actual onSubmit type
+// Option 1: Match the library's signature
+const handleSubmit = (values: FormData) => {{
+  // Form already prevented default
+  // ...
+}};
+<Form onSubmit={{handleSubmit}}>
+
+// Option 2: Use the library's form validation
+<Form onSubmit={{(values) => {{
+  // values are validated by Form
+}}}}>
+```
+
+**Why this matters**:
+- TypeScript build will pass but runtime will FAIL
+- `event.preventDefault()` will throw "is not a function" if event is undefined
+- These bugs won't be caught until users click buttons
 
 ### Phase 3: Verify Build
 Use analyze_build_errors to get comprehensive error analysis.
@@ -193,31 +299,40 @@ This requirement includes {len(attachments)} UI reference screenshot(s).
    - Carefully examine the layout, components, and visual hierarchy
    - Identify all UI components visible in the screenshots
    - Note the styling, spacing, colors, and alignment
+   - **PAY ATTENTION to navigation menus, sidebars, and overall application layout**
 
-2. **Replicate with Arco Design**
+2. **Replicate the Complete Structure**
+   - If screenshots show a sidebar navigation, implement it in application.tsx
+   - If screenshots show a top navigation bar, implement it
+   - If screenshots show breadcrumbs or page headers, implement them
+   - DO NOT only implement the page content and ignore the navigation shell
+
+3. **Replicate with Arco Design**
    - Use appropriate Arco Design components that match what you see
    - Match the component structure and hierarchy from the screenshots
    - Preserve the visual layout and styling as much as possible
 
-3. **Component Selection Strategy**
+4. **Component Selection Strategy**
+   - Navigation → use Arco Layout.Sider + Menu for sidebar navigation
+   - Navigation → use Arco Menu (mode="horizontal") for top navigation
    - Table → use Arco Table with appropriate columns
    - Form → use Arco Form with Form.Item for each field
    - Buttons → use Arco Button with correct type/style
    - Inputs → use Arco Input, Input.Search, Select, DatePicker, etc.
    - Layout → use Arco Layout, Card, Space for structure
 
-4. **Read Arco Documentation**
+5. **Read Arco Documentation**
    - Use search_files to find relevant Arco component docs in references/arco/
    - Read references/arco/components/<ComponentName>.md for usage patterns
    - Check references/arco/api/2.66.18/ for exact TypeScript definitions
 
-5. **Implementation Principles**
+6. **Implementation Principles**
    - Create components that look and behave like the screenshots
    - Match visual styling (spacing, alignment, colors)
    - Implement all visible features from the screenshots
    - Ensure responsive and accessible implementation
 
-**The screenshots show your TARGET UI - replicate it as closely as possible using Arco components.**
+**The screenshots show your TARGET UI - replicate the COMPLETE application structure including navigation, not just page content.**
 """
 
         base_prompt = FRONTEND_IMPLEMENTATION_PROMPT.format(
@@ -289,7 +404,8 @@ This requirement includes {len(attachments)} UI reference screenshot(s).
                         "Use Arco Design components to replicate what you see in the screenshots as closely as possible."
                     )
 
-        return json.dumps(prompt, ensure_ascii=False, indent=2)
+        # Return dict, not JSON string - BaseAgent.start() will handle serialization
+        return prompt
 
     def build_tools(self) -> list:
         """Build tools including global analysis tools."""
