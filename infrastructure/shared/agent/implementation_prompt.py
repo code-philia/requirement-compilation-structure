@@ -24,6 +24,9 @@ Working with files
   copy old_content with its original spacing and include enough context to match once.
   Large new functions and complete new files are fine. Preserve unrelated parts of existing
   files, including shared registrations and other requirements' behavior.
+- Reuse dependencies already declared in the workspace. When implementation requires a
+  new package, batch related packages with install_dependencies before importing
+  them. Include their versions and purposes; the host updates the workspace manifest and installs.
 - An edit rejection applies to that call. Keep successful edits, correct only the rejected
   path or span, and avoid repeating the same read or write without new evidence. If a repair
   requires a change outside this stage's scope, identify the exact contract or file that blocks it.

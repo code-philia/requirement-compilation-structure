@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
+from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.stages.requirements.images import attach_images, read_compressed
 from .error_analyzer import TypeScriptErrorAnalyzer
@@ -109,6 +110,7 @@ class FrontendImplementationAgent(BaseAgent):
         self.implementation_complete = False
         self.code_files = {}
         self.build_repair = False
+        self.dependencies_installed = False
         self.file_tools = None
         self.tool_adapter = None
         self.error_analyzer = TypeScriptErrorAnalyzer(self.frontend_dir)
@@ -228,7 +230,8 @@ class FrontendImplementationAgent(BaseAgent):
         self.file_tools = FileTools(
             output=self.output_dir,
             scope=['frontend'],
-            files={excerpt["path"] for implementation in self.api_implementations.values()
+            files={"package.json", "package-lock.json"} | {
+                   excerpt["path"] for implementation in self.api_implementations.values()
                    for excerpt in implementation["excerpts"]},
             requirements=[self.requirement_id],
             stage='frontend_implementation',
@@ -370,7 +373,9 @@ class FrontendImplementationAgent(BaseAgent):
             "Look up a trigger's API ID and return its declared contract and matching backend code excerpts.",
             {"type": "object", "properties": {"api_id": {"type": "string"}},
              "required": ["api_id"], "additionalProperties": False}, inspect_api_contract)
-        tools = self.tool_adapter.get_agent_tools() + [api_tool, finish_tool]
+        dependency_tool = npm_dependency_tool(self.output_dir, "frontend",
+                                              lambda: setattr(self, "dependencies_installed", True))
+        tools = self.tool_adapter.get_agent_tools() + [api_tool, dependency_tool, finish_tool]
         if self.build_repair:
             tools.append(analyze_tool)
         return tools
@@ -394,6 +399,7 @@ class FrontendImplementationAgent(BaseAgent):
         max_turns = self.max_turns if max_turns is None else max_turns
         self.implementation_complete = False
         self.code_files = {}
+        self.dependencies_installed = False
         self.build_repair = task.get("type") == "build_error" or task.get("status") == "BUILD_FAILED"
 
         try:
@@ -409,7 +415,8 @@ class FrontendImplementationAgent(BaseAgent):
                 self.execute_tools(message)
                 if self.implementation_complete:
                     return {"status": "COMPLETE", "code_files": self.code_files,
-                            "changed_paths": sorted(self.file_tools.changed_paths), "fix_attempts": self.fix_attempts}
+                            "changed_paths": sorted(self.file_tools.changed_paths), "fix_attempts": self.fix_attempts,
+                            "dependencies_installed": self.dependencies_installed}
             changed = {path: self.file_tools.path(path).read_text(encoding="utf-8")
                        for path in sorted(self.file_tools.changed_paths)}
             return {
@@ -417,6 +424,7 @@ class FrontendImplementationAgent(BaseAgent):
                 "error": error_message,
                 "code_files": changed,
                 "changed_paths": list(changed),
+                "dependencies_installed": self.dependencies_installed,
                 "fix_attempts": self.fix_attempts
             }
 

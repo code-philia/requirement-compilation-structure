@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
+from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
 from infrastructure.shared.tools import (
@@ -124,6 +125,7 @@ class BackendImplementationAgent(BaseAgent):
         file_tools = FileTools(
             output=self.output_dir,
             scope=['backend'],
+            files={"package.json", "package-lock.json"},
             requirements=[self.requirement_id],
             stage='backend_implementation',
             discovery=True
@@ -195,6 +197,7 @@ class BackendImplementationAgent(BaseAgent):
 
         # Get all tools (file tools + finish tool)
         tools = self.tool_adapter.get_agent_tools()
+        tools.append(npm_dependency_tool(self.output_dir, "backend"))
 
         def inspect_db_entity(entity: str):
             if entity not in self.schema["entities"]:

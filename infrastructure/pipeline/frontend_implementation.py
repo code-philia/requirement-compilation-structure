@@ -21,9 +21,13 @@ from infrastructure.utils.presentation.console import DemoConsole
 STAGE = 'implement_frontend'
 
 
+def _has_changes(result: dict) -> bool:
+    return bool(result.get("changed_paths") or result.get("dependencies_installed"))
+
+
 def _has_submission(result: dict) -> bool:
     return result["status"] == "COMPLETE" or (
-        result["status"] in {"INCOMPLETE", "EXHAUSTED"} and bool(result.get("code_files"))
+        result["status"] in {"INCOMPLETE", "EXHAUSTED"} and _has_changes(result)
     )
 
 
@@ -510,7 +514,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         # Re-run agent with build feedback
                         try:
                             fix_result = agent.run(build_feedback, console=console, max_turns=max_turns // 2)
-                            if not fix_result.get("changed_paths"):
+                            if not _has_changes(fix_result):
                                 console.show(f'Frontend Implementation | {rid} - Fix attempt failed',
                                             fix_result.get("error", "No files changed; keeping the current build diagnostics"))
                                 break
@@ -546,7 +550,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                             "feedback": test_manager.get_test_feedback(test_result),
                             "instruction": "Fix the implementation for the reported E2E failures.",
                         }, console=console, max_turns=max_turns // 2)
-                        if not fix_result.get("changed_paths"):
+                        if not _has_changes(fix_result):
                             console.show(f'Frontend Implementation | {rid} - No test fix applied',
                                          fix_result.get("error", "No files changed; keeping the current E2E result"))
                             break
