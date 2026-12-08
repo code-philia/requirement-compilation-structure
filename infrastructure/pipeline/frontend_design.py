@@ -101,18 +101,17 @@ def design_frontend(arc_dir: Path, pause: bool = False):
 
         # Save Phase 2 output (final primitives)
         save_json(arc_dir / "ui_primitives.json", ui_primitives)
-        console.show("Frontend Design | Phase 2 Complete",
-                    f"Saved to: {arc_dir / 'ui_primitives.json'}")
-
         obligation_verification = ui_primitives.get("obligation_verification", {})
+        console.show("Frontend Design | Phase 2 Complete" if obligation_verification.get("all_satisfied")
+                     else "Frontend Design | Phase 2 Failed", f"Saved to: {arc_dir / 'ui_primitives.json'}")
         console.show("Frontend Design | Obligation Verification",
                     f"Satisfied: {obligation_verification.get('satisfied_count', 0)}/{obligation_verification.get('total_count', 0)} "
                     f"({obligation_verification.get('satisfaction_rate', 0)*100:.1f}%)")
 
+        save_json(arc_dir / "ui_obligation_issues.json", obligation_verification["issues"])
         if not obligation_verification.get("all_satisfied", False):
             console.show("Frontend Design | Obligation Issues Found",
                         f"Issues: {len(obligation_verification.get('issues', []))}")
-            save_json(arc_dir / "ui_obligation_issues.json", obligation_verification["issues"])
 
         # Legacy compatibility: Save ui_design.json for stages that expect it
         # (This can be removed once all stages are updated)
@@ -134,12 +133,11 @@ def design_frontend(arc_dir: Path, pause: bool = False):
 
         # Save trigger framework
         save_json(arc_dir / "trigger_primitives.json", trigger_framework)
-        console.show("Frontend Design | Phase 3 Complete",
-                    f"Saved to: {arc_dir / 'trigger_primitives.json'}")
-
         trigger_validation = trigger_framework.get("validation", {})
+        console.show("Frontend Design | Phase 3 Complete" if trigger_validation.get("valid") else "Frontend Design | Phase 3 Failed",
+                    f"Saved trigger report to: {arc_dir / 'trigger_primitives.json'}")
         if not trigger_validation.get("valid", False):
-            console.show("Frontend Design | Trigger Validation WARNINGS",
+            console.show("Frontend Design | Trigger Validation Errors",
                         f"Errors: {len(trigger_validation.get('errors', []))}")
             for error in trigger_validation.get("errors", [])[:5]:
                 console.show("Trigger Validation Error", "  - " + str(error))
@@ -151,10 +149,10 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         console.show("Frontend Design | Trigger Obligation Verification",
                     f"Satisfied: {trigger_verification.get('satisfied_count', 0)}/{trigger_verification.get('total_count', 0)}")
 
+        save_json(arc_dir / "trigger_obligation_issues.json", trigger_verification["issues"])
         if not trigger_verification.get("all_satisfied", False):
             console.show("Frontend Design | Trigger Obligation Issues",
                         f"Issues: {len(trigger_verification.get('issues', []))}")
-            save_json(arc_dir / "trigger_obligation_issues.json", trigger_verification["issues"])
 
         # Legacy compatibility: Save trigger_design.json
         legacy_trigger_design = {
@@ -163,9 +161,6 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             "steps": trigger_framework.get("steps", {})
         }
         save_json(arc_dir / "trigger_design.json", legacy_trigger_design)
-
-        # Final summary
-        console.show("Frontend Design | Complete", "All three phases completed")
 
         stats = {
             "pages": len(ui_primitives.get("pages", {})),
@@ -187,11 +182,26 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                     f"API actions: {stats['api_actions']}, "
                     f"UI actions: {stats['ui_actions']}")
 
-        # Save summary
-        passed = all((validation.get("valid"), trigger_validation.get("valid"),
+        assigned_elements = {eid for rid in tree.leaves for eid in ui_primitives["requirements"].get(rid, [])}
+        usable_framework = validation.get("valid") and any(
+            page.get("route") and page.get("root") in assigned_elements
+            and ui_primitives["elements"].get(page["root"], {}).get("type") == "page"
+            for page in ui_primitives["pages"].values()
+        )
+        passed = all((usable_framework, trigger_validation.get("valid"),
                       obligation_verification.get("all_satisfied"), trigger_verification.get("all_satisfied")))
+        if passed:
+            status = "GREEN"
+            console.show("Frontend Design | Complete", "Design artifacts passed validation")
+        elif usable_framework:
+            status = "READY_WITH_WARNINGS"
+            console.show("Frontend Design | Ready with warnings",
+                         "Published usable primitives and unresolved obligations for implementation")
+        else:
+            status = "COMPLETED_WITH_FAILURES"
+            console.show("Frontend Design | Failed", "No usable UI framework with a requirement-owned route")
         summary = {
-            "status": "GREEN" if passed else "COMPLETED_WITH_FAILURES",
+            "status": status,
             "statistics": stats,
             "framework_validation": validation,
             "obligation_verification": obligation_verification,

@@ -64,13 +64,26 @@ TRIGGER_PRIMITIVE_SCHEMA = {
 }
 
 
-def validate_trigger(trigger: dict, ui_elements: dict, backend_apis: dict) -> None:
+def is_id_list(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
+
+
+def validate_trigger(trigger: dict, ui_elements: dict, backend_apis: dict, pages: dict) -> None:
     """Validate a single trigger against UI elements and backend APIs."""
 
-    required_fields = ["id", "source", "event", "read", "action", "write"]
-    for field in required_fields:
-        if field not in trigger:
-            raise ValueError(f"Trigger missing required field: {field}")
+    if not isinstance(trigger, dict):
+        raise ValueError("Trigger must be an object")
+    for field in ("id", "source", "event"):
+        value = trigger.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Trigger '{field}' must be a nonempty string")
+    for field in ("read", "write"):
+        if not is_id_list(trigger.get(field)):
+            raise ValueError(f"Trigger '{field}' must be an array of variable names")
+    if trigger.get("guard") is not None and not isinstance(trigger["guard"], str):
+        raise ValueError("Trigger 'guard' must be text or null")
+    if not isinstance(trigger.get("action"), list):
+        raise ValueError("Trigger 'action' must be an array")
 
     # Validate source element exists
     source_id = trigger["source"]
@@ -78,28 +91,20 @@ def validate_trigger(trigger: dict, ui_elements: dict, backend_apis: dict) -> No
         raise ValueError(f"Trigger {trigger['id']} references non-existent UI element: {source_id}")
 
     # Validate actions
-    for idx, action in enumerate(trigger.get("action", [])):
-        if "kind" not in action:
-            raise ValueError(f"Trigger {trigger['id']} action {idx} missing 'kind'")
-
+    for idx, action in enumerate(trigger["action"]):
+        label = f"Trigger {trigger['id']} action {idx}"
+        if not isinstance(action, dict) or action.get("kind") not in ("api", "ui", "navigation"):
+            raise ValueError(f"{label} must be an object of kind api, ui or navigation")
         kind = action["kind"]
-        if kind == "api":
-            api_id = action.get("api")
-            if not api_id:
-                raise ValueError(f"Trigger {trigger['id']} API action {idx} missing 'api' field")
-            if api_id not in backend_apis:
-                raise ValueError(f"Trigger {trigger['id']} references non-existent API: {api_id}")
-
-        elif kind == "ui":
-            ui_id = action.get("ui")
-            if not ui_id:
-                raise ValueError(f"Trigger {trigger['id']} UI action {idx} missing 'ui' field")
-            if ui_id not in ui_elements:
-                raise ValueError(f"Trigger {trigger['id']} references non-existent UI element: {ui_id}")
-
-        elif kind == "navigation":
-            if "page" not in action and "ui" not in action:
-                raise ValueError(f"Trigger {trigger['id']} navigation action {idx} needs 'page' or 'ui'")
+        targets = {"api": backend_apis} if kind == "api" else {"ui": ui_elements}
+        if kind == "navigation":
+            targets = {key: records for key, records in (("page", pages), ("ui", ui_elements)) if key in action}
+            if not targets:
+                raise ValueError(f"{label} needs 'page' (page ID) or 'ui' (element ID); a route in description is insufficient")
+        for field, records in targets.items():
+            value = action.get(field)
+            if not isinstance(value, str) or value not in records:
+                raise ValueError(f"{label} has unknown or missing '{field}' target {value!r}")
 
 
 def validate_trigger_framework(framework: dict, ui_primitives: dict, backend: dict) -> dict:
@@ -113,13 +118,18 @@ def validate_trigger_framework(framework: dict, ui_primitives: dict, backend: di
 
     ui_elements = ui_primitives.get("elements", {})
     backend_apis = backend.get("apis", {})
+    valid_triggers = {}
 
     # Check all triggers
     for trigger_id, trigger in framework.get("triggers", {}).items():
         try:
-            validate_trigger(trigger, ui_elements, backend_apis)
+            validate_trigger(trigger, ui_elements, backend_apis, ui_primitives.get("pages", {}))
+            if trigger["id"] != trigger_id:
+                raise ValueError(f"Trigger id {trigger['id']!r} does not match map key {trigger_id!r}")
         except ValueError as e:
             errors.append({"type": "trigger_validation", "trigger_id": trigger_id, "error": str(e)})
+        else:
+            valid_triggers[trigger_id] = trigger
 
     # Check requirement associations
     for req_id, trigger_list in framework.get("requirements", {}).items():
@@ -131,11 +141,7 @@ def validate_trigger_framework(framework: dict, ui_primitives: dict, backend: di
     for req_id, trigger_list in framework.get("requirements", {}).items():
         required_apis = set()
         for trigger_id in trigger_list:
-            trigger = framework.get("triggers", {}).get(trigger_id)
-            if trigger:
-                for action in trigger.get("action", []):
-                    if action.get("kind") == "api":
-                        required_apis.add(action["api"])
+            required_apis.update(extract_control_flow_obligations(valid_triggers.get(trigger_id, {})))
 
         # Compare with backend API requirements
         backend_apis_for_req = set(backend.get("requirements", {}).get(req_id, []))
@@ -144,7 +150,7 @@ def validate_trigger_framework(framework: dict, ui_primitives: dict, backend: di
             warnings.append({
                 "type": "missing_api_calls",
                 "requirement_id": req_id,
-                "missing_apis": list(missing_apis)
+                "missing_apis": sorted(missing_apis)
             })
 
     return {
@@ -154,9 +160,9 @@ def validate_trigger_framework(framework: dict, ui_primitives: dict, backend: di
         "stats": {
             "triggers": len(framework.get("triggers", {})),
             "requirements": len(framework.get("requirements", {})),
-            "api_actions": sum(1 for t in framework.get("triggers", {}).values()
+            "api_actions": sum(1 for t in valid_triggers.values()
                               for a in t.get("action", []) if a.get("kind") == "api"),
-            "ui_actions": sum(1 for t in framework.get("triggers", {}).values()
+            "ui_actions": sum(1 for t in valid_triggers.values()
                              for a in t.get("action", []) if a.get("kind") == "ui")
         }
     }
@@ -165,8 +171,11 @@ def validate_trigger_framework(framework: dict, ui_primitives: dict, backend: di
 def extract_control_flow_obligations(trigger: dict) -> list[str]:
     """Extract API IDs that this trigger must call (control-flow obligations)."""
     api_ids = []
-    for action in trigger.get("action", []):
-        if action.get("kind") == "api" and action.get("api"):
+    actions = trigger.get("action", [])
+    if not isinstance(actions, list):
+        return api_ids
+    for action in actions:
+        if isinstance(action, dict) and action.get("kind") == "api" and isinstance(action.get("api"), str):
             api_ids.append(action["api"])
     return api_ids
 
@@ -203,7 +212,7 @@ def verify_obligation_conservation(
             issues.append({
                 "requirement": req_id,
                 "type": "missing_control_flow",
-                "missing_apis": list(missing_apis)
+                "missing_apis": sorted(missing_apis)
             })
 
         # Extra APIs are acceptable (supporting/optional calls)
@@ -212,7 +221,7 @@ def verify_obligation_conservation(
             issues.append({
                 "requirement": req_id,
                 "type": "extra_control_flow",
-                "extra_apis": list(extra_apis),
+                "extra_apis": sorted(extra_apis),
                 "severity": "warning"
             })
 

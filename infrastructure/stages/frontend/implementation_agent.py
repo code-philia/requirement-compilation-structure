@@ -32,14 +32,19 @@ specified flow. Preserve the existing app shell, navigation and shared component
 - Trace the scenario's Given/When/Then through the route and trigger. Implement the
   relevant loading, empty, success and error states. Keep the existing selectors, routes
   and shared navigation relied on by other requirements.
+- If design_warnings are supplied, preserve usable primitives and recover incomplete
+  data bindings or triggers from the scenario steps and confirmed API contracts.
+  Inspect the listed contracts before wiring missing actions. An optional column with
+  no verified response field may be omitted. Preserve fields and actions required by the scenario.
 - Use real component and API types. Resolve mismatches at their source using a typed
   adapter, normalizer or guard where appropriate. Do not silence TypeScript errors with casts.
-- Start a repair from the reported failure. For build failures, analyze_build_errors gives
-  TypeScript diagnostics. For a shared name or export mismatch, search for that name, then
-  update the affected call sites together. Recheck after the edit. If a check repeats the same
-  failure, verify the source or assumption that led to the fix before making another edit.
-- Submit the implemented requirement with finish_implementation. The host runs build and
-  any supplied E2E checks. If the host returns a failure, use that evidence to repair the app.
+- End the turn by calling finish_implementation as soon as the current batch of edits is
+  ready. Skip a final review, repeated reads, and self-initiated builds or test runs. The
+  host builds the app and runs the supplied E2E checks after submission.
+- In a repair batch, address the host's reported failure and submit the edits immediately
+  for the next check. For a shared name or export mismatch, update the affected call sites
+  together. Use analyze_build_errors only if the host's build feedback lacks the diagnostic
+  needed for the fix.
 """ + IMPLEMENTATION_WORKFLOW
 
 
@@ -49,7 +54,7 @@ class FrontendImplementationAgent(BaseAgent):
     def __init__(self, requirement_id: str, ui_elements: dict, triggers: dict,
                  pages: dict, output_dir: Path, arc_dir: Path = None,
                  requirement: dict = None, *, max_turns: int = 50, scenario_steps=None,
-                 api_contracts=None, **options):
+                 api_contracts=None, design_warnings=None, **options):
         """Initialize frontend implementation agent.
 
         Args:
@@ -73,6 +78,7 @@ class FrontendImplementationAgent(BaseAgent):
         self.requirement = requirement or {}
         self.scenario_steps = scenario_steps or []
         self.api_contracts = api_contracts or {}
+        self.design_warnings = design_warnings or []
         self.max_turns = max_turns
 
         self.frontend_dir = output_dir / "frontend"
@@ -80,6 +86,7 @@ class FrontendImplementationAgent(BaseAgent):
 
         self.implementation_complete = False
         self.code_files = {}
+        self.file_tools = None
         self.tool_adapter = None
         self.error_analyzer = TypeScriptErrorAnalyzer(self.frontend_dir)
 
@@ -143,6 +150,8 @@ class FrontendImplementationAgent(BaseAgent):
                     prompt["_images"] = attachments
                     prompt["ui_reference_note"] = "Use the matching UI references for layout, hierarchy and visible states."
 
+        if self.design_warnings:
+            prompt["design_warnings"] = self.design_warnings
         if task:
             prompt["repair_feedback"] = task
         return prompt
@@ -150,7 +159,7 @@ class FrontendImplementationAgent(BaseAgent):
     def build_tools(self) -> list:
         """Build tools including global analysis tools."""
         # File tools
-        file_tools = FileTools(
+        self.file_tools = FileTools(
             output=self.output_dir,
             scope=['frontend'],
             requirements=[self.requirement_id],
@@ -159,7 +168,7 @@ class FrontendImplementationAgent(BaseAgent):
         )
 
         from infrastructure.shared.tools import create_file_tools_for_agent
-        self.tool_adapter = create_file_tools_for_agent(file_tools)
+        self.tool_adapter = create_file_tools_for_agent(self.file_tools)
 
         # Enhanced error analysis tool
         def analyze_build_errors_handler():
@@ -327,7 +336,7 @@ class FrontendImplementationAgent(BaseAgent):
 
         finish_tool = AgentTool(
             name="finish_implementation",
-            description="Submit the frontend changes for the host build and supplied E2E checks. Include a brief account of what was wired.",
+            description="End the current batch and hand its edits to the host for build and E2E checks.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -383,17 +392,24 @@ class FrontendImplementationAgent(BaseAgent):
         self.code_files = {}
 
         try:
+            status = "EXHAUSTED"
+            error_message = f"Reached maximum turns ({max_turns})"
             self.start(task)
             for _ in range(max_turns):
                 message = self.step()
                 if not message.tool_calls:
-                    return {"status": "INCOMPLETE", "error": "Agent stopped before finish_implementation"}
+                    status = "INCOMPLETE"
+                    error_message = "Agent stopped before finish_implementation"
+                    break
                 self.execute_tools(message)
                 if self.implementation_complete:
                     return {"status": "COMPLETE", "code_files": self.code_files, "fix_attempts": self.fix_attempts}
+            changed = {path: self.file_tools.path(path).read_text(encoding="utf-8")
+                       for path in sorted(self.file_tools.changed_paths)}
             return {
-                "status": "EXHAUSTED",
-                "error": f"Reached maximum turns ({max_turns})",
+                "status": status,
+                "error": error_message,
+                "code_files": changed,
                 "fix_attempts": self.fix_attempts
             }
 

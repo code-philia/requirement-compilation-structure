@@ -198,7 +198,7 @@ class TextModel:
                 **reasoning_arguments(self.name, mode),
             )
         except OpenAIError as error:
-            raise RuntimeError(f"Text model request failed: {error}") from error
+            raise ModelRequestError(error) from error
         if response.choices and response.choices[0].finish_reason == "length":
             raise self._truncation_error()
         if response.choices and getattr(response.choices[0].message, "refusal", None):

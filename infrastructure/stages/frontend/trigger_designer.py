@@ -8,10 +8,14 @@ import json
 
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
+    is_id_list,
+    validate_trigger,
     validate_trigger_framework,
-    extract_control_flow_obligations
+    extract_control_flow_obligations,
+    verify_obligation_conservation,
 )
-from infrastructure.shared.models.text import TextModel
+from infrastructure.shared.models.streaming import IncompleteModelStreamError
+from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
 
 
@@ -19,8 +23,6 @@ from infrastructure.utils.files import save_json
 TRIGGER_DESIGN_PROMPT_BASE = """# Task: Trigger Primitive Design
 
 You are designing trigger primitives for a web application. Triggers describe how user interactions (clicks, form submissions, etc.) trigger actions (API calls, UI updates).
-
-{retry_feedback}
 
 ## Key Concepts
 
@@ -63,8 +65,9 @@ You are designing trigger primitives for a web application. Triggers describe ho
    - Description covers: what gets updated and why
 
 3. **Navigation action** (`kind: "navigation"`):
-   - Navigate to another page
-   - Description covers: destination and parameters
+   - Set `page` to a page ID from Available Pages, or `ui` to an existing UI element ID.
+   - A URL in `description` is explanatory and does not set the destination.
+   - Example: `{{"kind":"navigation","page":"PAGE-DESTINATION","description":"Open the selected section"}}`.
 
 ## Current Requirement
 
@@ -79,6 +82,10 @@ You are designing trigger primitives for a web application. Triggers describe ho
 
 {ui_elements}
 
+## Available Pages
+
+{pages}
+
 ## Available Backend APIs
 
 {backend_apis}
@@ -91,13 +98,18 @@ This requirement MUST call ALL of these backend APIs through triggers:
 **You MUST ensure that your triggers' actions collectively call every API in the list above.**
 Missing any required API will cause validation failure.
 
-## Existing Triggers (for reference/reuse)
+## Existing Triggers (read-only)
 
 {existing_triggers}
 
+Reuse an existing trigger by listing its ID in requirement_triggers and relevant step_triggers.
+Do not redeclare it. New trigger definitions must use fresh IDs and be listed in requirement_triggers.
+Retain the existing action order and API calls when a scenario depends on a shared trigger.
+
 ## Output Format (JSON)
 
-Return a JSON object with these EXACT keys:
+If the request includes repair feedback, fix those errors in a complete replacement proposal.
+Return a JSON object with these exact keys:
 
 ```json
 {{
@@ -131,7 +143,8 @@ Return a JSON object with these EXACT keys:
 2. **API validation**: Every API action's `api` field MUST be in the available backend APIs
 3. **Variable validation**: Variables in `read` should exist in UI element data (or parent elements)
 4. **Control-flow obligation**: ALL required APIs MUST be called by at least one trigger's action
-5. **Step mapping**: Every scenario step MUST be mapped in `step_triggers` (use [] if no triggers)
+5. **Step mapping**: Map each supplied scenario step ID in `step_triggers`. Use [] only when
+   that step has no trigger. A step can reference only triggers in `requirement_triggers`.
 6. **Action order**: Actions execute in array order; order matters for correctness
 
 ## Common Patterns
@@ -193,346 +206,208 @@ class TriggerDesigner:
         }
 
     def design(self, arc_dir):
-        """Design triggers for all requirements."""
+        """Publish validated proposals or usable trigger definitions after retries."""
+        failures = []
         if self.console:
             self.console.show("Trigger Designer | Designing interaction triggers",
-                            f"Processing {len(self.tree.leaves)} leaf requirements")
+                              f"Processing {len(self.tree.leaves)} leaf requirements")
 
-        for idx, rid in enumerate(self.tree.leaves, 1):
+        for index, rid in enumerate(self.tree.leaves, 1):
             requirement = self.tree.requirements[rid]
-
             if self.console:
-                self.console.show(f"Trigger Designer | {idx}/{len(self.tree.leaves)} | {rid}",
-                                f"Analyzing: {requirement['name']}")
+                self.console.show(f"Trigger Designer | {index}/{len(self.tree.leaves)} | {rid}", requirement["name"])
 
-            ui_element_ids = self.ui_primitives.get("requirements", {}).get(rid, [])
-
-            if not ui_element_ids:
-                if self.console:
-                    self.console.show(f"Trigger Designer | SKIP | {rid}",
-                                    "No UI elements for this requirement")
-                self.trigger_framework["requirements"][rid] = []
-                for step in self.tree.own_steps.get(rid, []):
-                    self.trigger_framework["steps"][step] = []
+            element_ids = self.ui_primitives.get("requirements", {}).get(rid, [])
+            if not element_ids:
+                required_apis = self.backend.get("requirements", {}).get(rid, [])
+                if required_apis:
+                    failures.append({"type": "missing_ui_elements", "requirement_id": rid,
+                                     "error": f"No UI elements can provide triggers for required APIs: {required_apis}"})
+                else:
+                    self.trigger_framework["requirements"][rid] = []
+                    self.trigger_framework["steps"].update({sid: [] for sid in self.tree.own_steps[rid]})
                 continue
 
-            # Design with retry on validation failure
-            trigger_proposal = self._design_with_retry(requirement, ui_element_ids, rid)
+            candidate, errors = self._design_with_retry(rid, requirement, element_ids)
+            if errors:
+                failures.append({"type": "trigger_proposal_rejected" if candidate is None else "trigger_proposal_fallback",
+                                 "requirement_id": rid,
+                                 "error": "No valid trigger proposal was accepted" if candidate is None else
+                                          "Retained usable triggers after exhausting retries",
+                                 "diagnostics": errors})
+            if candidate is None:
+                continue
+            self.trigger_framework = candidate
 
-            self._merge_proposal(trigger_proposal, rid)
-
-            if arc_dir and idx % 10 == 0:
+            if arc_dir and index % 10 == 0:
                 save_json(arc_dir / "trigger_framework_intermediate.json", self.trigger_framework)
 
-        validation = validate_trigger_framework(
-            self.trigger_framework,
-            self.ui_primitives,
-            self.backend
-        )
-
-        if self.console:
-            self.console.show("Trigger Designer | Complete",
-                            f"Designed {validation['stats']['triggers']} triggers")
-            if not validation["valid"]:
-                self.console.show("Trigger Designer | Validation Errors",
-                                json.dumps(validation["errors"][:5], indent=2))
-
+        validation = validate_trigger_framework(self.trigger_framework, self.ui_primitives, self.backend)
+        validation["errors"].extend(failures)
+        validation["valid"] = not validation["errors"]
         self.trigger_framework["validation"] = validation
+        if self.console:
+            self.console.show("Trigger Designer | Accepted" if validation["valid"] else "Trigger Designer | Issues",
+                              f"{validation['stats']['triggers']} validated triggers, {len(validation['errors'])} errors")
         return self.trigger_framework
 
-    def _design_with_retry(self, requirement, ui_element_ids, rid, max_retries=3):
-        """Design triggers with automatic retry on validation failure."""
-
-        ui_elements = {eid: self.ui_primitives["elements"][eid]
-                      for eid in ui_element_ids
-                      if eid in self.ui_primitives.get("elements", {})}
-        backend_apis = self._get_backend_apis(rid)
-        required_apis = list(backend_apis.keys())
-        existing_triggers = self._get_existing_triggers(rid)
-
-        scenarios_text = self._format_scenarios(requirement)
-
-        feedback = None
-        for attempt in range(max_retries):
-            try:
-                # Build prompt with feedback if retrying
-                prompt = self._build_prompt(
-                    rid, requirement, scenarios_text, ui_elements,
-                    backend_apis, required_apis, existing_triggers, feedback
-                )
-
-                # Call LLM
-                response = self.model.generate_json(prompt, {})
-                response_text = json.dumps(response) if isinstance(response, dict) else response
-                proposal = response if isinstance(response, dict) else json.loads(response_text)
-
-                # Step 1: Validate structure
-                self._validate_structure(proposal, requirement)
-
-                # Step 2: Validate triggers
-                validation_errors = self._validate_triggers(proposal, ui_elements, backend_apis)
-
-                # Step 3: Verify obligations
-                obligation_errors = self._verify_obligations(proposal, required_apis, ui_elements)
-
-                all_errors = validation_errors + obligation_errors
-
-                if not all_errors:
-                    # Success!
-                    if self.console and attempt > 0:
-                        self.console.show(f"Trigger Designer | SUCCESS | {rid}",
-                                        f"Valid triggers on attempt {attempt + 1}")
-                    return proposal
-
-                # Has errors, retry with feedback
-                feedback = self._format_feedback(all_errors, attempt + 1)
-
-                if self.console:
-                    self.console.show(f"Trigger Designer | RETRY | {rid}",
-                                    f"Attempt {attempt + 1}/{max_retries}: {len(all_errors)} errors")
-
-            except json.JSONDecodeError as e:
-                feedback = {
-                    "error_type": "JSON parsing failed",
-                    "message": f"Output must be valid JSON. Error: {str(e)}",
-                    "attempt": attempt + 1
-                }
-                if self.console:
-                    self.console.show(f"Trigger Designer | RETRY | {rid}",
-                                    f"Attempt {attempt + 1}/{max_retries}: JSON parse error")
-
-            except Exception as e:
-                feedback = {
-                    "error_type": "Unexpected error",
-                    "message": str(e),
-                    "attempt": attempt + 1
-                }
-                if self.console:
-                    self.console.show(f"Trigger Designer | RETRY | {rid}",
-                                    f"Attempt {attempt + 1}/{max_retries}: {str(e)[:100]}")
-
-        # All retries failed
-        if self.console:
-            self.console.show(f"Trigger Designer | FAILED | {rid}",
-                            f"Could not generate valid triggers after {max_retries} attempts")
-
-        return self._empty_proposal(requirement, rid)
-
-    def _build_prompt(self, rid, requirement, scenarios_text, ui_elements,
-                     backend_apis, required_apis, existing_triggers, feedback):
-        """Build prompt with optional feedback for retry."""
-
-        retry_feedback = ""
-        if feedback:
-            retry_feedback = f"""
-## ⚠️ PREVIOUS ATTEMPT FAILED (Attempt {feedback.get('attempt', 0)})
-
-**Error Type**: {feedback.get('error_type', 'Validation failed')}
-
-**Issues Found**:
-{feedback.get('message', 'Please fix the issues below')}
-
-**What to fix**:
-{feedback.get('fix_instructions', 'Follow the validation rules strictly')}
-
----
-"""
-
-        # Format requirement description
-        description = requirement.get("description", "")
-        if isinstance(description, dict):
-            requirement_description = description.get("text", "")
-        else:
-            requirement_description = str(description) if description else ""
-
-        return TRIGGER_DESIGN_PROMPT_BASE.format(
-            retry_feedback=retry_feedback,
+    def _design_with_retry(self, rid, requirement, element_ids, max_retries=3):
+        all_elements = self.ui_primitives["elements"]
+        ui_elements = {eid: all_elements[eid] for eid in element_ids if eid in all_elements}
+        pages = {pid: {"route": page.get("route"), "root": page.get("root"), "name": page.get("name")}
+                 for pid, page in self.ui_primitives.get("pages", {}).items()}
+        required_apis = self.backend.get("requirements", {}).get(rid, [])
+        backend_apis = {aid: self.backend["apis"][aid] for aid in required_apis if aid in self.backend["apis"]}
+        existing = self._get_existing_triggers(rid, ui_elements)
+        prompt = TRIGGER_DESIGN_PROMPT_BASE.format(
             requirement_id=rid,
             requirement_name=requirement["name"],
-            requirement_description=requirement_description,
-            scenarios=scenarios_text,
+            requirement_description=requirement["description"],
+            scenarios=self.tree.concatenated_steps(rid),
             ui_elements=json.dumps(ui_elements, ensure_ascii=False, indent=2),
+            pages=json.dumps(pages, ensure_ascii=False, indent=2),
             backend_apis=json.dumps(backend_apis, ensure_ascii=False, indent=2),
-            required_apis=json.dumps(required_apis, ensure_ascii=False, indent=2),
-            existing_triggers=json.dumps(existing_triggers, ensure_ascii=False, indent=2)
+            required_apis=json.dumps(required_apis, ensure_ascii=False),
+            existing_triggers=json.dumps(existing, ensure_ascii=False, indent=2),
         )
-
-    def _validate_structure(self, proposal, requirement):
-        """Validate proposal structure."""
-        required_keys = ["triggers", "requirement_triggers", "step_triggers"]
-        for key in required_keys:
-            if key not in proposal:
-                raise ValueError(f"Missing required key: {key}")
-
-        for trigger_id, trigger in proposal["triggers"].items():
-            required_fields = ["id", "source", "event", "read", "action", "write"]
-            for field in required_fields:
-                if field not in trigger:
-                    raise ValueError(f"Trigger {trigger_id} missing field: {field}")
-
-    def _validate_triggers(self, proposal, ui_elements, backend_apis):
-        """Validate triggers against UI elements and backend APIs."""
+        feedback = {}
         errors = []
+        fallback = None
+        fallback_errors = []
+        for attempt in range(1, max_retries + 1):
+            proposal = None
+            try:
+                proposal = self.model.generate_json(prompt, feedback)
+                candidate = self._candidate(rid, proposal, ui_elements, backend_apis, existing)
+                validation = validate_trigger_framework(candidate, self.ui_primitives, self.backend)
+                verification = verify_obligation_conservation(candidate, self.ui_primitives, self.backend, self.requirements)
+                errors = [*validation["errors"], *[issue for issue in verification["issues"]
+                                                  if issue["requirement"] == rid and issue.get("severity") != "warning"]]
+                if not errors:
+                    return candidate, []
+            except ModelRequestError as error:
+                if not error.retryable:
+                    raise
+                errors = [{"type": "model_request", "error": str(error)}]
+            except (ValueError, IncompleteModelStreamError) as error:
+                errors = [{"type": "invalid_proposal", "error": str(error)}]
 
-        for trigger_id, trigger in proposal["triggers"].items():
-            # Validate source
-            source = trigger.get("source")
-            if source not in ui_elements:
-                errors.append({
-                    "trigger": trigger_id,
-                    "field": "source",
-                    "value": source,
-                    "error": f"Source UI element '{source}' does not exist in provided UI elements"
-                })
+            if isinstance(proposal, dict) and isinstance(proposal.get("triggers"), dict):
+                usable = self._fallback_candidate(rid, proposal, ui_elements, backend_apis, existing)
+                if fallback is None or usable["requirements"][rid]:
+                    fallback = usable
+                    fallback_errors = errors
+            feedback = {"repair": {"attempt": attempt, "errors": errors,
+                                    "instruction": "Return a complete proposal addressing these errors. "
+                                                   "Existing triggers can only be reused by ID."}}
+            if proposal is not None and len(json.dumps(proposal, ensure_ascii=False)) <= 24000:
+                feedback["repair"]["rejected_proposal"] = proposal
+            if self.console:
+                status = "RETRY" if attempt < max_retries else "FAILED"
+                self.console.show(f"Trigger Designer | {status} | {rid}",
+                                  f"Attempt {attempt}/{max_retries} rejected. "
+                                  + json.dumps(errors, ensure_ascii=False))
+        if fallback is None:
+            return None, errors
+        if fallback_errors != errors:
+            fallback_errors = [*fallback_errors, *errors]
+        return fallback, fallback_errors
 
-            # Validate actions
-            for idx, action in enumerate(trigger.get("action", [])):
-                if action.get("kind") == "api":
-                    api_id = action.get("api")
-                    if not api_id:
-                        errors.append({
-                            "trigger": trigger_id,
-                            "action_index": idx,
-                            "error": "API action missing 'api' field"
-                        })
-                    elif api_id not in backend_apis:
-                        errors.append({
-                            "trigger": trigger_id,
-                            "action_index": idx,
-                            "api": api_id,
-                            "error": f"API '{api_id}' not in available backend APIs"
-                        })
+    def _fallback_candidate(self, rid, proposal, ui_elements, backend_apis, existing):
+        """Keep individually valid new triggers and reuse accepted definitions by ID."""
+        accepted = self.trigger_framework
+        definitions = {}
+        for tid, trigger in proposal["triggers"].items():
+            if tid in accepted["triggers"] or not isinstance(trigger, dict) or trigger.get("id") != tid:
+                continue
+            try:
+                validate_trigger(trigger, self.ui_primitives["elements"], backend_apis,
+                                 self.ui_primitives.get("pages", {}))
+            except ValueError:
+                continue
+            if trigger["source"] in ui_elements:
+                definitions[tid] = trigger
 
-                elif action.get("kind") == "ui":
-                    ui_id = action.get("ui")
-                    if not ui_id:
-                        errors.append({
-                            "trigger": trigger_id,
-                            "action_index": idx,
-                            "error": "UI action missing 'ui' field"
-                        })
-                    elif ui_id not in ui_elements:
-                        errors.append({
-                            "trigger": trigger_id,
-                            "action_index": idx,
-                            "ui": ui_id,
-                            "error": f"UI element '{ui_id}' not found"
-                        })
+        links = proposal.get("requirement_triggers", [])
+        available = definitions.keys() | existing.keys()
+        linked = [tid for tid in links if isinstance(tid, str) and tid in available] if isinstance(links, list) else []
+        linked.extend(tid for tid in definitions if tid not in linked)
+        steps = proposal.get("step_triggers")
+        steps = steps if isinstance(steps, dict) else {}
+        step_map = {}
+        for sid in self.tree.own_steps[rid]:
+            refs = steps.get(sid, [])
+            step_map[sid] = [tid for tid in refs if isinstance(tid, str) and tid in linked] if isinstance(refs, list) else []
+        return self._candidate(rid, {"triggers": definitions, "requirement_triggers": linked,
+                                     "step_triggers": step_map}, ui_elements, backend_apis, existing)
 
-        return errors
-
-    def _verify_obligations(self, proposal, required_apis, ui_elements):
-        """Verify control-flow obligations."""
+    def _candidate(self, rid, proposal, ui_elements, backend_apis, existing):
+        """Build a candidate without modifying any accepted trigger or association."""
+        if not isinstance(proposal, dict) or set(proposal) != {"triggers", "requirement_triggers", "step_triggers"}:
+            raise ValueError("Return exactly triggers, requirement_triggers and step_triggers in a JSON object")
+        proposed = proposal["triggers"]
+        trigger_ids = proposal["requirement_triggers"]
+        step_map = proposal["step_triggers"]
+        if not isinstance(proposed, dict) or not is_id_list(trigger_ids) or not isinstance(step_map, dict):
+            raise ValueError("triggers and step_triggers must be objects; requirement_triggers must be an array of IDs")
         errors = []
+        step_ids = set(self.tree.own_steps[rid])
+        missing_steps, unknown_steps = step_ids - step_map.keys(), step_map.keys() - step_ids
+        if missing_steps or unknown_steps:
+            errors.append(f"Step mapping for {rid}: missing {sorted(missing_steps)}, unknown {sorted(unknown_steps)}")
 
-        # Collect all API calls from triggers
-        called_apis = set()
-        for trigger in proposal["triggers"].values():
-            for action in trigger.get("action", []):
-                if action.get("kind") == "api":
-                    called_apis.add(action["api"])
+        accepted = self.trigger_framework
+        triggers = dict(accepted["triggers"])
+        new_ids = proposed.keys() - triggers.keys()
+        for trigger_id, trigger in proposed.items():
+            if isinstance(trigger, dict) and trigger.get("id") != trigger_id:
+                errors.append(f"Trigger {trigger_id} must have a matching id field")
+                continue
+            if trigger_id in triggers:
+                old = triggers[trigger_id]
+                metadata = {"created_by", "control_flow_obligations"}
+                if trigger_id in existing and isinstance(trigger, dict) and (
+                    {key: value for key, value in trigger.items() if key not in metadata}
+                    == {key: value for key, value in old.items() if key not in metadata}
+                ):
+                    continue
+                errors.append(f"Trigger {trigger_id} already belongs to {old['created_by']}; "
+                              "reference the accepted trigger by ID or use a fresh ID")
+                continue
+            try:
+                validate_trigger(trigger, self.ui_primitives["elements"], backend_apis,
+                                 self.ui_primitives.get("pages", {}))
+            except ValueError as error:
+                errors.append(f"{trigger_id}: {error}")
+                continue
+            if trigger["source"] not in ui_elements:
+                errors.append(f"Trigger {trigger_id} source {trigger['source']} is outside requirement {rid}")
+                continue
+            triggers[trigger_id] = {**trigger, "created_by": rid,
+                                    "control_flow_obligations": extract_control_flow_obligations(trigger)}
 
-        # Check if all required APIs are called
-        required_set = set(required_apis)
-        missing_apis = required_set - called_apis
+        linked = set(trigger_ids)
+        unavailable = linked - (new_ids | existing.keys())
+        unlinked = new_ids - linked
+        if unavailable or unlinked:
+            errors.append(f"Trigger links for {rid}: unavailable IDs {sorted(unavailable)}, "
+                          f"new triggers missing from requirement_triggers {sorted(unlinked)}")
+        for sid, ids in step_map.items():
+            if not is_id_list(ids):
+                errors.append(f"Step {sid} must map to an array of trigger IDs")
+            elif unknown := set(ids) - linked:
+                errors.append(f"Step {sid} references IDs outside requirement_triggers: {sorted(unknown)}")
 
-        if missing_apis:
-            errors.append({
-                "type": "missing_control_flow_obligations",
-                "missing_apis": list(missing_apis),
-                "error": f"These required APIs are not called by any trigger: {list(missing_apis)}"
-            })
+        if errors:
+            raise ValueError("\n".join(errors))
 
-        return errors
+        return {"triggers": triggers,
+                "requirements": {**accepted["requirements"], rid: list(dict.fromkeys(trigger_ids))},
+                "steps": {**accepted["steps"], **step_map}}
 
-    def _format_feedback(self, errors, attempt):
-        """Format errors into feedback for LLM."""
-        messages = []
-        fix_instructions = []
-
-        for error in errors:
-            if "trigger" in error:
-                trigger_id = error["trigger"]
-                if "source" in error:
-                    messages.append(f"- Trigger '{trigger_id}': Invalid source '{error['value']}' - must be a valid UI element ID from provided elements")
-                    fix_instructions.append(f"Change trigger '{trigger_id}' source to a valid UI element ID")
-                elif "api" in error:
-                    messages.append(f"- Trigger '{trigger_id}' action {error.get('action_index', '?')}: API '{error['api']}' not found")
-                    fix_instructions.append(f"Use only APIs from the 'Available Backend APIs' section")
-                else:
-                    messages.append(f"- Trigger '{trigger_id}': {error.get('error', 'Unknown error')}")
-            elif error.get("type") == "missing_control_flow_obligations":
-                missing = error["missing_apis"]
-                messages.append(f"- CRITICAL: Missing required API calls: {missing}")
-                fix_instructions.append(f"ADD triggers that call these APIs: {missing}")
-                fix_instructions.append(f"These APIs MUST be called - this is a control-flow obligation")
-            else:
-                messages.append(f"- {error.get('error', str(error))}")
-
-        return {
-            "error_type": "Validation errors",
-            "message": "\n".join(messages),
-            "fix_instructions": "\n".join(fix_instructions),
-            "attempt": attempt
-        }
-
-    def _format_scenarios(self, requirement):
-        """Format scenarios for prompt."""
-        text = ""
-        for scenario in requirement.get("scenarios", []):
-            text += f"\n**Scenario**: {scenario.get('name', scenario.get('id', ''))}\n"
-            for step in scenario.get("steps", []):
-                text += f"  - Given: {step.get('Given', '')}\n"
-                text += f"  - When: {step.get('When', '')}\n"
-                text += f"  - Then: {step.get('Then', '')}\n"
-                text += f"  - Step ID: {step.get('id', 'unknown')}\n"
-        return text
-
-    def _empty_proposal(self, requirement, rid):
-        """Return empty proposal."""
-        step_triggers = {}
-        for scenario in requirement.get("scenarios", []):
-            for step in scenario.get("steps", []):
-                step_triggers[step.get("id", "unknown")] = []
-        return {
-            "triggers": {},
-            "requirement_triggers": [],
-            "step_triggers": step_triggers
-        }
-
-    def _merge_proposal(self, proposal, rid):
-        """Merge proposal into framework."""
-        for trigger_id, trigger in proposal.get("triggers", {}).items():
-            if trigger_id not in self.trigger_framework["triggers"]:
-                self.trigger_framework["triggers"][trigger_id] = {
-                    **trigger,
-                    "created_by": rid,
-                    "control_flow_obligations": extract_control_flow_obligations(trigger)
-                }
-                if self.console:
-                    self.console.show(f"Trigger Designer | New Trigger | {trigger_id}",
-                                    f"Source: {trigger['source']}, Event: {trigger['event']}")
-            else:
-                self.trigger_framework["triggers"][trigger_id].update(trigger)
-
-        self.trigger_framework["requirements"][rid] = proposal.get("requirement_triggers", [])
-        self.trigger_framework["steps"].update(proposal.get("step_triggers", {}))
-
-    def _get_backend_apis(self, rid):
-        """Get backend APIs for requirement."""
-        api_dict = {}
-        if rid in self.backend.get("requirements", {}):
-            for api_id in self.backend["requirements"][rid]:
-                if api_id in self.backend["apis"]:
-                    api_dict[api_id] = self.backend["apis"][api_id]
-        return api_dict
-
-    def _get_existing_triggers(self, rid):
-        """Get triggers from dependencies."""
-        existing = {}
-        for dep_rid in self.tree.leaf_dependencies.get(rid, []):
-            if dep_rid in self.trigger_framework["requirements"]:
-                for trigger_id in self.trigger_framework["requirements"][dep_rid]:
-                    if trigger_id in self.trigger_framework["triggers"]:
-                        existing[trigger_id] = self.trigger_framework["triggers"][trigger_id]
-        return existing
+    def _get_existing_triggers(self, rid, ui_elements):
+        """Make dependency triggers and triggers on shared UI elements available for reuse."""
+        dependency_ids = {tid for dep in self.tree.leaf_dependencies[rid]
+                          for tid in self.trigger_framework["requirements"].get(dep, [])}
+        return {tid: trigger for tid, trigger in self.trigger_framework["triggers"].items()
+                if tid in dependency_ids or trigger["source"] in ui_elements}

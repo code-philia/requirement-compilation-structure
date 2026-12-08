@@ -19,11 +19,17 @@ from infrastructure.utils.presentation.console import DemoConsole
 STAGE = 'implement_frontend'
 
 
-def verify_frontend_build(frontend_dir: Path, console: DemoConsole) -> dict:
-    """Verify frontend build independently of test manager.
+def _has_submission(result: dict) -> bool:
+    return result["status"] == "COMPLETE" or (
+        result["status"] in {"INCOMPLETE", "EXHAUSTED"} and bool(result.get("code_files"))
+    )
+
+
+def verify_frontend_build(project_dir: Path, console: DemoConsole) -> dict:
+    """Verify the build from the frontend directory or the workspace root.
 
     Args:
-        frontend_dir: Frontend directory path
+        project_dir: Directory containing the build script
         console: Console for logging
 
     Returns:
@@ -32,7 +38,7 @@ def verify_frontend_build(frontend_dir: Path, console: DemoConsole) -> dict:
     try:
         result = subprocess.run(
             ['npm', 'run', 'build'],
-            cwd=frontend_dir,
+            cwd=project_dir,
             capture_output=True,
             text=True,
             timeout=180  # 3 minutes timeout
@@ -41,10 +47,8 @@ def verify_frontend_build(frontend_dir: Path, console: DemoConsole) -> dict:
         if result.returncode == 0:
             return {"status": "PASSED"}
         else:
-            # Extract meaningful error from stderr
-            stderr = result.stderr
-            # Get last 500 chars which usually contain the actual error
-            error_msg = stderr[-500:] if len(stderr) > 500 else stderr
+            error_msg = "\n".join(output.strip()[-2000:]
+                                  for output in (result.stdout, result.stderr) if output.strip())
             return {
                 "status": "FAILED",
                 "error": "Build compilation failed",
@@ -228,7 +232,20 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         }
 
     tree = RequirementTree(requirements)
+    design = read_artifact(arc_dir, "frontend_design.json") if (arc_dir / "frontend_design.json").is_file() else {}
+    design_has_warnings = design.get("status") == "READY_WITH_WARNINGS"
+    design_warnings = {}
+    if design_has_warnings:
+        for issue in [
+            *ui_primitives.get("obligation_verification", {}).get("issues", []),
+            *trigger_primitives.get("validation", {}).get("errors", []),
+            *design.get("trigger_verification", {}).get("issues", []),
+        ]:
+            rid = issue.get("requirement") or issue.get("requirement_id")
+            if rid:
+                design_warnings.setdefault(rid, []).append(issue)
     api_contracts = {}
+    apis_by_requirement = {}
     if (arc_dir / "backend_design.json").is_file():
         backend = read_artifact(arc_dir, "backend_design.json")
         for owner, design in backend.get("requirements", {}).items():
@@ -236,6 +253,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 continue
             for primitive in design.get("primitives", []):
                 if primitive.get("type") == "api" and primitive.get("id"):
+                    apis_by_requirement.setdefault(owner, set()).add(primitive["id"])
                     api_contracts.setdefault(primitive["id"], []).append({
                         "requirement_id": owner, "primitive": primitive,
                     })
@@ -354,7 +372,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         
         # Get UI elements for this requirement
         element_ids = ui_primitives.get("requirements", {}).get(rid, [])
-        if not element_ids:
+        warnings = design_warnings.get(rid, [])
+        if not element_ids and not warnings:
             paths = test_manager.test_catalog.bindings[rid]
             entry["status"] = "TESTS_NOT_RUN" if paths else "SKIPPED"
             entry["error"] = "No UI elements for this requirement"
@@ -384,6 +403,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                    if action.get("kind") == "api" and action.get("api")}
         api_ids.update(api_id for trigger in triggers.values()
                        for api_id in trigger.get("control_flow_obligations", []))
+        if warnings:
+            api_ids.update(apis_by_requirement.get(rid, set()))
         scenario_steps = [{**tree.steps[sid], "triggers": trigger_primitives.get("steps", {}).get(sid, [])}
                           for sid in tree.own_steps[rid]]
         
@@ -397,6 +418,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     if page.get("root") == eid:
                         pages[page_id] = page
                         break
+        if warnings and not pages:
+            pages = ui_primitives.get("pages", {})
         
         entry["ui_elements"] = len(ui_elements)
         entry["triggers"] = len(triggers)
@@ -414,6 +437,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 requirement=requirement,
                 scenario_steps=scenario_steps,
                 api_contracts={api_id: api_contracts.get(api_id, []) for api_id in sorted(api_ids)},
+                design_warnings=warnings,
                 max_turns=max_turns
             )
 
@@ -424,7 +448,11 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             entry["status"] = result["status"]
             entry["files_created"] = len(result.get("code_files", {}))
 
-            if result["status"] == "COMPLETE":
+            if _has_submission(result):
+                if result["status"] != "COMPLETE":
+                    entry["agent_handoff"] = {"status": result["status"], "reason": result["error"]}
+                    console.show(f'Frontend Implementation | {rid} - Validating retained edits',
+                                 result["error"])
                 # Verify build with iteration (up to max_test_iterations)
                 build_iteration = 0
                 max_build_iterations = max_test_iterations  # Use same iteration limit
@@ -473,7 +501,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         # Re-run agent with build feedback
                         try:
                             fix_result = agent.run(build_feedback, console=console, max_turns=max_turns // 2)
-                            if fix_result["status"] != "COMPLETE":
+                            if not _has_submission(fix_result):
                                 console.show(f'Frontend Implementation | {rid} - Fix attempt failed',
                                             fix_result.get("error", "Agent could not fix the build errors"))
                                 break
@@ -509,7 +537,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                             "feedback": test_manager.get_test_feedback(test_result),
                             "instruction": "Fix the implementation for the reported E2E failures.",
                         }, console=console, max_turns=max_turns // 2)
-                        if fix_result["status"] != "COMPLETE":
+                        if not _has_submission(fix_result):
                             break
                         entry["build"] = verify_frontend_build(output_dir / "frontend", console)
                         if entry["build"]["status"] == "FAILED":
@@ -520,7 +548,11 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
 
                     entry["test_iterations"] = test_iteration
                     status = test_result["status"]
-                    if status in ("PASSED", "NO_TESTS"):
+                    if status == "NO_TESTS" and "agent_handoff" in entry:
+                        entry["status"] = result["status"]
+                        entry["error"] = "Retained edits built successfully; no bound E2E confirms the unfinished submission."
+                        report["summary"]["failed"] += 1
+                    elif status in ("PASSED", "NO_TESTS"):
                         report["summary"]["completed"] += 1
                     else:
                         if entry["status"] != "BUILD_FAILED":
@@ -580,8 +612,18 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 report["summary"]["completed"] -= 1
                 report["summary"]["failed"] += 1
 
-    # Final summary
-    report["status"] = "COMPLETE" if report["summary"]["failed"] == 0 else "COMPLETED_WITH_FAILURES"
+    workspace_build_failed = False
+    if design_has_warnings:
+        build = verify_frontend_build(output_dir, console)
+        report["verification"] = {"workspace_build": build}
+        workspace_build_failed = build["status"] != "PASSED"
+        console.show("Frontend Implementation | Workspace build",
+                     build.get("stderr") or build.get("error") or "Frontend and backend built successfully")
+
+    if report["summary"]["failed"] or workspace_build_failed:
+        report["status"] = "COMPLETED_WITH_FAILURES"
+    else:
+        report["status"] = "COMPLETE"
     save_json(arc_dir / 'frontend_implementation.json', report)
     
     console.show('Frontend Implementation | Complete',

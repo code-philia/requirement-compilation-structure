@@ -79,6 +79,13 @@ You MUST infer and design the complete frontend framework, including:
 **Scenarios**:
 {scenarios}
 
+**Available API response contracts**:
+{api_responses}
+
+Use the scenario and requirements to decide which data-backed columns and controls belong
+to this page. Use API response fields to ground their data bindings. A reference image can
+guide layout and labels. Do not introduce extra persisted fields from examples or templates.
+
 {ui_reference_instructions}
 
 ## Existing UI Framework
@@ -379,17 +386,9 @@ class UIFrameworkBuilder:
     def _analyze_requirement(self, requirement, context, rid):
         """Use LLM to analyze requirement and generate UI proposal."""
 
-        # Format scenarios
-        scenarios_text = ""
-        for scenario in requirement.get("scenarios", []):
-            scenarios_text += f"\n**Scenario**: {scenario.get('name', scenario.get('id', ''))}\n"
-            for step in scenario.get("steps", []):
-                given = step.get("Given", "")
-                when = step.get("When", "")
-                then = step.get("Then", "")
-                scenarios_text += f"  - Given: {given}\n"
-                scenarios_text += f"  - When: {when}\n"
-                scenarios_text += f"  - Then: {then}\n"
+        api_responses = {aid: {"signature": api.get("signature"), "response": api.get("response")}
+                         for aid in self.backend.get("requirements", {}).get(rid, [])
+                         if (api := self.backend.get("apis", {}).get(aid)) is not None}
 
         # Format requirement description
         description = requirement.get("description", "")
@@ -435,7 +434,8 @@ The screenshots show the DESIRED UI that you should aim to create.
             requirement_id=rid,
             requirement_name=requirement["name"],
             requirement_description=requirement_description,
-            scenarios=scenarios_text,
+            scenarios=self.tree.concatenated_steps(rid),
+            api_responses=json.dumps(api_responses, ensure_ascii=False),
             ui_reference_instructions=ui_reference_instructions,
             existing_pages=json.dumps(context["existing_pages"], ensure_ascii=False, indent=2),
             relevant_pages=json.dumps(context["relevant_pages"], ensure_ascii=False, indent=2),
