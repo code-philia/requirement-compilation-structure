@@ -61,7 +61,7 @@ def query_result(files, tool, arguments, paths, execute):
     if files.discovery_no_progress >= 2:
         response['next_action'] = (
             'These queries yielded no new evidence. Reuse supplied files, test_tool_reference, '
-            'read_files and discovery_cache. State the exact missing symbol/line if essential; '
+            'earlier read_file results and discovery_cache. State the exact missing symbol/line if essential; '
             'otherwise implement now or report a concrete source/runtime blocker.')
         response['no_progress_queries'] = files.discovery_no_progress
     return response

@@ -228,6 +228,17 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         }
 
     tree = RequirementTree(requirements)
+    api_contracts = {}
+    if (arc_dir / "backend_design.json").is_file():
+        backend = read_artifact(arc_dir, "backend_design.json")
+        for owner, design in backend.get("requirements", {}).items():
+            if design.get("status") != "COMPLETE":
+                continue
+            for primitive in design.get("primitives", []):
+                if primitive.get("type") == "api" and primitive.get("id"):
+                    api_contracts.setdefault(primitive["id"], []).append({
+                        "requirement_id": owner, "primitive": primitive,
+                    })
 
     console.show('Frontend Implementation | Inputs loaded',
                 f'Requirements: {len(tree.leaves)}, '
@@ -368,6 +379,13 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         for tid in trigger_ids:
             if tid in trigger_primitives["triggers"]:
                 triggers[tid] = trigger_primitives["triggers"][tid]
+
+        api_ids = {action["api"] for trigger in triggers.values() for action in trigger.get("action", [])
+                   if action.get("kind") == "api" and action.get("api")}
+        api_ids.update(api_id for trigger in triggers.values()
+                       for api_id in trigger.get("control_flow_obligations", []))
+        scenario_steps = [{**tree.steps[sid], "triggers": trigger_primitives.get("steps", {}).get(sid, [])}
+                          for sid in tree.own_steps[rid]]
         
         # Find pages used by this requirement
         pages = {}
@@ -394,6 +412,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 output_dir=output_dir,
                 arc_dir=arc_dir,
                 requirement=requirement,
+                scenario_steps=scenario_steps,
+                api_contracts={api_id: api_contracts.get(api_id, []) for api_id in sorted(api_ids)},
                 max_turns=max_turns
             )
 

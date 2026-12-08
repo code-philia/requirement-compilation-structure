@@ -51,6 +51,12 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
     def check_types():
         return cached.run('typecheck', [])
 
+    def source_context(rid):
+        review = tree.database_designs.get(rid, {})
+        return {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
+                **{key: review[key] for key in ("obligation", "authorization", "workflow", "business_prerequisites")
+                   if key in review}}
+
     # Initialize implementation report
     report = {
         'version': 'v1_primitive_based_implementation',
@@ -121,6 +127,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             agent = BackendImplementationAgent(
                 requirement_id=rid,
                 check_types=check_types,
+                source_context=source_context(rid),
                 primitives=primitives,
                 schema=schema,
                 output_dir=output,
@@ -337,6 +344,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             fix_agent = BackendImplementationAgent(
                 requirement_id=last_rid,
                 check_types=check_types,
+                source_context=source_context(last_rid),
                 primitives=primitives,
                 schema=schema,
                 output_dir=output,

@@ -2,7 +2,8 @@
 
 import json
 from pathlib import Path
-from infrastructure.shared.agent import BaseAgent, AgentLoopExhausted
+from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
+from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
 from infrastructure.shared.tools import (
@@ -13,82 +14,35 @@ from infrastructure.shared.tools import (
 
 
 IMPLEMENTATION_PROMPT = """
-# BACKEND IMPLEMENTATION FROM API PRIMITIVES
+Implement the assigned backend primitives in the generated application. Follow their route
+signatures, request and response contracts, preconditions and postconditions. Keep database
+reads and writes aligned with each primitive's obligations and wire its declared callees.
 
-You are implementing backend APIs based on pre-designed API primitives that specify exact data-flow and control-flow obligations.
-
-## Your Task
-
-Implement backend code for the given API primitives. Each primitive specifies:
-- **signature**: HTTP method and path (e.g., "POST /api/auth/login")
-- **input/output**: Request/response schemas
-- **read/write**: Database fields that MUST be read/written (data-flow obligations)
-- **callers/callees**: Who calls this API and what it calls (control-flow obligations)
-- **precondition/postcondition**: Business rules
-
-## Implementation Workflow
-
-### Phase 1: Analyze and Design Architecture
-
-**Analyze API patterns** to identify business domains:
-- Group APIs by functionality (auth, users, projects, etc.)
-- Choose meaningful module names based on business semantics
-- **CRITICAL**: Never use requirement IDs (like `requirement-xxx`) as module names
-
-**Example**:
-```
-APIs: POST /api/auth/login, POST /api/auth/register, GET /api/users/profile
-Modules: auth/ (login, register), user-profile/ (profile operations)
-```
-
-### Phase 2: Explore Existing Structure
-
-**Use list_files** to understand current organization:
-```json
-{"glob": "backend/src/**/*", "max_depth": 2, "show_tree": true}
-```
-
-Place new modules consistently with existing patterns.
-
-### Phase 3: Implement Code
-
-**File organization** (adapt to existing structure):
-- Routes, controllers, services per module
-- Example: `backend/src/api/auth/routes.ts`
-
-**Data-Flow Obligations** (CRITICAL):
-- Read/write EXACTLY the fields specified in primitives
-- Example: `read=["user.username", "user.password_hash"]` → SELECT those exact fields
-
-**Control-Flow Obligations** (CRITICAL):
-- Call APIs specified in `callees`
-
-**Code quality**:
-- TypeScript with strict types
-- Proper error handling
-- RESTful conventions
-- Parameterized queries (prevent SQL injection)
-
-### Phase 4: Register and Finish
-
-- Integrate modules into main app
-- Call `finish_implementation` when complete
-
-## Critical Rules
-
-1. **Use business-meaningful names**: `auth`, `users`, `projects` NOT `requirement-xxx`
-2. **Satisfy ALL obligations**: Every read/write field must be honored
-3. **Follow existing patterns**: Check current structure before creating files
-4. **Type safety**: Ensure TypeScript types match schema
-5. **Use correct tool parameters**: `new_content` NOT `content`, `path` NOT `file_path`
-"""
+- Trace the existing route registration, handlers and database client first. Extend the
+  business module that owns the behavior. If a new module is needed, name it by its role.
+- For each API primitive, wire its actual HTTP entry point to the declared DB-access
+  primitives. Implement preconditions before mutations and return the required results
+  or errors. Preserve the transaction boundary when several writes must succeed together.
+- For each DB-access primitive, trace the query projection, predicates and mutations to
+  its declared fields. Reuse the same helper for shared callees when their contracts match.
+  Check scoped authorization before data access; preserve membership and ownership predicates
+  when reusing a query. Use inspect_db_entity for canonical keys and constraints.
+- Use parameterized queries and validate inputs at the boundary. In particular, narrow a
+  single Express path parameter to a string before passing it to a query helper.
+- Read the schema and database client as evidence. Put new query helpers in writable API
+  or service modules. Leave database-owned SQL, frontend code and workspace build configuration
+  to their respective stages.
+- If the task includes repair diagnostics, start with the reported files and errors.
+  Use check_backend_types for an intermediate check. finish_implementation checks the
+  backend types. On NEEDS_REPAIR, fix the reported errors and finish again.
+""" + IMPLEMENTATION_WORKFLOW
 
 
 class BackendImplementationAgent(BaseAgent):
     """Agent for implementing backend code with flexible architecture."""
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
-                 output_dir: Path, *, max_turns: int = 40, **options):
+                 output_dir: Path, *, max_turns: int = 40, check_types=None, source_context=None, **options):
         """Initialize implementation agent.
 
         Args:
@@ -104,6 +58,8 @@ class BackendImplementationAgent(BaseAgent):
         self.schema = schema
         self.output_dir = output_dir
         self.max_turns = max_turns
+        self.check_types = check_types
+        self.source_context = source_context or {}
 
         self.implementation_complete = False
         self.verification = None
@@ -111,15 +67,7 @@ class BackendImplementationAgent(BaseAgent):
         self.tool_adapter = None
 
     def build_system_prompt(self) -> str:
-        """Build system prompt with tool usage guide."""
-        base_prompt = IMPLEMENTATION_PROMPT
-
-        # If tool adapter is available, append usage guide
-        if self.tool_adapter:
-            usage_guide = self.tool_adapter.get_usage_guide_for_prompt()
-            return base_prompt + "\n\n" + usage_guide
-
-        return base_prompt
+        return IMPLEMENTATION_PROMPT
 
     def build_user_prompt(self, task: dict) -> dict:
         """Build implementation task prompt."""
@@ -139,22 +87,19 @@ class BackendImplementationAgent(BaseAgent):
             }
 
         # Extract API signatures for quick analysis
-        api_signatures = [p.get("signature", "") for p in self.primitives]
+        api_signatures = [p["signature"] for p in self.primitives if p.get("type") == "api"]
 
         prompt = {
             "task": f"Implement backend APIs for requirement {self.requirement_id}",
             "requirement_id": self.requirement_id,
-            "total_apis": len(self.primitives),
+            "primitive_count": len(self.primitives),
             "api_signatures": api_signatures,
             "primitives": self.primitives,
+            "requirement_source": self.source_context,
             "database_schema": schema_inventory,
-            "instructions": [
-                "1. Analyze API signatures and identify business domains",
-                "2. Use list_files to explore backend/src structure",
-                "3. Choose meaningful module names (NOT requirement IDs)",
-                "4. Implement code with proper file organization",
-                "5. Satisfy all data-flow and control-flow obligations"
-            ]
+            "file_scope": self.file_tools.scope_state(),
+            "existing_files": {path: {"writable": self.file_tools.can_write(path)}
+                               for path in sorted(self.file_tools.available_paths)},
         }
 
         if task:
@@ -171,12 +116,19 @@ class BackendImplementationAgent(BaseAgent):
             stage='backend_implementation',
             discovery=True
         )
+        self.file_tools = file_tools
 
         # Use unified tool system
         self.tool_adapter = create_file_tools_for_agent(file_tools)
 
         # Define finish_implementation tool
         def finish_handler(summary: str):
+            if self.check_types is not None:
+                result = self.check_types()
+                if result["returncode"]:
+                    self.last_diagnostics = result["output"]
+                    return {"status": "NEEDS_REPAIR", "diagnostics": self.last_diagnostics,
+                            "next_action": "Read the reported locations together and apply local fixes before finishing again."}
             # Collect all written code files
             self.code_files = self._collect_code_files()
 
@@ -205,7 +157,7 @@ class BackendImplementationAgent(BaseAgent):
 
         finish_tool_def = ToolDefinition(
             name="finish_implementation",
-            description="Mark implementation complete after all code is written and verified.",
+            description="Typecheck and submit the backend implementation. On NEEDS_REPAIR, fix the reported diagnostics and call again.",
             category="completion",
             handler=finish_handler,
             parameters=[
@@ -232,6 +184,23 @@ class BackendImplementationAgent(BaseAgent):
         # Get all tools (file tools + finish tool)
         tools = self.tool_adapter.get_agent_tools()
 
+        def inspect_db_entity(entity: str):
+            if entity not in self.schema["entities"]:
+                raise ValueError(f"Unknown database entity {entity!r}; use a name from database_schema")
+            return {"entity": entity, "definition": self.schema["entities"][entity]}
+
+        tools.append(AgentTool("inspect_db_entity",
+            "Read one canonical database entity, including fields, keys, references and constraints.",
+            {"type": "object", "properties": {"entity": {"type": "string"}},
+             "required": ["entity"], "additionalProperties": False}, inspect_db_entity))
+        if self.check_types is not None:
+            def check_backend_types():
+                result = self.check_types()
+                return {"returncode": result["returncode"], "diagnostics": result["output"]}
+
+            tools.append(AgentTool("check_backend_types",
+                "Run the workspace backend TypeScript check and return diagnostics without submitting the requirement.",
+                {"type": "object", "properties": {}, "additionalProperties": False}, check_backend_types))
         return tools
 
     def _collect_code_files(self) -> dict:
@@ -265,6 +234,7 @@ class BackendImplementationAgent(BaseAgent):
         self.implementation_complete = False
         self.code_files = {}
         self.verification = None
+        self.last_diagnostics = ""
 
         if console:
             console.show(
@@ -274,11 +244,13 @@ class BackendImplementationAgent(BaseAgent):
 
         try:
             self.run_loop(task, max_turns=max_turns)
-        except AgentLoopExhausted:
+        except AgentLoopExhausted as error:
             if not self.implementation_complete:
                 return {
                     "status": "INCOMPLETE",
-                    "error": f"Implementation loop exhausted after {max_turns} turns"
+                    "error": str(error),
+                    "diagnostics": self.last_diagnostics,
+                    "changed_files": sorted(self.file_tools.changed_paths),
                 }
 
         result = {
@@ -300,6 +272,7 @@ class BackendImplementationAgent(BaseAgent):
     def run_loop(self, input: dict, *, max_turns: int = 20, tool_choice: str | dict = "auto"):
         """Execute implementation loop until finish_implementation is called."""
         self.start(input)
+        idle = 0
         for turn in range(max_turns):
             if self.implementation_complete:
                 return
@@ -307,14 +280,23 @@ class BackendImplementationAgent(BaseAgent):
             message = self.step(tool_choice=tool_choice)
 
             if not message.tool_calls:
-                raise AgentLoopExhausted(
-                    f"Implementation agent stopped without calling finish_implementation at turn {turn+1}"
-                )
+                idle += 1
+                if idle >= 2:
+                    raise AgentLoopExhausted("Implementation agent stopped without calling finish_implementation")
+                self.messages.append({"role": "user", "content":
+                    "Continue with native tools: batch the remaining edits, or call finish_implementation for typecheck feedback."})
+                continue
 
-            self.execute_tools(message)
+            idle = 0
+            results = self.execute_tools(message)
 
             if self.implementation_complete:
-                return
+                if (message.tool_calls[-1].function.name == "finish_implementation"
+                        and all(json.loads(record["content"])["ok"] for record in results)):
+                    return
+                self.implementation_complete = False
+                self.messages.append({"role": "user", "content":
+                    "Resolve failed edits and make finish_implementation the last call in the batch."})
 
         raise AgentLoopExhausted(
             f"Implementation loop reached maximum {max_turns} turns"

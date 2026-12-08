@@ -64,6 +64,12 @@ class UnifiedToolAdapter:
                     self._execution_log.append(result)
 
                     if not result.success:
+                        if isinstance(result.error_details, dict) and "code" in result.error_details:
+                            from infrastructure.shared.agent.tools.files import FileToolError
+                            details = dict(result.error_details)
+                            code = details.pop("code")
+                            message = details.pop("message", result.error)
+                            raise FileToolError(code, message, **details)
                         raise ValueError(result.error)
 
                     return result.result

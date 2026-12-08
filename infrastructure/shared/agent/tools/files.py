@@ -55,40 +55,39 @@ def read_file(files, path, start_line=1, end_line=None):
     content = read_source(target)
     digest = hashlib.sha256(content.encode()).hexdigest()
     lines = content.splitlines(keepends=True)
-    if files.stage in {'backend', 'frontend', 'ui'}:
+    if files.stage in {'backend', 'frontend', 'ui', 'backend_implementation', 'frontend_implementation'}:
         end_line = min(end_line if end_line is not None else start_line + 399, start_line + 1999)
     last = min(end_line if end_line is not None else len(lines), len(lines))
     reference = None
     if files.supplied_contents.get(path) == content:
         reference = getattr(files, 'supplied_content_references', {}).get(path, f"files[{path}]")
     else:
-        for excerpt in files.read_files.get(path, []):
+        for excerpt in files.read_excerpts.get(path, []):
             if (excerpt["total_lines"] == len(lines) and excerpt["start_line"] <= start_line
                     and excerpt["end_line"] >= last
                     and excerpt["content"] == "".join(lines[excerpt["start_line"] - 1:excerpt["end_line"]])):
-                reference = f"read_files[{path}]"
+                reference = f"earlier read_file result for {path}"
                 break
     if reference:
         return {"path": path, "cached": True, "context_reference": reference, "sha256": digest,
             "next_action": "Reuse the unchanged supplied content at context_reference; no new file evidence.",
             "start_line": start_line, "end_line": last, "total_lines": len(lines),
             "writable": files.can_write(path)}
-    return {"path": path, "sha256": digest, "content": "".join(lines[start_line - 1:last]), "start_line": start_line,
+    excerpt = {"path": path, "sha256": digest, "content": "".join(lines[start_line - 1:last]), "start_line": start_line,
         "end_line": last, "total_lines": len(lines), "writable": files.can_write(path)}
+    files.read_excerpts.setdefault(path, []).append(excerpt)
+    return excerpt
 
 
 def edit_file(files, path, operation, new_content, old_content=""):
     """Stage a create, unique exact replacement, prepend or append in the current batch."""
     requested_target = files.path(path)
-    if operation == "create" and (requested_target.exists() or path in files._pending):
-        raise FileToolError("FILE_ALREADY_EXISTS", "The requested path already exists. Read it and use a local replace, prepend or append.",
-            path)
     if not files.can_write(path):
         raise FileToolError("WRITE_NOT_ALLOWED", "File is outside this task's writable scope", path)
     if not isinstance(new_content, str) or not isinstance(old_content, str):
         raise FileToolError("INVALID_ARGUMENTS", "old_content and new_content must be strings", path)
     new_content, old_content = normalize_newlines(new_content), normalize_newlines(old_content)
-    target = files.path(path)
+    target = requested_target
     current = files._pending.get(path, read_source(target) if target.is_file() else None)
     adaptation = {}
     if operation == "create":

@@ -33,9 +33,8 @@ TOOL_REGISTRY = {
         {"query":STRING,"glob":STRING,"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"context":{"type":"integer","minimum":0}}, ["query"],
         {"tool":"search_files","query":"onChange","glob":"references/arco/api/**/Select/**/*.d.ts","limit":10,"context":2}), "read"),
     "read_file": (read_file, definition("read_file", "Read an authorized project file or readonly compiler reference, with an optional inclusive 1-based line range, ONLY when the current requirement "
-        "cannot be completed correctly using the full related-file contents already in input.files. "
-        "Explain the concrete missing dependency in diagnosis.reason. Do not re-read supplied or retained files. "
-        "Read multiple independent files together using separate read_file entries in one tool_calls array (at most eight context calls total). "
+        "cannot be completed correctly using file contents already in context. "
+        "Do not re-read unchanged contents. Issue separate read_file calls for independent paths or ranges in the same response. "
         "Backend/frontend/UI reads default to 400 lines; set end_line explicitly to read up to 2000 lines per call.",
         {"path": STRING, "start_line": {"type": "integer", "minimum": 1},
             "end_line": {"type": "integer", "minimum": 1}}, ["path"],
@@ -43,7 +42,8 @@ TOOL_REGISTRY = {
     "edit_file": (edit_file, definition("edit_file", "Create a new file, replace one unique exact text span, "
         "or prepend/append to an existing file. Paths are relative to the project working directory. "
         "replace needs a local old_content span copied from supplied/read source. "
-        "Never replace a whole existing file; preserve all earlier requirements and extend shared code incrementally.",
+        "Issue separate edit_file calls for related files or spans in the same response. "
+        "Large new chunks are allowed. Preserve unrelated code and avoid whole-file replacement.",
         {"path": STRING, "operation": {"type": "string", "enum": ["create", "replace", "prepend", "append"]},
             "old_content": STRING, "new_content": STRING}, ["path", "operation", "new_content"],
         {"tool": "edit_file", "path": "backend/src/example.ts", "operation": "replace",

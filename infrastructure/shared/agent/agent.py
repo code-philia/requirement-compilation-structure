@@ -157,41 +157,35 @@ class BaseAgent:
         details = getattr(error, "feedback", None)
         if isinstance(details, dict):
             result.update(details)
-        if isinstance(error,TypeError) and call.function.name in self.tools:
+            guidance = {
+                "FILE_ALREADY_EXISTS": "Read that file and edit the affected span. Retry create only for a new path.",
+                "OLD_CONTENT_NOT_FOUND": "Read the current range and copy its exact text for old_content.",
+                "OLD_CONTENT_NOT_UNIQUE": "Add neighboring lines to old_content until it identifies one span.",
+                "WHOLE_FILE_REPLACEMENT_NOT_ALLOWED": "Use the affected ranges in suggested_spans and preserve unrelated code.",
+                "LARGE_REPLACEMENT_NOT_ALLOWED": "Reduce the scope of the change and preserve unrelated code.",
+                "WRITE_NOT_ALLOWED": "Find a writable owner in the task scope or report the upstream blocker.",
+                "READ_NOT_ALLOWED": "Use the file scope or list_files to find an authorized source.",
+            }.get(details.get("code"))
+            if guidance:
+                result["instruction"] = guidance + " Keep earlier successful edits."
+        if isinstance(error, TypeError) and call.function.name in self.tools:
             schema = self.tools[call.function.name].parameters
-            result.update(required_arguments=schema.get('required',[]),
-                allowed_arguments=list(schema.get('properties',{})),
-                instruction='Correct only this call using the listed native argument names; earlier successful calls remain saved.')
+            result.update(required_arguments=schema.get("required", []),
+                          allowed_arguments=list(schema.get("properties", {})),
+                          instruction="Correct this call using the listed arguments. Earlier successful calls remain saved.")
         if isinstance(error, json.JSONDecodeError):
-            # Extract context around the error
-            doc = error.doc
-            pos = error.pos
-            line_start = doc.rfind('\n', max(0, pos - 100), pos) + 1
-            line_end = doc.find('\n', pos, min(len(doc), pos + 100))
-            if line_end == -1:
-                line_end = min(len(doc), pos + 100)
-            error_line = doc[line_start:line_end]
-            error_col = pos - line_start
-
+            start, end = max(0, error.pos - 80), error.pos + 80
             result.update(
                 tool=call.function.name,
                 line=error.lineno,
                 column=error.colno,
-                error_location=error_line,
-                error_position=error_col,
+                error_location=error.doc[start:end],
+                error_position=error.pos - start,
                 instruction=(
-                    f'JSON PARSE ERROR at line {error.lineno}, column {error.colno}: {error.msg}\n'
-                    f'Error context: ...{error_line}...\n'
-                    f'Position marker: {" " * min(error_col, 50)}^\n\n'
-                    'CRITICAL RULES FOR JSON TOOL ARGUMENTS:\n'
-                    '1. All field names MUST be in double quotes: {"field": value}, NOT {field: value}\n'
-                    '2. String values MUST use double quotes: {"name": "value"}, NOT {\'name\': \'value\'}\n'
-                    '3. No trailing commas: {"a": 1, "b": 2}, NOT {"a": 1, "b": 2,}\n'
-                    '4. Escape special characters in strings: "line\\n", "quote\\"", "backslash\\\\"\n'
-                    '5. For large content, verify JSON is valid before submitting\n'
-                    '6. If the response was truncated, send independent file edits in separate calls. Preserve each coherent code block.\n\n'
-                    'Retry ONLY this failed call with valid JSON. Other successful calls remain saved.'
-                )
+                    "Send one JSON object using the native argument names. Escape quotes, line breaks and backslashes in text. "
+                    "If output was cut off, resend the affected call with a complete local edit. "
+                    "Other successful calls remain saved."
+                ),
             )
         return result
 

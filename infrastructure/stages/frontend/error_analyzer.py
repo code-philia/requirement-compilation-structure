@@ -40,11 +40,11 @@ class TypeScriptErrorAnalyzer:
         self.frontend_dir = frontend_dir
         self.src_dir = frontend_dir / "src"
 
-    def analyze_build_errors(self) -> Tuple[List[ErrorCluster], str]:
+    def analyze_build_errors(self) -> Tuple[List[ErrorCluster], str, int]:
         """Run build and analyze all errors.
 
         Returns:
-            (error_clusters, raw_output)
+            (error_clusters, raw_output, returncode)
         """
         # Run TypeScript compilation
         result = subprocess.run(
@@ -58,7 +58,7 @@ class TypeScriptErrorAnalyzer:
         raw_output = result.stdout + "\n" + result.stderr
 
         if result.returncode == 0:
-            return [], raw_output
+            return [], raw_output, result.returncode
 
         # Parse errors
         errors = self._parse_errors(raw_output)
@@ -69,7 +69,7 @@ class TypeScriptErrorAnalyzer:
         # Prioritize clusters
         clusters = sorted(clusters, key=lambda c: c.priority)
 
-        return clusters, raw_output
+        return clusters, raw_output, result.returncode
 
     def _parse_errors(self, output: str) -> List[TypeScriptError]:
         """Parse TypeScript error messages."""
