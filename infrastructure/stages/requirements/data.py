@@ -4,7 +4,7 @@ import json
 import hashlib
 import uuid
 
-from infrastructure.utils.files import read_artifact, save_json, save_text
+from infrastructure.utils.files import read_artifact, save_json
 
 DATA_INSTRUCTIONS = '''
 validation_data is the canonical external data contract. SEED records exist before
@@ -135,26 +135,3 @@ def load_data(arc_dir):
             return existing
     save_json(path,current)
     return current
-
-
-def publish_seed_data(output, schema, catalog):
-    """Publish source evidence; actual INSERT SQL belongs to the seed agent."""
-    # Old initialized workspaces may still import this hook. Never run their obsolete
-    # static INSERTs alongside the new per-table SQL implementation.
-    path = output / "backend/src/db/bound-data.ts"
-    if path.exists():
-        save_text(path, 'import type Database from "better-sqlite3";\n'
-            'export function seedBoundData(_db: Database.Database): void {}\n')
-    save_json(output / ".arc/data_bindings.json", catalog)
-
-
-def startup_assertions(catalog):
-    """Verify source SEED values and absence of known future-created identities."""
-    result = []
-    for rid, row in catalog.get("records",{}).items():
-        if row["entity"] == "test account" or row["status"] != "bound" or not row["locator"]:
-            continue
-        fields = row["fields"] if row["lifecycle"] == "SEED" else {}
-        fields = {k:(int(v) if isinstance(v,bool) else json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v) for k,v in fields.items()}
-        result.append({"id":rid,"entity":row["entity"],"locator":row["locator"],"lifecycle":row["lifecycle"],"fields":fields})
-    return result

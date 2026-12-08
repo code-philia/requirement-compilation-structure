@@ -4,7 +4,6 @@ Trigger primitives model the dynamic interaction behavior of the frontend,
 describing how UI events trigger actions (API calls or local UI updates).
 """
 
-import json
 
 # Trigger Primitive Schema
 TRIGGER_PRIMITIVE_SCHEMA = {

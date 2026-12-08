@@ -10,9 +10,7 @@ Stage 2: Complete primitives
 Result: API and DB Access primitives with complete data-flow and control-flow obligations
 """
 
-import json
 from pathlib import Path
-from typing import Dict, List, Any
 
 from infrastructure.stages.backend.context import load_context, requirement_context
 from infrastructure.shared.models.text import TextModel
@@ -35,7 +33,6 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
     Returns:
         Design report with primitives for each requirement
     """
-    output = arc_dir.parent.resolve()
     console = DemoConsole(pause)
 
     # Load context

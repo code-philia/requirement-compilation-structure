@@ -1,6 +1,5 @@
 """Reviewed database design, SQL implementation, and initialization feedback."""
 
-from copy import deepcopy
 import hashlib
 import json
 import re
@@ -9,15 +8,12 @@ from infrastructure.pipeline.database_design import REVIEW_FIELDS, set_request_s
 from infrastructure.shared.agent import AgentTool, AgentLoopExhausted
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.agent.feedback import CheckFailure
-from infrastructure.shared.agent.tasks import TaskFailures
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.project.dependencies import install_dependencies
-from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent
 from infrastructure.stages.database.file_agent import DatabaseFileAgent
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES
-from infrastructure.stages.database.implementation import WIRING
 from infrastructure.stages.database.runtime import initializer_source, seed_source
 from infrastructure.stages.database.testing import DatabaseChecks
 from infrastructure.utils.files import read_artifact, save_json, save_text
@@ -27,59 +23,13 @@ from infrastructure.utils.presentation.console import DemoConsole
 
 from infrastructure.shared.project.authentication import POLICY as TEMPLATE_AUTH_POLICY
 
-RULES = TEMPLATE_AUTH_POLICY + "\n" + """Implement and maintain the REAL application database using native tools.
-Implementation task: request next_schema_batch, implement all supplied table DDL in
-dependency order (batch independent edits), continue until batches are exhausted,
-then call read_root_data and implement its startup data as per-table INSERT SQL.
-One agent conversation owns that sequence. Do not traverse requirement nodes here.
+WIRING = (
+    "backend/src/db/client.ts", "backend/src/db/initialize.ts", "backend/src/db/setup.ts",
+    "backend/src/db/seed.ts", "backend/src/server.ts", "backend/src/app.ts",
+    "backend/scripts/copy-db.mjs", "package.json", "backend/package.json", "backend/tsconfig.json",
+)
 
-Correction task: read the supplied requirement prose batch. Decide whether current
-table definitions/DDL or startup INSERTs need additions or corrections, then edit
-the actual responsible files. A no-change decision is valid. Do not generate a
-separate design proposal, seed manifest, property mapping or read/write obligation.
-Use description and scenarios as evidence: ordinary scenario-created records and
-Given examples are not automatically startup presets. Never invent business rows.
-
-During correction, derive necessary supporting persistence from functional prose even
-when omitted from ER. Signed-in users/password change/logout require representable
-accounts and credentials, revocable sessions, and source-defined roles/memberships.
-Team isolation requires an unambiguous persisted account-to-team association AND a
-persisted ownership path for each exposed resource (direct tenant key or justified FK
-path). Add missing support entities/fields with upsert_entity and matching DDL/migrations
-in this correction phase; do not defer them to API handlers. Choose names and shape from
-the source, never a fixed application/role catalog. Current seed accounts may legitimately
-share one team; preserve that data without making all future accounts share it. Business
-rows without ownership need explicit source-backed initialization/migration, not a
-reading-time adoption rule. Do not seed hypothetical scenario A/B data as production
-records. Use read_root_data to inspect actual supplied accounts/memberships instead of
-guessing them. Preserve source account credentials as hashes and declared memberships.
-
-Use CREATE TABLE IF NOT EXISTS, actual keys/FKs/constraints, idempotent INSERTs and
-dependency-ordered parent rows. Source record IDs are references, not automatically
-persisted keys; resolve them to actual referenced rows. Preserve source values and
-roles. Store source-required credentials with an appropriate hash, implementing or
-reusing actual hashing/verification code. Do not assume an unadvertised helper exists.
-If schema cannot represent supplied facts, use upsert_entity and immediately update
-the corresponding SQL in this SAME loop. Logical metadata and SQL must stay in sync.
-This is not a request to restart database design. Preserve unrelated schema/code/data.
-Use local database migrations when needed; never drop user data or disable FKs.
-
-SQL goes in backend/src/db/tables/<entity>.sql and db/seeds/<entity>.sql. The host
-provides write_sql(entity, kind, sql) for complete SQL files: kind is table or seed.
-It creates/replaces the task-owned file automatically, including existing placeholders.
-Do not choose create/replace/append or provide old_content for SQL. Use edit_file only
-for shared TypeScript/build/client wiring and preserve unrelated content there. Batch
-independent write_sql calls; unchanged/normalized results need no resubmission.
-The host
-maintains ordered SQL loader lists; you may repair initialization/client/build wiring.
-Do not change API/UI behavior. No seed-evidence.json or extra binding fields are needed.
-finish_implementation executes real build, initialization and repeated-startup checks.
-Use the error to repair the responsible files, not an imaginary metadata mapping.
-After a repeated unchanged error, change repair strategy and inspect the exact cause;
-if blocked, report that cause instead of repeating the same edit indefinitely.
-"""
-
-GLOBAL_IMPLEMENTATION_RULES = TEMPLATE_AUTH_POLICY + INSERT_RULES + '''Implement the complete reviewed database in ONE conversation.
+IMPLEMENTATION_RULES = TEMPLATE_AUTH_POLICY + INSERT_RULES + '''Implement the complete reviewed database in ONE conversation.
 The schema already considers the full ER, all requirements, authorization/process evidence
 and source startup facts. Use next_schema_batch to obtain complete definitions; implement
 the supplied DDL files in dependency order, batching independent writes. Then call read_root_data
@@ -149,12 +99,11 @@ class DatabaseBuildAgent(DatabaseFileAgent):
 
     repair_budget = 10
 
-    def __init__(self, arc_dir, schema, raw, *, correction=False, frozen_schema=False, **options):
+    def __init__(self, arc_dir, schema, raw, **options):
         self.arc_dir, self.schema, self.raw = arc_dir, schema, raw
-        self.correction, self.batch_index, self.root_read = correction, 0, correction
-        self.frozen_schema = frozen_schema
+        self.batch_index, self.root_read = 0, False
         ir_path = arc_dir / 'db_insert_ir.json'
-        self.inserts = InsertIR(arc_dir, schema, raw, read_artifact(arc_dir, ir_path.name)) if frozen_schema else None
+        self.inserts = InsertIR(arc_dir, schema, raw, read_artifact(arc_dir, ir_path.name))
         self.design_repair_allowed = False
         from infrastructure.pipeline.database import table_batches
         from infrastructure.shared.project.authentication import contract
@@ -169,7 +118,6 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         paths.update(auth_paths)
         if self.authentication['enabled']:
             paths.add('backend/src/app.ts')
-        paths.discard('backend/src/api/register.ts')
         files = FileTools(arc_dir.parent, ['backend/src/db', 'backend/src/auth', 'backend/src/app.ts', 'backend/scripts', 'backend/src/server.ts',
             'package.json', 'backend/package.json', 'backend/tsconfig.json'],
             stage='database', files=sorted(paths), writable=paths, readable=paths, discovery=True)
@@ -177,7 +125,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         files.replaceable_files = {p for p in paths if p.endswith('.sql')}
         self.design = DatabaseDesignAgent(schema, {}, mode='implementation',
             persist=lambda: save_json(arc_dir / 'db_schema.json', schema))
-        super().__init__(GLOBAL_IMPLEMENTATION_RULES if frozen_schema else RULES, files, self.check_database, **options)
+        super().__init__(IMPLEMENTATION_RULES, files, self.check_database, **options)
 
     def build_tools(self):
         tools = super().build_tools()
@@ -208,25 +156,23 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         for tool in self.design.build_tools():
             if tool.name == 'retrieve_entity':
                 tools.append(tool)
-            elif tool.name == 'upsert_entity' and (not self.frozen_schema or self.design_repair_allowed):
+            elif tool.name == 'upsert_entity' and self.design_repair_allowed:
                 tools.append(AgentTool(tool.name, 'Repair logical metadata, then edit matching SQL in this loop.',
                     tool.parameters, self.upsert_entity))
-        if self.inserts:
-            for tool in self.inserts.tools():
-                if tool.name == 'read_insert_rows':
-                    tools.append(tool)
-                elif self.design_repair_allowed:
-                    def revise(_handler=tool.handler, **arguments):
-                        self.accepted = None
-                        self._turn_progress = True
-                        return _handler(**arguments)
-                    tools.append(AgentTool(tool.name, tool.description, tool.parameters, revise))
-        if self.inserts:
-            tools.append(
-                AgentTool('read_database_review', 'Read persistence, authorization mappings, startup dependencies and effects for requirement IDs, or list IDs with [].',
-                    {'type':'object','properties':{'ids':REVIEW_FIELDS['rows'] | {'description':'Requirement IDs'}},
-                        'required':['ids'],'additionalProperties':False}, self.read_database_review))
-        if self.inserts and self.design_repair_allowed:
+        for tool in self.inserts.tools():
+            if tool.name == 'read_insert_rows':
+                tools.append(tool)
+            elif self.design_repair_allowed:
+                def revise(_handler=tool.handler, **arguments):
+                    self.accepted = None
+                    self._turn_progress = True
+                    return _handler(**arguments)
+                tools.append(AgentTool(tool.name, tool.description, tool.parameters, revise))
+        tools.append(
+            AgentTool('read_database_review', 'Read persistence, authorization mappings, startup dependencies and effects for requirement IDs, or list IDs with [].',
+                {'type':'object','properties':{'ids':REVIEW_FIELDS['rows'] | {'description':'Requirement IDs'}},
+                    'required':['ids'],'additionalProperties':False}, self.read_database_review))
+        if self.design_repair_allowed:
             tools.extend([
                 AgentTool('revise_database_review', 'Update a reviewed requirement when a SQL repair changes its persistence decisions or effects.',
                     {'type':'object','properties':REVIEW_FIELDS,'required':[key for key in REVIEW_FIELDS if key != 'data_actions'],'additionalProperties':False},
@@ -235,16 +181,12 @@ class DatabaseBuildAgent(DatabaseFileAgent):
                     {'type':'object','properties':{'read':REVIEW_FIELDS['read']},'required':['read'],
                         'additionalProperties':False}, self.revise_request_session_reads),
             ])
-        if not self.correction:
-            tools.extend([
-                AgentTool('next_schema_batch', 'Get the next dependency-ordered schema batch; implement it before requesting the next.',
-                    {'type': 'object', 'properties': {}, 'additionalProperties': False}, self.next_schema_batch),
-                AgentTool('read_root_data', 'Read the original root data after implementing all schema batches. No path or mappings required.',
-                    {'type': 'object', 'properties': {}, 'additionalProperties': False}, self.read_root_data),
-            ])
-        else:
-            tools.append(AgentTool('read_root_data','Read original account/role/team and other startup facts while correcting schema; do not invent seed values.',
-                {'type':'object','properties':{},'additionalProperties':False},self.read_root_data))
+        tools.extend([
+            AgentTool('next_schema_batch', 'Get the next dependency-ordered schema batch; implement it before requesting the next.',
+                {'type': 'object', 'properties': {}, 'additionalProperties': False}, self.next_schema_batch),
+            AgentTool('read_root_data', 'Read the reviewed startup data after implementing all schema batches.',
+                {'type': 'object', 'properties': {}, 'additionalProperties': False}, self.read_root_data),
+        ])
         return tools
 
     def write_sql(self, entity, kind, sql):
@@ -320,8 +262,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
             self.files.writable.add(path)
             self.files.replaceable_files.add(path)
         self.accepted = None
-        if self.inserts:
-            self.task['schema_inventory'][name] = list(self.schema['entities'][name]['fields'])
+        self.task['schema_inventory'][name] = list(self.schema['entities'][name]['fields'])
         self._turn_progress = not bool(result.get('unchanged')) or self._turn_progress
         return {**result, 'next_action': 'Update matching DDL/INSERTs before finish_implementation.'}
 
@@ -355,32 +296,23 @@ class DatabaseBuildAgent(DatabaseFileAgent):
                 'sql':'complete CREATE TABLE SQL; host handles existing/missing files'}}
 
     def read_root_data(self):
-        if not self.correction and self.batch_index < len(self.batches):
+        if self.batch_index < len(self.batches):
             raise ValueError('Implement the remaining schema batches before reading root data')
-        if not self.correction and not self.inserts:
-            from infrastructure.pipeline.database import inspect_ddl, table_batches
-            names = [name for batch in table_batches(self.schema) for name in batch]
-            inspect_ddl(self.arc_dir.parent, self.schema, names)
         self.root_read = True
-        if self.inserts:
-            accounts = [row for row in self.raw.get('data', [])
-                if row.get('entity') == 'test account' and row.get('lifecycle', 'SEED') == 'SEED']
-            return {'template_auth': self.authentication, 'source_accounts': accounts,
-                'request_session_read': self.schema.get('request_session_read'),
-                'authorization_requirements': [rid for rid, review in self.inserts.document['requirement_reviews'].items()
-                    if review.get('authorization', {}).get('required')],
-                'insert_inventory': {row['id']: row['entity'] for row in self.inserts.document['rows'].values()},
-                'instruction': 'Read IR rows by table with read_insert_rows. Implement their exact values. '
-                    'Use source accounts only for secure auth bootstrap. Read relevant authorization reviews '
-                    'with read_database_review before adapting account/role/membership mappings.'}
-        return {'template_auth': self.authentication, 'data': deepcopy(self.raw.get('data', [])),
-            'instruction': 'The template bootstrap is only a starting example. Inspect and adapt it to the final canonical schema: preserve all source credentials and memberships, avoid duplicate seed mechanisms, and update auth runtime queries/initialization if table names or fields changed. Accounts in other source shapes must also be resolved from source evidence. Preserve other original SEED records. Use write_sql(entity, kind="seed", sql=COMPLETE_INSERT_SQL), '
-                'even when a seed placeholder already exists. For a table without startup rows, write a comment. '
-                'No operation or old_content. Future CREATED/DERIVED rows are not startup data.'}
+        accounts = [row for row in self.raw.get('data', [])
+            if row.get('entity') == 'test account' and row.get('lifecycle', 'SEED') == 'SEED']
+        return {'template_auth': self.authentication, 'source_accounts': accounts,
+            'request_session_read': self.schema.get('request_session_read'),
+            'authorization_requirements': [rid for rid, review in self.inserts.document['requirement_reviews'].items()
+                if review.get('authorization', {}).get('required')],
+            'insert_inventory': {row['id']: row['entity'] for row in self.inserts.document['rows'].values()},
+            'instruction': 'Read IR rows by table with read_insert_rows. Implement their exact values. '
+                'Use source accounts only for secure auth bootstrap. Read relevant authorization reviews '
+                'with read_database_review before adapting account/role/membership mappings.'}
 
     def finish(self):
         result = super().finish()
-        if self.inserts and result['status'] == 'NEEDS_REPAIR' and self.root_read:
+        if result['status'] == 'NEEDS_REPAIR' and self.root_read:
             self.design_repair_allowed = True
             result['design_repair'] = ('If the diagnosis warrants changing the reviewed design, '
                 'use upsert_entity or the insertion IR tools next, then regenerate matching SQL. '
@@ -391,21 +323,14 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         if not self.root_read:
             raise ValueError('Read and implement root data before completion')
         self.design.ensure_complete()
-        data = self.raw.get('data', [])
-        seeds = [row for row in data if isinstance(row, dict) and row.get('lifecycle', 'SEED') == 'SEED'] if isinstance(data, list) else []
-        business_seeds = [row for row in seeds if row.get('entity') != 'test account']
-        if not self.inserts and business_seeds and not any(re.search(r'\bINSERT\b', path.read_text(encoding='utf-8-sig'), re.I)
-                for path in (self.arc_dir.parent / 'backend/src/db/seeds').glob('*.sql')):
-            raise ValueError('Root data declares startup rows; implement their INSERT SQL before finishing')
-        assertions = self.inserts.validate() if self.inserts else []
-        if self.inserts:
-            sync_requirement_support(self.schema, self.inserts)
+        assertions = self.inserts.validate()
+        sync_requirement_support(self.schema, self.inserts)
         synchronize_loaders(self.arc_dir, self.schema)
         result = DatabaseChecks(self.arc_dir.parent, self.schema, validation_data=assertions).run()
         save_json(self.arc_dir / 'db_checks.json',
             {'status': 'GREEN' if result['returncode'] == 0 else 'FAILED', 'checks': result})
         if result['returncode']:
-            if self.inserts and (failure := result.get('insert_failure')):
+            if failure := result.get('insert_failure'):
                 rows = self.inserts.select(ids=[failure['id']])['rows']
                 entity = failure['entity']
                 result['insert_repair'] = {
@@ -418,19 +343,18 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         return {'status': 'GREEN', 'checks': result}
 
 
-def implement_database(arc_dir, pause=False, max_turns=60, *, frozen_schema=False):
+def implement_database(arc_dir, pause=False, max_turns=60):
     schema, raw = read_artifact(arc_dir, 'db_schema.json'), read_artifact(arc_dir, 'requirements.json')
     console = DemoConsole(pause)
     synchronize_loaders(arc_dir, schema)
     install_dependencies(arc_dir.parent)
     try:
-        agent = DatabaseBuildAgent(arc_dir, schema, raw, frozen_schema=frozen_schema, model=TextModel(json_mode=False))
-        result = agent.run({'task': 'Implement schema batches, then the reviewed insertion IR.' if frozen_schema else 'Implement schema batches, then original root data.', 'template_auth':agent.authentication,
+        agent = DatabaseBuildAgent(arc_dir, schema, raw, model=TextModel(json_mode=False))
+        result = agent.run({'task': 'Implement schema batches, then the reviewed insertion IR.', 'template_auth':agent.authentication,
             'schema_inventory': {name: list(entity['fields']) for name, entity in schema['entities'].items()},
             'schema_batches': agent.batches}, max_turns=max_turns, console=console, label='Implement database')
-        if frozen_schema:
-            save_json(arc_dir / 'db_schema.json', schema)
-            save_json(arc_dir / 'db_requirement_support.json', schema['requirement_support'])
+        save_json(arc_dir / 'db_schema.json', schema)
+        save_json(arc_dir / 'db_requirement_support.json', schema['requirement_support'])
         report = {'status': 'GREEN', 'entities': len(schema['entities']), 'turns': result['turns']}
     except Exception as error:
         report = {'status': 'FAILED', 'error': str(error)}
@@ -443,7 +367,7 @@ def implement_database(arc_dir, pause=False, max_turns=60, *, frozen_schema=Fals
 def build_database(input_dir, arc_dir, pause=False):
     """One public stage: global design, SQL/seed implementation, final acceptance."""
     build_er_schema(input_dir, arc_dir, pause=pause)
-    implemented = implement_database(arc_dir, pause=pause, frozen_schema=True)
+    implemented = implement_database(arc_dir, pause=pause)
     schema = read_artifact(arc_dir, 'db_schema.json')
     report = {**implemented,'mode':'schema_and_insert_ir_then_implementation',
         'insert_ir':'db_insert_ir.json',
@@ -451,52 +375,4 @@ def build_database(input_dir, arc_dir, pause=False):
         'requirement_support':'db_requirement_support.json',
         'verification':{'database':{'status':'GREEN','result':read_artifact(arc_dir,'db_checks.json')['checks']}}}
     save_json(arc_dir/'database_build.json',report)
-    return report
-
-
-def requirement_text(node):
-    description = node.get('description', '')
-    if isinstance(description, dict):
-        description = description.get('text', '')
-    return '\n'.join((str(node.get('name', '')), str(description),
-        json.dumps(node.get('scenarios', []), ensure_ascii=False)))
-
-
-def correct_database(input_dir, arc_dir, pause=False, max_turns=20):
-    # No normalization of scenarios, strict field extraction or obligation contract.
-    raw, schema = read_artifact(arc_dir, 'requirements.json'), read_artifact(arc_dir, 'db_schema.json')
-    nodes = []
-    def visit(node):
-        nodes.append(node)
-        for child in node.get('children', []) or []:
-            visit(child)
-    visit(raw)
-    console, model = DemoConsole(pause), TextModel(json_mode=False)
-    failures = TaskFailures(arc_dir, 'correct_db', console)
-    report = {'status': 'RUNNING', 'batches': []}
-    path = arc_dir / 'db_corrections.json'
-    for offset in range(0, len(nodes), 5):
-        batch = nodes[offset:offset + 5]
-        ids = [node.get('id', str(offset + index)) for index, node in enumerate(batch)]
-        label = 'batch ' + str(offset // 5 + 1)
-        with failures.task(label):
-            agent = DatabaseBuildAgent(arc_dir, schema, raw, correction=True, model=model)
-            agent.run({'task': 'Review these requirements; repair actual database code only where needed.',
-                'requirements_text': '\n\n---\n\n'.join(requirement_text(node) for node in batch),
-                'schema_inventory': {name: list(entity['fields']) for name, entity in schema['entities'].items()}},
-                max_turns=max_turns, console=console, label='Correct database '+label)
-            # Use debugging module checkpoint
-            debug_session = get_debug_session()
-            if debug_session:
-                debug_session.checkpoint(
-                    f"[correct_db] {label}: Publish requirement-driven database code corrections",
-                    stage='correct_db', task=label,
-                    action='Publish requirement-driven database code corrections', status='GREEN'
-                )
-        report['batches'].append({'requirements': ids, **failures.report['tasks'][label]})
-        save_json(path, report)
-    report['status'] = 'COMPLETED_WITH_FAILURES' if any(
-        item['status'] == 'FAILED' for item in report['batches']) else 'GREEN'
-    save_json(path, report)
-    failures.finish()
     return report

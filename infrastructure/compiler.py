@@ -14,7 +14,7 @@ from infrastructure.utils.presentation.console import show_panel
 from infrastructure.utils.presentation.logging import console_log
 from infrastructure.utils.files import save_json
 from infrastructure.utils.presentation.events import begin_run, finish_run, begin_stage, finish_stage, timestamp
-from infrastructure.shared.debugging_integration import CompilerDebugSession, get_debug_session
+from infrastructure.shared.debugging_integration import CompilerDebugSession
 from infrastructure.shared.debugging_analysis import generate_diagnostic_report, print_diagnostic_report
 
 

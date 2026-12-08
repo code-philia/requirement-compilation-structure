@@ -3,12 +3,10 @@
 This module defines all file-related tools with proper schemas, examples, and handlers.
 """
 
-from pathlib import Path
 from typing import Any, Dict, Optional
 from infrastructure.shared.tools.registry import (
     ToolDefinition,
-    ToolParameter,
-    register_tool
+    ToolParameter
 )
 
 
@@ -468,13 +466,3 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
         search_files_tool,
         edit_file_tool
     ]
-
-
-def register_file_tools(file_tools_instance):
-    """Register file operation tools in the global registry.
-
-    Args:
-        file_tools_instance: Instance of FileTools to bind to
-    """
-    for tool in create_file_tools(file_tools_instance):
-        register_tool(tool)

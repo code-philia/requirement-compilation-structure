@@ -3,13 +3,12 @@
 Provides comprehensive error analysis, global search, and batch fix capabilities.
 """
 
-import json
 import subprocess
 from pathlib import Path
 from typing import List, Dict, Optional
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.agent.tools import FileTools
-from .error_analyzer import TypeScriptErrorAnalyzer, ErrorCluster
+from .error_analyzer import TypeScriptErrorAnalyzer
 
 
 # Enhanced prompt with global analysis instructions

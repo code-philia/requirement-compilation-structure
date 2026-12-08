@@ -9,8 +9,7 @@ This module provides a centralized tool registry with:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Union
-from copy import deepcopy
+from typing import Any, Callable, Dict, List, Optional
 import json
 
 

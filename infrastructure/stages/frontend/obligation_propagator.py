@@ -7,7 +7,6 @@ import json
 from copy import deepcopy
 
 from infrastructure.stages.requirements.tree import RequirementTree
-from infrastructure.stages.frontend.ui_primitives import get_requirement_elements
 from infrastructure.shared.models.text import TextModel
 from infrastructure.utils.files import save_json
 

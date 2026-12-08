@@ -1,12 +1,9 @@
 """Backend implementation phase: implement APIs from primitives with obligation verification."""
 
-import hashlib
 from pathlib import Path
 
 from infrastructure.stages.backend.context import load_context
 from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
-from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
-from infrastructure.stages.backend.modules import publish_registries, AGGREGATOR, ROOT
 from infrastructure.stages.backend.testing import BackendChecks
 from infrastructure.stages.backend.check_cache import BackendCheckCache
 from infrastructure.shared.models.text import TextModel
@@ -454,21 +451,3 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
     save_json(arc_dir / 'backend_implementation.json', report)
 
     return report
-
-
-def load_backend_implementation(arc_dir: Path) -> dict:
-    """Load completed backend implementation from arc directory.
-
-    Returns:
-        Implementation report
-    """
-    impl_path = arc_dir / 'backend_implementation.json'
-    if not impl_path.is_file():
-        raise ValueError(f"Backend implementation not found at {impl_path}")
-
-    impl = read_artifact(arc_dir, 'backend_implementation.json')
-
-    if impl.get('status') not in ('COMPLETE', 'PARTIAL'):
-        raise ValueError(f"Backend implementation status is {impl.get('status')}")
-
-    return impl

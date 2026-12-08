@@ -51,14 +51,6 @@ def node_images(node):
     return images
 
 
-def collect_images(root):
-    """Return concrete paths in first-seen order; image macros are associations only."""
-    return list(dict.fromkeys(
-        image["reference"] for node in requirement_nodes(root) for image in node_images(node)
-        if not REFERENCE.fullmatch(image["reference"])
-    ))
-
-
 def input_file(input_dir, reference):
     """Require a portable input-relative file, including through symlinks."""
     root = Path(input_dir).resolve()

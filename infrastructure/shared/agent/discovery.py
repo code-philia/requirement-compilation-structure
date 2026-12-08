@@ -24,47 +24,6 @@ class DiscoveryStalled(ValueError):
     """Repeated identical results need a proposal or different evidence, not more searches."""
 
 
-class DiscoverySession:
-    """Allow as many useful queries as needed; return malformed queries as feedback."""
-
-    def __init__(self, index):
-        self.index = index
-        self.results = {}
-        self.evidence = {}
-        self.candidates = {}
-
-    def resolve(self, query):
-        try:
-            result = self.index.query(query)
-        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
-            raise ValueError(f'Invalid context_request {query!r}: {error}. '
-                f'Available kinds: {list(self.index.records())}. '
-                'Correct the query or return the normal stage output.') from error
-        kind = result.get('kind')
-        for candidate in result.get('candidates', []):
-            if candidate['id'] not in self.evidence.get(kind, {}):
-                self.candidates.setdefault(kind, {})[candidate['id']] = deepcopy(candidate)
-        if result.get('records'):
-            self.evidence.setdefault(kind, {}).update(deepcopy(result['records']))
-            for identity in result['records']:
-                self.candidates.get(kind, {}).pop(identity, None)
-        return self.observe(result)
-
-    def observe(self, result):
-        """Apply the same no-progress feedback to semantic queries and file reads."""
-        fingerprint = json.dumps(result, sort_keys=True, ensure_ascii=False)
-        count = self.results.get(fingerprint, 0) + 1
-        self.results[fingerprint] = count
-        if count >= 3:
-            raise DiscoveryStalled('Discovery returned the same evidence repeatedly. '
-                'Read different relevant evidence or return the task output.')
-        if count == 2:
-            result = {**result, 'next_action': 'These results were already supplied. '
-                'Read different evidence or produce the task output.'}
-        return result
-
-
-
 class ContextIndex:
     """Keep complete collections in the host; expose small candidate pages and exact reads."""
     def __init__(self, collections):

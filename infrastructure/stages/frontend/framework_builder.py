@@ -5,13 +5,10 @@ and building up pages and UI elements with proper hierarchy.
 """
 
 import json
-import hashlib
-from copy import deepcopy
 
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.ui_primitives import (
     validate_ui_framework,
-    get_page_elements,
     build_element_tree
 )
 from infrastructure.shared.models.text import TextModel
@@ -360,7 +357,6 @@ class UIFrameworkBuilder:
 
             for page_id in similar_page_ids:
                 page = self.framework["pages"][page_id]
-                elements = get_page_elements(self.framework, page_id)
                 relevant_pages[page_id] = {
                     **page,
                     "element_tree": build_element_tree(self.framework, page["root"])

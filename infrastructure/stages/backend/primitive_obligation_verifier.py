@@ -5,7 +5,7 @@ Verifies:
 2. API.obligation = ∪(DBAccess.obligation) for each API's callees
 """
 
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List
 
 
 def verify_primitive_obligations(

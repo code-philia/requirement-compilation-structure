@@ -14,8 +14,6 @@ from debugging import (
     DebugSession,
     Stage,
     Level,
-    EventKind,
-    Context,
 )
 
 # Global context variable to access debug session from anywhere in the call stack

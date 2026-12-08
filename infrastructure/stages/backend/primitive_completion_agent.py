@@ -1,7 +1,6 @@
 """Completion Stage Agent: Complete primitives with Request/Response/Precondition/Postcondition."""
 
 import json
-from typing import Dict, Any, List
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
 

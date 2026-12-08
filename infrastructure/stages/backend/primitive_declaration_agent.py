@@ -1,7 +1,6 @@
 """Declaration Stage Agent: Declare primitives with signatures and obligations."""
 
 import json
-from typing import Dict, Any
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
 

@@ -5,14 +5,11 @@ complete validation and automatic retry on obligation violations.
 """
 
 import json
-from copy import deepcopy
 
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
     validate_trigger_framework,
-    verify_obligation_conservation,
-    extract_control_flow_obligations,
-    validate_trigger
+    extract_control_flow_obligations
 )
 from infrastructure.shared.models.text import TextModel
 from infrastructure.utils.files import save_json

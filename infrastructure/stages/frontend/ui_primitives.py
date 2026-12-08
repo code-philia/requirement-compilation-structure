@@ -7,7 +7,6 @@ UI primitives consist of two types:
 This module defines UI Element Primitives with their data obligations.
 """
 
-import json
 
 # UI Element Primitive Schema
 UI_ELEMENT_SCHEMA = {
@@ -204,42 +203,3 @@ def build_element_tree(framework: dict, root_id: str) -> dict:
             root["children"].append(child_tree)
 
     return root
-
-
-def get_page_elements(framework: dict, page_id: str) -> dict:
-    """Get all elements belonging to a page.
-
-    Returns:
-        Dict of {element_id: element} for all elements in the page hierarchy
-    """
-    pages = framework.get("pages", {})
-    elements = framework.get("elements", {})
-
-    if page_id not in pages:
-        return {}
-
-    root_id = pages[page_id]["root"]
-    result = {}
-
-    def collect_descendants(elem_id):
-        if elem_id in elements:
-            result[elem_id] = elements[elem_id]
-            # Find children
-            for eid, elem in elements.items():
-                if elem.get("parent") == elem_id and eid not in result:
-                    collect_descendants(eid)
-
-    collect_descendants(root_id)
-    return result
-
-
-def get_requirement_elements(framework: dict, requirement_id: str) -> dict:
-    """Get all elements associated with a requirement.
-
-    Returns:
-        Dict of {element_id: element}
-    """
-    elem_ids = framework.get("requirements", {}).get(requirement_id, [])
-    elements = framework.get("elements", {})
-
-    return {eid: elements[eid] for eid in elem_ids if eid in elements}

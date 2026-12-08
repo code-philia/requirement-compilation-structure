@@ -7,7 +7,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from infrastructure.stages.requirements.images import input_file, requirement_nodes
-from infrastructure.utils.files import read_artifact, save_json
+from infrastructure.utils.files import read_artifact
 
 NS = {"b": "http://www.omg.org/spec/BPMN/20100524/MODEL"}
 SCOPES = {"all", "own", "unit", "unit_tree", "assigned"}

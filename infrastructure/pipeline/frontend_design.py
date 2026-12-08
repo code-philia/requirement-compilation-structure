@@ -33,34 +33,6 @@ def design_frontend(arc_dir: Path, pause: bool = False):
 
     console.show("Frontend Design | UI Primitive Generation", "Starting three-phase design process")
 
-    # Determine input_dir from arc_dir
-    output_dir = arc_dir.parent
-    # Try to find input_dir from compilation metadata
-    compilation_file = arc_dir / "compilation.json"
-    input_dir = None
-    if compilation_file.exists():
-        try:
-            compilation = read_artifact(arc_dir, "compilation.json")
-            # Input dir is typically stored in project initialization
-            project_stage = compilation.get("stages", {}).get("project_initialization", {})
-            # For now, we'll derive it from requirements.yaml location
-        except:
-            pass
-
-    # Fallback: assume standard structure
-    if input_dir is None:
-        # Look for requirements.yaml in parent directories
-        input_dir = output_dir.parent / ("input-" + output_dir.name.replace("arc-", ""))
-        if not input_dir.exists():
-            # Try another common pattern
-            input_dir = output_dir.parent / "input"
-        if not input_dir.exists():
-            # Give up and use output_dir
-            input_dir = output_dir
-
-    console.show("Frontend Design | Paths",
-                f"Arc: {arc_dir}\nOutput: {output_dir}\nInput: {input_dir}")
-
     try:
         # Load inputs
         console.show("Frontend Design | Loading inputs", "Reading requirements, schema, and backend design")
