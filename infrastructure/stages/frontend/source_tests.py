@@ -142,10 +142,15 @@ def prepare_source_e2e(output, catalog):
     wrapper = wrapper.replace('timeout: 30000, expect: { timeout: 5000 }, reporter: "json",',
         'timeout: sourceConfig.timeout ?? 30000, expect: sourceConfig.expect ?? { timeout: 5000 }, reporter: "json",')
     wrapper = wrapper.replace('use: { baseURL:', 'use: { ...sourceConfig.use, storageState: undefined, proxy: undefined, baseURL:')
+    wrapper = wrapper.replace('browserName: "chromium", headless: true,',
+        'browserName: sourceConfig.use?.browserName ?? "chromium", headless: sourceConfig.use?.headless ?? true,')
+    wrapper = wrapper.replace('chromiumLaunchOptions(),', 'chromiumLaunchOptions(sourceConfig.use),')
     wrapper = wrapper.replace('fullyParallel: false, retries: 0, forbidOnly: true,',
         'fullyParallel: false, retries: 0, forbidOnly: true, updateSnapshots: "none",\n'
         '  projects: sourceConfig.projects?.map(project => ({ ...project, testDir: "./tests/e2e/source", '
         'use: { ...sourceConfig.use, ...project.use, storageState: undefined, proxy: undefined, '
+        'launchOptions: chromiumLaunchOptions({ ...sourceConfig.use, ...project.use, '
+        'launchOptions: { ...sourceConfig.use?.launchOptions, ...project.use?.launchOptions } }), '
         'baseURL: `http://127.0.0.1:${frontendPort}` } })),')
     # No remote browser session/proxy may bypass login against the newly built app.
     runner = RUNNER_SOURCE.replace('ARC_E2E_DB_FILE: join(directory, "app.db")',

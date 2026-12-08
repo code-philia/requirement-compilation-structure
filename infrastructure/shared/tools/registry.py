@@ -174,6 +174,7 @@ class ToolExecutionResult:
     error: Optional[str] = None
     error_type: Optional[str] = None
     execution_time_ms: float = 0.0
+    error_details: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for logging."""
@@ -355,7 +356,8 @@ class UnifiedToolRegistry:
                 success=False,
                 error=str(e),
                 error_type=type(e).__name__,
-                execution_time_ms=execution_time
+                execution_time_ms=execution_time,
+                error_details=getattr(e, "feedback", None),
             )
 
 

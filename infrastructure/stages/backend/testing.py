@@ -31,7 +31,7 @@ class BackendChecks:
             result = capture_process([executable or self.node, *argv], cwd=self.output, timeout=self.timeout)
         except subprocess.TimeoutExpired as error:
             raise ValueError(f"Backend check timed out after {self.timeout}s") from error
-        return {"returncode": result["returncode"], "output": result["output"]}
+        return {key: result[key] for key in ("returncode", "stdout", "stderr", "output")}
 
     def build(self) -> dict:
         """Build the backend, including publication of its SQL runtime assets."""

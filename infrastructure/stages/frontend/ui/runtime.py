@@ -10,6 +10,7 @@ import re
 from infrastructure.shared.project.initialize import enable_import_case_checks
 from infrastructure.utils.files import save_text
 from infrastructure.stages.frontend.arco import configure_arco
+from infrastructure.stages.frontend.browser import publish_chromium_resolver
 
 PLAYWRIGHT_VERSION = "1.64.1"
 APPLICATION_ENTRYPOINTS = ("frontend/src/main.tsx", "frontend/src/App.tsx", "frontend/src/application.tsx", "frontend/src/pages/HomePage.tsx", "frontend/src/public-routes.tsx", "frontend/src/auth-options.ts")
@@ -40,6 +41,7 @@ export function presentationData(page: string, state: Record<string, unknown>) {
 
 PLAYWRIGHT_CONFIG = '''// Compiler-owned UI existence tests. No backend is started at this stage.
 import { defineConfig } from "@playwright/test";
+import { findChromium } from "./scripts/resolve-chromium.mjs";
 
 const port = Number(process.env.ARC_UI_PORT ?? "4173");
 const baseURL = `http://127.0.0.1:${port}`;
@@ -54,6 +56,7 @@ export default defineConfig({
   expect: { timeout: 4000 },
   reporter: "json",
   use: { baseURL, browserName: "chromium", headless: true,
+    launchOptions: { executablePath: findChromium() },
     trace: "retain-on-failure", screenshot: "only-on-failure" },
   webServer: {
     command: `node ../node_modules/vite/bin/vite.js --host 127.0.0.1 --port ${port} --strictPort`,
@@ -116,6 +119,7 @@ def prepare_frontend(output: Path) -> None:
     dependencies.setdefault("@playwright/test", PLAYWRIGHT_VERSION)
     package.setdefault("scripts", {})["test:ui"] = "playwright test --config frontend/playwright.ui.config.ts"
     save_text(path, json.dumps(package, indent=2) + "\n")
+    publish_chromium_resolver(output)
     save_text(output / "frontend/playwright.ui.config.ts", PLAYWRIGHT_CONFIG)
     adapter = output / "frontend/src/ui-runtime.ts"
     # Already accepted pages depend on this module. Stage preparation must never

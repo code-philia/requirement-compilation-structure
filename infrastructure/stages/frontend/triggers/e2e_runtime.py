@@ -6,6 +6,7 @@ their data. Business handlers and scenario assertions are generated separately."
 
 import json
 
+from infrastructure.stages.frontend.browser import publish_chromium_resolver
 from infrastructure.utils.files import save_text
 
 CONFIG = "frontend/playwright.e2e.config.ts"
@@ -13,17 +14,24 @@ FIXTURE = "frontend/tests/e2e/support/context.ts"
 RUNNER = "frontend/scripts/test-e2e.mjs"
 VITE_CONFIG = "frontend/vite.e2e.config.ts"
 
-CONFIG_SOURCE = '''import { defineConfig } from "@playwright/test";
+CONFIG_SOURCE = '''import { defineConfig, type PlaywrightTestConfig } from "@playwright/test";
+import { findChromium } from "./scripts/resolve-chromium.mjs";
 const frontendPort = process.env.ARC_E2E_FRONTEND_PORT;
 const backendPort = process.env.ARC_E2E_BACKEND_PORT;
 const database = process.env.ARC_E2E_DB_FILE;
 if (!frontendPort || !backendPort || !database) throw new Error("Use npm run test:e2e or the frontend acceptance runner");
+const chromiumPath = findChromium();
+function chromiumLaunchOptions(use: PlaywrightTestConfig["use"] = {}) {
+  const { browserName = "chromium", channel, launchOptions } = use;
+  if (browserName !== "chromium" || channel || launchOptions?.channel || launchOptions?.executablePath || !chromiumPath) return launchOptions;
+  return { ...launchOptions, executablePath: chromiumPath };
+}
 export default defineConfig({
   testDir: "./tests/e2e", outputDir: "./test-results/e2e", workers: 1,
   fullyParallel: false, retries: 0, forbidOnly: true,
   timeout: 30000, expect: { timeout: 5000 }, reporter: "json",
   use: { baseURL: `http://127.0.0.1:${frontendPort}`, browserName: "chromium", headless: true,
-    trace: "retain-on-failure", screenshot: "only-on-failure" },
+    launchOptions: chromiumLaunchOptions(), trace: "retain-on-failure", screenshot: "only-on-failure" },
   webServer: [
     { command: "node --import tsx ../backend/src/server.ts",
       url: `http://127.0.0.1:${backendPort}/api/health`, reuseExistingServer: false, timeout: 600000,
@@ -121,6 +129,7 @@ export { expect };
 
 def prepare_e2e(output):
     """Write E2E configuration, real-server launchers, isolated database fixtures, and the npm test command."""
+    publish_chromium_resolver(output)
     # String proxy shorthand rewrites Host, breaking the platform same-origin guard.
     sources = {CONFIG: CONFIG_SOURCE, RUNNER: RUNNER_SOURCE,
         VITE_CONFIG: 'import { defineConfig, mergeConfig } from "vite";\nimport base from "./vite.config";\nexport default mergeConfig(base, defineConfig({ server: { proxy: { "/api": { target: process.env.ARC_BACKEND_URL!, changeOrigin: false } } } }));\n',

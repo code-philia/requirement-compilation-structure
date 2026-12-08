@@ -1,6 +1,7 @@
 """Shared file-tool execution and public interfaces for compiler agents."""
 
 from copy import deepcopy
+from difflib import SequenceMatcher
 from pathlib import Path
 import shutil
 import sys
@@ -60,7 +61,7 @@ class FileTools:
         for prefix, root in self.reference_roots.items():
             self.available_paths.update(prefix+'/'+path for path in source_paths(root,''))
         self.available_paths = {path for path in self.available_paths if self.can_read(path)}
-        self.supplied_contents, self.read_files, self._pending = {}, {}, {}
+        self.supplied_contents, self.read_excerpts, self._pending = {}, {}, {}
         for path in self.files:
             self.path(path)
 
@@ -219,8 +220,16 @@ class FileTools:
             for path, content in self._pending.items():
                 target = self.path(path)
                 originals[path] = target.read_bytes() if target.is_file() else None
-                self.last_changes.append({"path": path,
-                    "before": read_source(target) if target.is_file() else None, "after": content})
+                before = read_source(target) if target.is_file() else None
+                if before is not None and self.stage in {"backend_implementation", "frontend_implementation"}:
+                    old_lines = [line.strip() for line in before.splitlines() if line.strip()]
+                    new_lines = [line.strip() for line in content.splitlines() if line.strip()]
+                    retained = sum(block.size for block in SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_matching_blocks())
+                    if len(old_lines) - retained >= max(20, len(old_lines) * 0.5):
+                        raise FileToolError("LARGE_REPLACEMENT_NOT_ALLOWED",
+                            "This batch replaces or deletes too much existing code. Keep unrelated code and submit only the affected local spans.",
+                            path, retained_lines=retained, total_lines=len(old_lines))
+                self.last_changes.append({"path": path, "before": before, "after": content})
             for path, content in self._pending.items():
                 save_text(self.path(path), content)
                 written.append(path)

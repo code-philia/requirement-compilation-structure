@@ -48,6 +48,9 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
     checks = BackendChecks(output)
     cached = BackendCheckCache(output, checks)
 
+    def check_types():
+        return cached.run('typecheck', [])
+
     # Initialize implementation report
     report = {
         'version': 'v1_primitive_based_implementation',
@@ -117,6 +120,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             # Create implementation agent
             agent = BackendImplementationAgent(
                 requirement_id=rid,
+                check_types=check_types,
                 primitives=primitives,
                 schema=schema,
                 output_dir=output,
@@ -144,7 +148,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                         f'Running TypeScript compilation (attempt {fix_iteration + 1}/{max_fix_iterations + 1})'
                     )
 
-                    typecheck_result = cached.run('typecheck', [])
+                    typecheck_result = check_types()
 
                     if typecheck_result['returncode'] == 0:
                         # Typecheck passed, verify build
@@ -169,7 +173,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                             # Build failed
                             if fix_iteration == 0:
                                 entry['status'] = 'BUILD_FAILED'
-                                entry['build_error'] = build_result['stderr']
+                                entry['build_error'] = build_result['output']
 
                             console.show(
                                 f'Backend Implementation | {rid} - BUILD_FAILED',
@@ -188,7 +192,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                                     "type": "build_error",
                                     "iteration": fix_iteration,
                                     "error": "Build failed",
-                                    "stderr": build_result.get('stderr', ''),
+                                    "diagnostics": build_result.get('output', ''),
                                     "instruction": (
                                         "The build failed with the errors shown above. "
                                         "Please analyze and fix the build errors."
@@ -220,7 +224,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                         # Typecheck failed
                         if fix_iteration == 0:
                             entry['status'] = 'COMPILE_FAILED'
-                            entry['typecheck_error'] = typecheck_result['stderr']
+                            entry['typecheck_error'] = typecheck_result['output']
 
                         console.show(
                             f'Backend Implementation | {rid} - COMPILE_FAILED',
@@ -239,7 +243,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                                 "type": "typecheck_error",
                                 "iteration": fix_iteration,
                                 "error": "TypeScript compilation failed",
-                                "stderr": typecheck_result.get('stderr', ''),
+                                "diagnostics": typecheck_result.get('output', ''),
                                 "instruction": (
                                     "TypeScript compilation failed with the errors shown above. "
                                     "Please analyze and fix the type errors."
@@ -299,14 +303,14 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                  'Running final compilation checks')
 
     final_checks = {
-        'typecheck': cached.run('typecheck', []),
+        'typecheck': check_types(),
         'build': checks.build()
     }
 
     all_passed = all(check['returncode'] == 0 for check in final_checks.values())
 
     report['final_checks'] = {
-        name: {'passed': check['returncode'] == 0, 'stderr': check.get('stderr', '')[:1000]}
+        name: {'passed': check['returncode'] == 0, 'output': check.get('output', '')[:6000]}
         for name, check in final_checks.items()
     }
 
@@ -322,18 +326,17 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             console.show(f'Backend Implementation | Global fix attempt {fix_attempt}/3',
                         f'Fixing {", ".join(failed_checks)} errors')
 
-            # Prepare feedback for the last successful requirement's agent
-            last_rid = accepted[-1] if accepted else None
-            if not last_rid:
-                break
-
-            # Get the agent from the last successful requirement
+            # Use the most recent requirement that actually submitted code.
+            last_rid = next((rid for rid in reversed(order)
+                             if any(report['requirements'].get(rid, {}).get(key) for key in ('code_files', 'changed_files'))),
+                            accepted[-1])
             primitives = get_requirement_primitives(design, last_rid)
 
             if not primitives:
                 break
             fix_agent = BackendImplementationAgent(
                 requirement_id=last_rid,
+                check_types=check_types,
                 primitives=primitives,
                 schema=schema,
                 output_dir=output,
@@ -357,9 +360,9 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
 
             # Add error details
             if 'typecheck' in failed_checks:
-                error_feedback['typecheck_error'] = final_checks['typecheck'].get('stderr', '')
+                error_feedback['typecheck_error'] = final_checks['typecheck'].get('output', '')
             if 'build' in failed_checks:
-                error_feedback['build_error'] = final_checks['build'].get('stderr', '')
+                error_feedback['build_error'] = final_checks['build'].get('output', '')
 
             try:
                 fix_result = fix_agent.run(error_feedback, console=console, max_turns=20)
@@ -374,19 +377,24 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                             f'Attempt {fix_attempt}')
 
                 final_checks = {
-                    'typecheck': cached.run('typecheck', []),
+                    'typecheck': check_types(),
                     'build': checks.build()
                 }
 
                 all_passed = all(check['returncode'] == 0 for check in final_checks.values())
 
                 report['final_checks'] = {
-                    name: {'passed': check['returncode'] == 0, 'stderr': check.get('stderr', '')[:1000]}
+                    name: {'passed': check['returncode'] == 0, 'output': check.get('output', '')[:6000]}
                     for name, check in final_checks.items()
                 }
                 report['final_fix_attempts'] = fix_attempt
 
                 if all_passed:
+                    entry = report['requirements'][last_rid]
+                    if entry['status'] != 'COMPLETE':
+                        entry.update(fix_result, recovered_by_final_build=True)
+                        report['summary']['completed'] += 1
+                        report['summary']['failed'] -= 1
                     console.show('Backend Implementation | Final fix successful',
                                 f'Build passed after {fix_attempt} attempt(s)')
                     break

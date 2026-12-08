@@ -154,6 +154,9 @@ class BaseAgent:
     def tool_error_feedback(self, call, error):
         """Return local argument diagnostics without echoing a large failed proposal."""
         result = {"type": type(error).__name__, "message": str(error)}
+        details = getattr(error, "feedback", None)
+        if isinstance(details, dict):
+            result.update(details)
         if isinstance(error,TypeError) and call.function.name in self.tools:
             schema = self.tools[call.function.name].parameters
             result.update(required_arguments=schema.get('required',[]),
@@ -186,7 +189,7 @@ class BaseAgent:
                     '3. No trailing commas: {"a": 1, "b": 2}, NOT {"a": 1, "b": 2,}\n'
                     '4. Escape special characters in strings: "line\\n", "quote\\"", "backslash\\\\"\n'
                     '5. For large content, verify JSON is valid before submitting\n'
-                    '6. If content is too large (>5000 chars), split into multiple smaller calls\n\n'
+                    '6. If the response was truncated, send independent file edits in separate calls. Preserve each coherent code block.\n\n'
                     'Retry ONLY this failed call with valid JSON. Other successful calls remain saved.'
                 )
             )

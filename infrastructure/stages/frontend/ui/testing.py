@@ -1,6 +1,7 @@
 """Deterministic UI existence suites and bounded browser/typecheck commands."""
 
 from infrastructure.shared.agent.feedback import CheckFailure
+from infrastructure.stages.frontend.browser import CHROMIUM_RESOLVER, publish_chromium_resolver
 
 import json
 import os
@@ -107,7 +108,16 @@ class FrontendChecks:
             raise ValueError(f"Frontend check timed out after {timeout or self.timeout}s") from error
 
     def install_browser(self) -> None:
-        """Install the Chromium version selected by the workspace Playwright package."""
+        """Reuse an installed Chromium, downloading the workspace version only when needed."""
+        if not (self.output / CHROMIUM_RESOLVER).is_file():
+            publish_chromium_resolver(self.output)
+        probe = self.execute([CHROMIUM_RESOLVER], timeout=60)
+        if probe["returncode"]:
+            raise ValueError(f"Unable to locate Chromium: {probe['output']}")
+        browser = json.loads(probe["stdout"])
+        if browser:
+            print(f"Using installed Chromium: {browser}", flush=True)
+            return
         print("Installing Playwright Chromium browser...", flush=True)
         result = self.execute(["node_modules/@playwright/test/cli.js", "install", "chromium"], timeout=600)
         print(result["output"], flush=True)
