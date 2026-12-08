@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from infrastructure.stages.backend.evidence import load_evidence, scoped_evidence
+from infrastructure.shared.project.authorization_matrix import MATRIX_MODULE, catalog_global_roles
 
 from infrastructure.stages.database.obligations.records import check_symbols
 from infrastructure.utils.files import read_artifact
@@ -63,4 +64,28 @@ def requirement_context(tree, rid: str) -> dict:
         "validation_data": data_context(getattr(tree,"validation_data",{}),rid),
         "independent_acceptance_findings": [item for item in getattr(tree,"acceptance_findings",[]) if rid in item["requirements"]],
         "backend_evidence": scoped_evidence(getattr(tree,"backend_evidence",{}),rid),
+        "authorization_matrix": authorization_context(tree, rid),
         "backend_foundation": getattr(tree,"backend_foundation",{"enabled":False})}
+
+
+def authorization_context(tree, rid):
+    """Expose local policy references alongside the system-wide source of authority."""
+    evidence = getattr(tree, "backend_evidence", {})
+    if not evidence.get("authorization"):
+        return {}
+    local = scoped_evidence(evidence, rid)
+    authorization = local["authorization"]
+    catalog = authorization["catalog"]
+    return {
+        "module": MATRIX_MODULE,
+        "resources": [{"id": entry["id"], "name": entry.get("name")} for entry in catalog["resources"]],
+        "actions": [{"id": entry["id"], "name": entry.get("name")} for entry in catalog["actions"]],
+        "global_roles": catalog_global_roles(catalog),
+        "requirement_policy_references": local["requirement"]["authorization"],
+        "related_resource_policies": authorization["policies"],
+        "instruction": (
+            "The generated module evaluates the entire source matrix for every trusted principal. "
+            "Local policy references identify resource/action usage and do not limit the module's roles. "
+            "Use canonical resource and action IDs even for covered routes without local references."
+        ),
+    }

@@ -156,12 +156,23 @@ class PrimitiveCompletionAgent(BaseAgent):
                 "3. Call finish_completion when all primitives are completed"
             ]
         }
+        if matrix := self.requirement.get("authorization_matrix"):
+            prompt["authorization_matrix"] = matrix
+            prompt["instructions"].append(
+                "For each API (not DB helpers), supply authorization. Use kind=matrix plus canonical resource "
+                "and action when the API accesses a protected resource. Domain-specific actions come from the "
+                "catalog, not just the HTTP verb. Use kind=public or kind=session only with a source-backed "
+                "reason, for example a login entry point or the current session query."
+            )
 
         return json.dumps(prompt, ensure_ascii=False, indent=2)
 
     def build_tools(self) -> list[AgentTool]:
         """Build tools for completing primitives."""
         tools = []
+        matrix = self.requirement.get("authorization_matrix", {})
+        resources = {entry["id"] for entry in matrix.get("resources", [])}
+        actions = {entry["id"] for entry in matrix.get("actions", [])}
 
         # complete_primitive
         def complete_handler(
@@ -169,7 +180,8 @@ class PrimitiveCompletionAgent(BaseAgent):
             request_schema: dict,
             response_schema: dict,
             precondition: str,
-            postcondition: str
+            postcondition: str,
+            authorization: dict | None = None,
         ):
             """Complete a primitive with Request/Response and conditions."""
             # Find the Declaration Stage primitive
@@ -189,6 +201,19 @@ class PrimitiveCompletionAgent(BaseAgent):
                 "precondition": precondition,
                 "postcondition": postcondition
             }
+            if matrix and phase1_prim["type"] == "api":
+                if not isinstance(authorization, dict):
+                    raise ValueError("Supply authorization for this API")
+                kind = authorization.get("kind")
+                if kind == "matrix":
+                    resource, action = authorization.get("resource"), authorization.get("action")
+                    if not isinstance(resource, str) or resource not in resources or not isinstance(action, str) or action not in actions:
+                        raise ValueError("Use a canonical matrix resource and action from the catalog")
+                    completed["authorization"] = {"kind": "matrix", "resource": resource, "action": action}
+                elif kind in ("public", "session") and isinstance(authorization.get("reason"), str) and authorization["reason"].strip():
+                    completed["authorization"] = {"kind": kind, "reason": authorization["reason"]}
+                else:
+                    raise ValueError("Use kind=matrix, or supply a source-backed reason for kind=public or kind=session")
 
             for index, entry in enumerate(self.completed_primitives):
                 if entry["id"] == primitive_id:
@@ -208,7 +233,12 @@ class PrimitiveCompletionAgent(BaseAgent):
                     "request_schema": {"type": "object", "description": "Request/Input schema (JSON schema)"},
                     "response_schema": {"type": "object", "description": "Response/Output schema (JSON schema)"},
                     "precondition": {"type": "string", "description": "Precondition description"},
-                    "postcondition": {"type": "string", "description": "Postcondition description"}
+                    "postcondition": {"type": "string", "description": "Postcondition description"},
+                    **({"authorization": {"type": "object", "description": "API authorization classification",
+                                          "properties": {"kind": {"type": "string", "enum": ["matrix", "session", "public"]},
+                                                         "resource": {"type": "string"}, "action": {"type": "string"},
+                                                         "reason": {"type": "string"}},
+                                          "required": ["kind"], "additionalProperties": False}} if matrix else {})
                 },
                 "required": ["primitive_id", "request_schema", "response_schema", "precondition", "postcondition"],
                 "additionalProperties": False

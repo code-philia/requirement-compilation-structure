@@ -2,12 +2,13 @@
 
 from pathlib import Path
 
-from infrastructure.stages.backend.context import load_context
+from infrastructure.stages.backend.context import authorization_context, load_context
 from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
 from infrastructure.stages.backend.testing import BackendChecks
 from infrastructure.stages.backend.check_cache import BackendCheckCache
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.project.dependencies import install_dependencies
+from infrastructure.shared.project.authorization_matrix import MATRIX_FILES, publish_authorization_matrix
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 from infrastructure.pipeline.backend_design import load_backend_design, get_requirement_primitives
@@ -37,6 +38,9 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                  'Loading backend design and schema')
     tree, schema = load_context(arc_dir)
     design = load_backend_design(arc_dir)
+    authorization = tree.backend_evidence.get("authorization")
+    if authorization and any(not (output / path).is_file() for path in MATRIX_FILES):
+        publish_authorization_matrix(output, authorization)
 
     # Initialize module structure (no longer pre-generating module IDs)
     order = tree.leaves
@@ -53,9 +57,12 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
 
     def source_context(rid):
         review = tree.database_designs.get(rid, {})
-        return {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
+        context = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
                 **{key: review[key] for key in ("obligation", "authorization", "workflow", "business_prerequisites")
                    if key in review}}
+        if authorization:
+            context["authorization_matrix"] = authorization_context(tree, rid)
+        return context
 
     # Initialize implementation report
     report = {

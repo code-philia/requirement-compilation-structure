@@ -11,6 +11,8 @@ from infrastructure.shared.agent.feedback import CheckFailure
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.project.dependencies import install_dependencies
+from infrastructure.shared.project.authorization_matrix import MATRIX_FILES, MATRIX_MODULE, publish_authorization_matrix
+from infrastructure.stages.backend.evidence import load_evidence
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent
 from infrastructure.stages.database.file_agent import DatabaseFileAgent
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES
@@ -97,6 +99,7 @@ def synchronize_loaders(arc_dir, schema):
 class DatabaseBuildAgent(DatabaseFileAgent):
     """SQL writes and evidence-backed schema edits share one native tool loop."""
 
+    compact_history = True
     repair_budget = 10
 
     def __init__(self, arc_dir, schema, raw, **options):
@@ -120,7 +123,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
             paths.add('backend/src/app.ts')
         files = FileTools(arc_dir.parent, ['backend/src/db', 'backend/src/auth', 'backend/src/app.ts', 'backend/scripts', 'backend/src/server.ts',
             'package.json', 'backend/package.json', 'backend/tsconfig.json'],
-            stage='database', files=sorted(paths), writable=paths, readable=paths, discovery=True)
+            stage='database', files=sorted(paths), writable=paths - MATRIX_FILES, readable=paths, discovery=True)
         files.defer_context_files = True
         files.replaceable_files = {p for p in paths if p.endswith('.sql')}
         self.design = DatabaseDesignAgent(schema, {}, mode='implementation',
@@ -346,13 +349,22 @@ class DatabaseBuildAgent(DatabaseFileAgent):
 def implement_database(arc_dir, pause=False, max_turns=60):
     schema, raw = read_artifact(arc_dir, 'db_schema.json'), read_artifact(arc_dir, 'requirements.json')
     console = DemoConsole(pause)
+    authorization = load_evidence(arc_dir).get("authorization")
+    publish_authorization_matrix(arc_dir.parent, authorization)
     synchronize_loaders(arc_dir, schema)
     install_dependencies(arc_dir.parent)
     try:
         agent = DatabaseBuildAgent(arc_dir, schema, raw, model=TextModel(json_mode=False))
-        result = agent.run({'task': 'Implement schema batches, then the reviewed insertion IR.', 'template_auth':agent.authentication,
+        task = {'task': 'Implement schema batches, then the reviewed insertion IR.', 'template_auth':agent.authentication,
             'schema_inventory': {name: list(entity['fields']) for name, entity in schema['entities'].items()},
-            'schema_batches': agent.batches}, max_turns=max_turns, console=console, label='Implement database')
+            'schema_batches': agent.batches}
+        if authorization:
+            task['authorization_matrix'] = {
+                'module': MATRIX_MODULE,
+                'instruction': 'The compiler has installed the global policy. Preserve canonical role IDs and unit '
+                               'bindings from source data in the trusted session principal; business handlers use the matrix later.',
+            }
+        result = agent.run(task, max_turns=max_turns, console=console, label='Implement database')
         save_json(arc_dir / 'db_schema.json', schema)
         save_json(arc_dir / 'db_requirement_support.json', schema['requirement_support'])
         report = {'status': 'GREEN', 'entities': len(schema['entities']), 'turns': result['turns']}

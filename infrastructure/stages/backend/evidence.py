@@ -1,16 +1,42 @@
 """Read versioned authorization/process evidence without business-specific inference."""
 
 import csv
+import configparser
 import hashlib
 import json
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from infrastructure.shared.project.authorization_matrix import catalog_global_roles
 from infrastructure.stages.requirements.images import input_file, requirement_nodes
 from infrastructure.utils.files import read_artifact
 
 NS = {"b": "http://www.omg.org/spec/BPMN/20100524/MODEL"}
 SCOPES = {"all", "own", "unit", "unit_tree", "assigned"}
+AUTHORIZATION_MODEL = {
+    "request_definition": {"r": "sub,unit,obj,act,owner,rec_unit,assignee"},
+    "policy_definition": {"p": "role,obj,act,scope,eft"},
+    "role_definition": {"g": "_,_,_", "g2": "_,_"},
+    "policy_effect": {"e": "some(where(p.eft==allow))&&!some(where(p.eft==deny))"},
+    "matchers": {"m": 'g(r.sub,p.role,r.unit)&&r.obj==p.obj&&r.act==p.act&&'
+                 '(p.scope=="all"||(p.scope=="own"&&r.owner==r.sub)||'
+                 '(p.scope=="unit"&&r.rec_unit==r.unit)||(p.scope=="unit_tree"&&'
+                 'g2(r.rec_unit,r.unit))||(p.scope=="assigned"&&r.assignee==r.sub))'},
+}
+
+
+def validate_authorization_model(text):
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read_string(text)
+    except configparser.Error as error:
+        raise ValueError("Invalid reference/authorization/model.conf") from error
+    sections = {section: {key: "".join(value.split()) for key, value in config[section].items()}
+                for section in config.sections()}
+    if sections != AUTHORIZATION_MODEL:
+        raise ValueError("Unsupported authorization model: expected the bundle domain-RBAC model")
+
+
 SUPPORTED_GATEWAYS = {"exclusiveGateway", "parallelGateway"}
 def workflow_shape(process):
     """Describe topology only; BPMN evidence does not prove runtime support."""
@@ -32,21 +58,21 @@ def compile_evidence(raw, input_dir):
         evidence["source_hashes"][relative] = hashlib.sha256(data).hexdigest()
         return data.decode("utf-8-sig")
     catalog_path = "reference/authorization/catalog.json"
-    if (root / catalog_path).exists():
+    if (root / "reference/authorization").exists():
         catalog = json.loads(read(catalog_path))
         ids = {}
         for key in ("roles", "resources", "actions", "units"):
             rows = catalog.get(key)
-            if not isinstance(rows, list) or any(not isinstance(row.get("id"), str) for row in rows):
+            if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                                                 or not row["id"].strip() for row in rows):
                 raise ValueError(f"Invalid authorization catalog: {key}")
             ids[key] = {row["id"] for row in rows}
             if len(ids[key]) != len(rows):
                 raise ValueError(f"Duplicate authorization catalog IDs: {key}")
         model = read("reference/authorization/model.conf")
-        if "r = sub, unit, obj, act, owner, rec_unit, assignee" not in model or "g = _, _, _" not in model or "p = role, obj, act, scope, eft" not in model:
-            raise ValueError("Unsupported authorization model: expected bundle domain-RBAC request contract")
-        policies, hierarchy = [], []
-        for row in csv.reader(read("reference/authorization/policy.csv").splitlines(), skipinitialspace=True):
+        validate_authorization_model(model)
+        policies, hierarchy, memberships = [], [], []
+        for row in csv.reader(read("reference/authorization/policy.csv").splitlines(), skipinitialspace=True, strict=True):
             if not row:
                 continue
             row = [value.strip() for value in row]
@@ -57,6 +83,8 @@ def compile_evidence(raw, input_dir):
                 policies.append({"role": role, "resource": resource, "action": action, "scope": scope, "effect": effect})
             elif row[0] == "g2" and len(row) == 3 and set(row[1:]) <= ids["units"]:
                 hierarchy.append(row[1:])
+            elif row[0] == "g" and len(row) == 4 and row[1] and row[2] in ids["roles"] and row[3] in ids["units"]:
+                memberships.append({"subject": row[1], "role": row[2], "unit": row[3]})
             else:
                 raise ValueError(f"Unsupported authorization policy row: {row}")
         units = {row["id"]: row for row in catalog["units"]}
@@ -70,7 +98,9 @@ def compile_evidence(raw, input_dir):
         expected_hierarchy={(code,row.get("parent")) for code,row in units.items() if row.get("parent") is not None}
         if set(map(tuple,hierarchy)) != expected_hierarchy:
             raise ValueError("Authorization catalog/policy organization hierarchies disagree")
-        evidence["authorization"] = {"catalog": catalog, "model": model, "policies": policies, "hierarchy": hierarchy}
+        global_roles = catalog_global_roles(catalog)
+        evidence["authorization"] = {"catalog": catalog, "model": model, "policies": policies,
+                                     "hierarchy": hierarchy, "memberships": memberships, "global_roles": global_roles}
         evidence["enabled"] = True
         if policies and all(row["scope"] == "all" for row in policies):
             evidence["diagnostics"].append({"code": "POLICY_SCOPE_REQUIRES_SEMANTIC_REVIEW", "message": "All source policies use all. Prose/scenarios may impose an additional tenant/unit boundary; normalize it explicitly."})
@@ -150,14 +180,20 @@ def compile_evidence(raw, input_dir):
             if not process or path != process["source"] or (nid and nid not in process["nodes"]):
                 raise ValueError(f"{node['id']}: unresolved process reference {reference}")
             processes.append(pid)
-        for row in description.get("authorization", []) or []:
-            if row not in all_policy_rows:
+        authorization = description.get("authorization", []) or []
+        if not isinstance(authorization, list) or not all(isinstance(row, str) for row in authorization):
+            raise ValueError(f"{node['id']}: description.authorization must contain CSV policy rows")
+        references = []
+        for row in authorization:
+            normalized = ", ".join(cell.strip() for cell in next(csv.reader([row], skipinitialspace=True, strict=True)))
+            if normalized not in all_policy_rows:
                 raise ValueError(f"{node['id']}: unresolved authorization reference {row}")
+            references.append(normalized)
         evidence["nodes"][node["id"]] = {"id": node["id"], "name": node.get("name", ""),
             "text": description.get("text", "").split("[explore-ui]", 1)[0],
             "observed_ui_text": description.get("text", "").partition("[explore-ui]")[2],
             "dependencies": node.get("dependencies", []), "processes": list(dict.fromkeys(processes)),
-            "authorization": description.get("authorization", []), "er": description.get("er", []),
+            "authorization": list(dict.fromkeys(references)), "er": description.get("er", []),
             "scenarios": node.get("scenarios", []), "children": [c["id"] for c in node.get("children", []) or []]}
     for node in evidence["nodes"].values():
         if not set(node["dependencies"]) <= set(evidence["nodes"]):
