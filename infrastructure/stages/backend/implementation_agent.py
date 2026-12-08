@@ -106,6 +106,7 @@ class BackendImplementationAgent(BaseAgent):
         self.max_turns = max_turns
 
         self.implementation_complete = False
+        self.verification = None
         self.code_files = {}
         self.tool_adapter = None
 
@@ -120,7 +121,7 @@ class BackendImplementationAgent(BaseAgent):
 
         return base_prompt
 
-    def build_user_prompt(self, task: dict) -> str:
+    def build_user_prompt(self, task: dict) -> dict:
         """Build implementation task prompt."""
         # Build schema inventory for reference
         schema_inventory = {}
@@ -156,6 +157,8 @@ class BackendImplementationAgent(BaseAgent):
             ]
         }
 
+        if task:
+            prompt["implementation_task"] = task
         return prompt
 
     def build_tools(self) -> list:
@@ -174,8 +177,6 @@ class BackendImplementationAgent(BaseAgent):
 
         # Define finish_implementation tool
         def finish_handler(summary: str):
-            self.implementation_complete = True
-
             # Collect all written code files
             self.code_files = self._collect_code_files()
 
@@ -186,13 +187,15 @@ class BackendImplementationAgent(BaseAgent):
                 self.schema
             )
 
-            if not verification["satisfied"]:
+            if verification["satisfied"] is False:
                 raise ValueError(
                     f"Obligation verification failed:\n"
                     f"{json.dumps(verification, indent=2)}\n"
                     f"Fix the implementation to satisfy all obligations."
                 )
 
+            self.verification = verification
+            self.implementation_complete = True
             return {
                 "status": "complete",
                 "summary": summary,
@@ -259,6 +262,9 @@ class BackendImplementationAgent(BaseAgent):
         """
         if max_turns is None:
             max_turns = self.max_turns
+        self.implementation_complete = False
+        self.code_files = {}
+        self.verification = None
 
         if console:
             console.show(
@@ -267,8 +273,7 @@ class BackendImplementationAgent(BaseAgent):
             )
 
         try:
-            self.start(task)
-            self.run_loop(max_turns=max_turns)
+            self.run_loop(task, max_turns=max_turns)
         except AgentLoopExhausted:
             if not self.implementation_complete:
                 return {
@@ -280,7 +285,8 @@ class BackendImplementationAgent(BaseAgent):
             "status": "COMPLETE",
             "requirement_id": self.requirement_id,
             "primitives_implemented": len(self.primitives),
-            "code_files": list(self.code_files.keys())
+            "code_files": list(self.code_files.keys()),
+            "verification": self.verification,
         }
 
         if console:
@@ -291,13 +297,14 @@ class BackendImplementationAgent(BaseAgent):
 
         return result
 
-    def run_loop(self, *, max_turns: int):
+    def run_loop(self, input: dict, *, max_turns: int = 20, tool_choice: str | dict = "auto"):
         """Execute implementation loop until finish_implementation is called."""
+        self.start(input)
         for turn in range(max_turns):
             if self.implementation_complete:
                 return
 
-            message = self.step()
+            message = self.step(tool_choice=tool_choice)
 
             if not message.tool_calls:
                 raise AgentLoopExhausted(

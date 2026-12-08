@@ -7,7 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 from typing import List, Dict, Optional
-from infrastructure.shared.agent import BaseAgent, AgentLoopExhausted, AgentTool
+from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.agent.tools import FileTools
 from .error_analyzer import TypeScriptErrorAnalyzer, ErrorCluster
 
@@ -345,7 +345,7 @@ This requirement includes {len(attachments)} UI reference screenshot(s).
 
         return base_prompt
 
-    def build_user_prompt(self, task: dict) -> str:
+    def build_user_prompt(self, task: dict) -> dict:
         """Build implementation task prompt."""
         elements_by_type = {}
         for elem in self.ui_elements.values():
@@ -404,7 +404,8 @@ This requirement includes {len(attachments)} UI reference screenshot(s).
                         "Use Arco Design components to replicate what you see in the screenshots as closely as possible."
                     )
 
-        # Return dict, not JSON string - BaseAgent.start() will handle serialization
+        if task:
+            prompt["repair_feedback"] = task
         return prompt
 
     def build_tools(self) -> list:
@@ -642,8 +643,8 @@ This requirement includes {len(attachments)} UI reference screenshot(s).
 
         # Finish tool
         def finish_handler(summary: str):
-            self.implementation_complete = True
             self.code_files = self._collect_code_files()
+            self.implementation_complete = True
 
             return {
                 "status": "complete",
@@ -694,19 +695,19 @@ This requirement includes {len(attachments)} UI reference screenshot(s).
 
     def run(self, task: dict, console=None, max_turns: int = None) -> dict:
         """Run the implementation loop."""
-        max_turns = max_turns or self.max_turns
+        max_turns = self.max_turns if max_turns is None else max_turns
+        self.implementation_complete = False
+        self.code_files = {}
 
         try:
-            result = self.run_loop(input=task, max_turns=max_turns)
-
-            return {
-                "status": "COMPLETE" if self.implementation_complete else "INCOMPLETE",
-                "result": result,
-                "code_files": self.code_files,
-                "fix_attempts": self.fix_attempts
-            }
-
-        except AgentLoopExhausted:
+            self.start(task)
+            for _ in range(max_turns):
+                message = self.step()
+                if not message.tool_calls:
+                    return {"status": "INCOMPLETE", "error": "Agent stopped before finish_implementation"}
+                self.execute_tools(message)
+                if self.implementation_complete:
+                    return {"status": "COMPLETE", "code_files": self.code_files, "fix_attempts": self.fix_attempts}
             return {
                 "status": "EXHAUSTED",
                 "error": f"Reached maximum turns ({max_turns})",

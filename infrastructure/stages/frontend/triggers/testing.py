@@ -17,10 +17,10 @@ def test_path(rid):
 
 class E2EChecks(FrontendChecks):
     """Real-app Playwright checks with isolated test data."""
-    def typecheck(self, files, full_source=True):
+    def typecheck(self, files, full_source=True, *, test_roots=("frontend/tests/ui", "frontend/tests/e2e"),
+                  source_files=("src/**/*.ts", "src/**/*.tsx")):
         """Compile UI and E2E tests, optionally restricting application sources during test generation."""
-        return super().typecheck(files, test_roots=("frontend/tests/ui", "frontend/tests/e2e"),
-            source_files=("src/**/*.ts", "src/**/*.tsx") if full_source else ())
+        return super().typecheck(files, test_roots=test_roots, source_files=source_files if full_source else ())
 
     def test_filters(self, files):
         return files

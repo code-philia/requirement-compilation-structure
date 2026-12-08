@@ -461,7 +461,8 @@ class UIObligationPropagator:
         """Get relevant database schema."""
         relevant_entities = {}
         for api in backend_apis.values():
-            for field in api.get("read", []) + api.get("write", []):
+            obligation = api.get("data_obligation", api)
+            for field in obligation.get("read", []) + obligation.get("write", []):
                 if "." in field:
                     entity_name = field.split(".")[0]
                     if entity_name in self.schema.get("entities", {}):

@@ -163,12 +163,13 @@ class SourceE2EChecks(E2EChecks):
             raise ValueError('SOURCE_TEST_TIMEOUT_SECONDS must be positive')
         self.catalog = catalog
 
-    def typecheck(self, files, full_source=True):
+    def typecheck(self, files, full_source=True, *, test_roots=("frontend/tests/ui", "frontend/tests/e2e"),
+                  source_files=("src/**/*.ts", "src/**/*.tsx")):
         self.catalog.verify()
         # The published suite runs through its Playwright transform, exactly as
         # declared by the source package. Do not impose the app's strict TS policy
         # on external test helpers; only production frontend sources are compiled here.
-        return super().typecheck([],full_source=full_source)
+        return super().typecheck([], full_source=full_source, test_roots=test_roots, source_files=source_files)
 
     def tests(self, files):
         self.catalog.verify()

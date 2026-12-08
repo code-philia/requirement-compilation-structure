@@ -191,7 +191,12 @@ class PrimitiveCompletionAgent(BaseAgent):
                 "postcondition": postcondition
             }
 
-            self.completed_primitives.append(completed)
+            for index, entry in enumerate(self.completed_primitives):
+                if entry["id"] == primitive_id:
+                    self.completed_primitives[index] = completed
+                    break
+            else:
+                self.completed_primitives.append(completed)
             return {"status": "completed", "primitive_id": primitive_id}
 
         tools.append(AgentTool(
@@ -215,6 +220,9 @@ class PrimitiveCompletionAgent(BaseAgent):
         # finish_completion
         def finish_handler():
             """Signal Completion Stage completion."""
+            missing = {p["id"] for p in self.declared_primitives} - {p["id"] for p in self.completed_primitives}
+            if missing:
+                raise ValueError(f"Complete these primitives before finishing: {', '.join(sorted(missing))}")
             self.finished = True
             return {
                 "status": "completion_complete",

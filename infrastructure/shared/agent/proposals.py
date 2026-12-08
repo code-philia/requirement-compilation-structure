@@ -72,9 +72,6 @@ def propose_json(model, instructions, request, accept, console, label, max_attem
                 request["context_candidates"] = discovery.candidates
                 response = model.generate_json(prompt, request)
             accepted = accept(response)
-            checkpoint(task=label, action=f"Accept design proposal {attempt}",
-                details={"attempt": attempt, "sections": list(response) if isinstance(response, dict) else []})
-
             # Log to debugging session
             debug_session = get_debug_session()
             if debug_session:
@@ -90,12 +87,13 @@ def propose_json(model, instructions, request, accept, console, label, max_attem
         except RESPONSE_ERRORS as error:
             feedback = response_feedback(error, response)
             feedback["failed_attempt"] = attempt
-            checkpoint(task=label, action=f"Reject design proposal {attempt}", status="REJECTED", details=feedback)
             console.show(f"{label} | Repair feedback", json.dumps(feedback, ensure_ascii=False, indent=2))
 
             # Log to debugging session
             debug_session = get_debug_session()
             if debug_session:
+                debug_session.checkpoint(f"{label}: Reject design proposal {attempt}",
+                                         stage=label, status="REJECTED", details=feedback)
                 debug_session.log_design_attempt(
                     stage=label,
                     attempt=attempt,
