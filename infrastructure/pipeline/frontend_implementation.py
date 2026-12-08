@@ -9,6 +9,7 @@ import subprocess
 import traceback
 from pathlib import Path
 
+from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.frontend.implementation_agent import FrontendImplementationAgent
 from infrastructure.stages.frontend.implementation_tests import FrontendImplementationWithTests
 from infrastructure.stages.requirements.images import requirement_image_records
@@ -250,7 +251,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     if (arc_dir / "backend_design.json").is_file():
         backend = read_artifact(arc_dir, "backend_design.json")
         for owner, design in backend.get("requirements", {}).items():
-            if design.get("status") != "COMPLETE":
+            if design.get("status") not in {"COMPLETE", "PARTIAL"}:
                 continue
             for primitive in design.get("primitives", []):
                 if primitive.get("type") == "api" and primitive.get("id"):
@@ -349,6 +350,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     console.show('Frontend Implementation | Tests',
                  f"{report['test_preparation']['test_count']} bound E2E spec files")
 
+    backend_sources = BackendApiSources(output_dir)
     for idx, rid in enumerate(tree.leaves, 1):
         previous = previous_requirements.get(rid, {})
         if previous.get("status") in {"COMPLETE", "SKIPPED"}:
@@ -429,6 +431,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         
         # Implement using frontend agent with global error analysis
         try:
+            contracts = {api_id: api_contracts.get(api_id, []) for api_id in sorted(api_ids)}
             agent = FrontendImplementationAgent(
                 requirement_id=rid,
                 ui_elements=ui_elements,
@@ -438,7 +441,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 arc_dir=arc_dir,
                 requirement=requirement,
                 scenario_steps=scenario_steps,
-                api_contracts={api_id: api_contracts.get(api_id, []) for api_id in sorted(api_ids)},
+                api_contracts=contracts,
+                api_implementations={api_id: backend_sources.locate(api_id, variants)
+                                     for api_id, variants in contracts.items()},
                 design_warnings=warnings,
                 image_records=requirement_image_records(tree, rid),
                 acceptance_specs=test_manager.prompt_specs(rid),

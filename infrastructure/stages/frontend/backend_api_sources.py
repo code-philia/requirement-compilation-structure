@@ -1,0 +1,129 @@
+"""Locate backend source evidence for declared APIs without scanning it with a model."""
+
+from collections import defaultdict
+from pathlib import Path
+import re
+
+from infrastructure.shared.agent.files import source_paths
+from infrastructure.utils.files import read_source
+
+
+METHOD = r"get|post|put|patch|delete|head|options"
+ROUTE = re.compile(
+    rf"(?m)^[ \t]*(?:[\w$.]+\.)"
+    rf"(?:(?P<direct>{METHOD})\(\s*|authorized\(\s*['\"](?P<protected>{METHOD})['\"]\s*,\s*)"
+    r"['\"](?P<path>/[^'\"\r\n]*)['\"]\s*,"
+)
+REGISTRY = re.compile(
+    r"(?m)^[ \t]*register(?:Authorized|Public)?Endpoint\(\s*[\w$.]+\s*,\s*['\"](?P<id>[^'\"\r\n]+)['\"]"
+)
+IMPORT = re.compile(r"(?m)^\s*import\s*\{([^{}]+)\}\s*from\s*['\"](\.[^'\"]+)['\"]")
+DEFINITION = re.compile(r"(?m)^(?:export\s+)?(?:async\s+)?(?:function|const)\s+(\w+)\b")
+PARAMETER = re.compile(r"(?<=/)(?::[\w]+|\{[\w]+\})(?=/|$)")
+
+
+def _route_key(method, route):
+    return method.lower(), PARAMETER.sub("{}", route.rstrip("/") or "/")
+
+
+class BackendApiSources:
+    """Index direct route registrations and statically imported helpers."""
+
+    def __init__(self, output):
+        self.output = Path(output).resolve()
+        self.sources = {}
+        self.routes = defaultdict(list)
+        self.registrations = defaultdict(list)
+        for relative in source_paths(self.output, "backend/src"):
+            if not relative.endswith((".ts", ".js")) or relative.endswith(".d.ts"):
+                continue
+            try:
+                source = read_source(self.output / relative)
+            except (OSError, UnicodeError):
+                continue
+            self.sources[relative] = source
+            matches = sorted([*ROUTE.finditer(source), *REGISTRY.finditer(source)], key=lambda match: match.start())
+            for index, match in enumerate(matches):
+                start = source.count("\n", 0, match.start())
+                end = source.count("\n", 0, matches[index + 1].start()) if index + 1 < len(matches) else None
+                excerpt = {"kind": "route", **self._snippet(relative, start, end)}
+                if match.re is REGISTRY:
+                    self.registrations[match["id"]].append(excerpt)
+                else:
+                    self.routes[_route_key(match["direct"] or match["protected"], match["path"])].append(excerpt)
+
+    def _snippet(self, path, start, stop=None, *, limit=40):
+        lines = self.sources[path].splitlines()
+        end = min(len(lines), start + limit, len(lines) if stop is None else stop)
+        indent = len(lines[start]) - len(lines[start].lstrip())
+        for index in range(start + 1, end):
+            line = lines[index]
+            if line.strip() and len(line) - len(line.lstrip()) == indent and re.fullmatch(
+                r"\s*\}(?:\)*;?)\s*", line
+            ):
+                end = index + 1
+                break
+        return {"path": path, "start_line": start + 1, "end_line": end,
+                "source": "\n".join(lines[start:end])[:3500]}
+
+    def _helpers(self, route):
+        path, body = route["path"], route["source"]
+        files_for_symbol = {match[1]: path for match in DEFINITION.finditer(self.sources[path])}
+        for match in IMPORT.finditer(self.sources[path]):
+            target = (self.output / path).parent / match[2]
+            target = target.resolve()
+            if not target.is_relative_to(self.output):
+                continue
+            relative = target.relative_to(self.output).as_posix()
+            if relative not in self.sources and target.suffix == ".js":
+                relative = target.with_suffix(".ts").relative_to(self.output).as_posix()
+            if relative not in self.sources:
+                continue
+            for specifier in match[1].split(","):
+                names = re.fullmatch(r"\s*(\w+)(?:\s+as\s+(\w+))?\s*", specifier)
+                if names:
+                    files_for_symbol[names[2] or names[1]] = (relative, names[1])
+
+        helpers = []
+        for name, location in files_for_symbol.items():
+            if not re.search(rf"\b{re.escape(name)}\s*(?:\(|[,);])", body):
+                continue
+            helper_path, symbol = (location, name) if isinstance(location, str) else location
+            definition = next((match for match in DEFINITION.finditer(self.sources[helper_path])
+                               if match[1] == symbol), None)
+            if definition is None:
+                continue
+            start = self.sources[helper_path].count("\n", 0, definition.start())
+            if helper_path == path and start + 1 >= route["start_line"] and start + 1 <= route["end_line"]:
+                continue
+            priority = bool(re.search(r"parse|validat|normaliz|decode|handler", name, re.I))
+            helpers.append((not priority, helper_path, start))
+        result = []
+        for low_priority, helper_path, start in sorted(helpers)[:4]:
+            source = self.sources[helper_path]
+            if not low_priority and helper_path != path and len(source) <= 5500 and source.count("\n") <= 125:
+                # Small validator modules contain constants shared by several routes.
+                excerpt = {"path": helper_path, "start_line": 1, "end_line": len(source.splitlines()),
+                           "source": source}
+            else:
+                excerpt = self._snippet(helper_path, start, limit=24)
+            excerpt = {"kind": "helper" if low_priority else "validator", **excerpt}
+            if excerpt not in result:
+                result.append(excerpt)
+        return result
+
+    def locate(self, api_id, contracts):
+        routes = list(self.registrations.get(api_id, []))
+        for contract in contracts:
+            pieces = contract["primitive"].get("signature", "").split(maxsplit=1)
+            if len(pieces) == 2:
+                for excerpt in self.routes.get(_route_key(*pieces), []):
+                    if excerpt not in routes:
+                        routes.append(excerpt)
+        excerpts = []
+        for route in routes[:3]:
+            for excerpt in (route, *self._helpers(route)):
+                if excerpt not in excerpts:
+                    excerpts.append(excerpt)
+        status = "NOT_LOCATED" if not routes else "LOCATED" if len(routes) == 1 else "MULTIPLE_MATCHES"
+        return {"status": status, "excerpts": excerpts}

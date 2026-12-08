@@ -29,9 +29,13 @@ the existing app shell, navigation and shared components.
   state that drives the required visible result. Keep data bindings distinct from static props.
 - For each trigger, wire its source and event, enforce the guard, read the declared
   state, execute actions in order and write the resulting state. For API actions use
-  the supplied API contract brief first. Use inspect_api_contract only for missing detail
-  or a conflict that affects this scenario. For variants, compare the required fields
-  against the existing client or actual backend handler before choosing a wire format.
+  the supplied backend_implementation beside the API contract brief. Check the real
+  handler and its validators for field placement, required fields, allowed values and
+  response shape, especially before wiring mutations. An existing frontend client or a
+  prose contract may disagree with the server. Match the server's accepted wire values
+  while preserving requirement semantics, and report any conflict that cannot be
+  resolved in the frontend. Use inspect_api_contract for full excerpts or to locate
+  evidence omitted from the initial brief.
   Keep dependent UI updates and navigation tied to the appropriate outcome of the call.
   If the contract is unavailable or ambiguous, identify the trigger and conflicting API
   ID from the supplied evidence rather than inventing an endpoint.
@@ -69,7 +73,7 @@ class FrontendImplementationAgent(BaseAgent):
     def __init__(self, requirement_id: str, ui_elements: dict, triggers: dict,
                  pages: dict, output_dir: Path, arc_dir: Path = None,
                  requirement: dict = None, *, max_turns: int = 50, scenario_steps=None,
-                 api_contracts=None, design_warnings=None, image_records=None,
+                 api_contracts=None, api_implementations=None, design_warnings=None, image_records=None,
                  acceptance_specs=None, **options):
         """Initialize frontend implementation agent.
 
@@ -94,6 +98,7 @@ class FrontendImplementationAgent(BaseAgent):
         self.requirement = requirement or {}
         self.scenario_steps = scenario_steps or []
         self.api_contracts = api_contracts or {}
+        self.api_implementations = api_implementations or {}
         self.design_warnings = design_warnings or []
         self.acceptance_specs = acceptance_specs or []
         self.max_turns = max_turns
@@ -135,6 +140,7 @@ class FrontendImplementationAgent(BaseAgent):
                 "visual_references": self.image_references,
             },
             "acceptance_specs": self.acceptance_specs,
+            "backend_implementation": self._implementation_brief(),
             "design_constraints": {
                 "pages": [{key: page[key] for key in ("id", "name", "route", "root") if key in page}
                           for page in self.pages.values()],
@@ -170,6 +176,26 @@ class FrontendImplementationAgent(BaseAgent):
             prompt["repair_feedback"] = task
         return prompt
 
+    def _implementation_brief(self):
+        """Attach a bounded source brief, sharing excerpt bodies across API IDs."""
+        apis, excerpts = {}, {}
+        for api_id, implementation in self.api_implementations.items():
+            references = []
+            for excerpt in implementation["excerpts"]:
+                ref = f'{excerpt["path"]}:{excerpt["start_line"]}-{excerpt["end_line"]}'
+                excerpts.setdefault(ref, excerpt)
+                references.append(ref)
+            apis[api_id] = {"status": implementation["status"], "source_refs": list(dict.fromkeys(references))}
+        remaining = 16000
+        selected = {}
+        priority = {"validator": 0, "route": 1, "helper": 2}
+        for ref, excerpt in sorted(excerpts.items(), key=lambda item: priority[item[1]["kind"]]):
+            size = len(excerpt["source"])
+            if size <= remaining:
+                selected[ref] = excerpt["source"]
+                remaining -= size
+        return {"apis": apis, "excerpts": selected}
+
     def _contract_brief(self, contracts):
         """Keep the wire contracts in the brief; full details are available by API ID."""
         brief = []
@@ -202,6 +228,8 @@ class FrontendImplementationAgent(BaseAgent):
         self.file_tools = FileTools(
             output=self.output_dir,
             scope=['frontend'],
+            files={excerpt["path"] for implementation in self.api_implementations.values()
+                   for excerpt in implementation["excerpts"]},
             requirements=[self.requirement_id],
             stage='frontend_implementation',
             discovery=True
@@ -330,14 +358,16 @@ class FrontendImplementationAgent(BaseAgent):
             if api_id not in self.api_contracts:
                 raise ValueError(f"API {api_id!r} is not referenced by this task's triggers")
             contracts = self.api_contracts[api_id]
+            implementation = self.api_implementations.get(api_id, {"status": "NOT_LOCATED", "excerpts": []})
             if not contracts:
                 return {"status": "UNAVAILABLE", "api_id": api_id,
+                        "implementation": implementation,
                         "message": "No completed API design matches this trigger. Do not infer a replacement route."}
             status = "AMBIGUOUS" if any(item["primitive"] != contracts[0]["primitive"] for item in contracts) else "FOUND"
-            return {"status": status, "api_id": api_id, "contracts": contracts}
+            return {"status": status, "api_id": api_id, "contracts": contracts, "implementation": implementation}
 
         api_tool = AgentTool("inspect_api_contract",
-            "Look up a trigger's backend API ID and return its canonical signature, input/output and pre/postconditions.",
+            "Look up a trigger's API ID and return its declared contract and matching backend code excerpts.",
             {"type": "object", "properties": {"api_id": {"type": "string"}},
              "required": ["api_id"], "additionalProperties": False}, inspect_api_contract)
         tools = self.tool_adapter.get_agent_tools() + [api_tool, finish_tool]
