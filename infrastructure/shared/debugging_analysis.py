@@ -149,42 +149,78 @@ def detect_anomalies(session: DebugSession) -> list[dict]:
 
         # Anomaly 1: Repeated failures in same stage
         stage_failures = {}
+        stage_failure_events = {}
         for event in events:
             # Events are JSON dicts, access with .get()
             if event.get("level") == "error" or event.get("event_type") == "failure":
                 stage = event.get("stage")
                 if stage:
                     stage_failures[stage] = stage_failures.get(stage, 0) + 1
+                    if stage not in stage_failure_events:
+                        stage_failure_events[stage] = []
+                    stage_failure_events[stage].append(event)
 
         for stage, count in stage_failures.items():
             if count >= 3:
+                # Execute queries
+                log_results = execute_log_query(events, {"stage": stage, "level": "error"})
+                git_results = execute_git_query(Path(session.workspace), grep_patterns=[stage, "FAILED"])
+
+                # Get artifacts from most recent relevant checkpoint
+                artifacts = {}
+                if git_results:
+                    artifacts = get_checkpoint_artifacts(
+                        Path(session.workspace),
+                        git_results[0]["hash"],
+                        file_patterns=[stage.lower(), "error", "failed"]
+                    )
+
                 anomalies.append({
                     "type": "repeated_stage_failures",
                     "severity": "critical",
                     "stage": stage,
                     "failure_count": count,
                     "description": f"Stage '{stage}' failed {count} times",
-                    "query_log": f"grep '\"stage\": \"{stage}\"' events.jsonl | grep '\"level\": \"error\"'",
-                    "query_git": f"git log --all --grep='{stage}' --grep='FAILED'"
+                    "log_results": log_results[:5],  # Limit to first 5 events
+                    "git_results": git_results[:3],   # Limit to 3 commits
+                    "artifacts": artifacts
                 })
 
         # Anomaly 2: Budget exhaustion (many attempts)
         attempt_counts = {}
+        attempt_events = {}
         for event in events:
             task = event.get("data", {}).get("task")
             if task and event.get("event_type") in ["design_attempt", "implementation_attempt"]:
                 attempt_counts[task] = attempt_counts.get(task, 0) + 1
+                if task not in attempt_events:
+                    attempt_events[task] = []
+                attempt_events[task].append(event)
 
         for task, count in attempt_counts.items():
             if count >= 5:
+                # Execute queries
+                task_events = [e for e in events if e.get("data", {}).get("task") == task]
+                git_results = execute_git_query(Path(session.workspace), grep_patterns=[task])
+
+                # Get artifacts from last attempt
+                artifacts = {}
+                if git_results:
+                    artifacts = get_checkpoint_artifacts(
+                        Path(session.workspace),
+                        git_results[0]["hash"],
+                        file_patterns=[task.lower()]
+                    )
+
                 anomalies.append({
                     "type": "budget_exhaustion",
                     "severity": "warning",
                     "task": task,
                     "attempt_count": count,
                     "description": f"Task '{task}' required {count} attempts",
-                    "query_log": f"grep '\"task\": \"{task}\"' events.jsonl | grep 'attempt'",
-                    "query_git": f"git log --all --grep='{task}'"
+                    "log_results": task_events[:5],
+                    "git_results": git_results[:3],
+                    "artifacts": artifacts
                 })
 
         # Anomaly 3: Critical errors
@@ -195,18 +231,33 @@ def detect_anomalies(session: DebugSession) -> list[dict]:
                     "event_id": event.get("id"),
                     "timestamp": event.get("timestamp"),
                     "message": event.get("message"),
-                    "error_code": event.get("error_code")
+                    "error_code": event.get("error_code"),
+                    "data": event.get("data", {})
                 })
 
         if critical_errors:
+            # Execute queries
+            log_results = execute_log_query(events, {"level": "critical"})
+            git_results = execute_git_query(Path(session.workspace), grep_patterns=["CRITICAL", "FAILED"])
+
+            # Get artifacts from most recent critical error checkpoint
+            artifacts = {}
+            if git_results:
+                artifacts = get_checkpoint_artifacts(
+                    Path(session.workspace),
+                    git_results[0]["hash"],
+                    file_patterns=["error", "failed", "critical"]
+                )
+
             anomalies.append({
                 "type": "critical_errors",
                 "severity": "critical",
                 "error_count": len(critical_errors),
                 "errors": critical_errors[:5],  # Limit to first 5
                 "description": f"Found {len(critical_errors)} critical errors",
-                "query_log": "grep '\"level\": \"critical\"' events.jsonl",
-                "query_git": "git log --all --grep='CRITICAL\\|FAILED'"
+                "log_results": log_results[:5],
+                "git_results": git_results[:3],
+                "artifacts": artifacts
             })
 
         # Anomaly 4: Long-running stages (detected from checkpoint intervals)
@@ -236,14 +287,32 @@ def detect_anomalies(session: DebugSession) -> list[dict]:
         for stage, duration_info in stage_durations.items():
             status = duration_info.get("status")
             if status in ["FAILED", "INTERRUPTED"]:
+                # Execute queries
+                log_results = execute_log_query(events, {"stage": stage})
+                git_results = execute_git_query(
+                    Path(session.workspace),
+                    grep_patterns=[stage],
+                    since=duration_info['start']
+                )
+
+                # Get artifacts from the failed stage
+                artifacts = {}
+                if git_results:
+                    artifacts = get_checkpoint_artifacts(
+                        Path(session.workspace),
+                        git_results[0]["hash"],
+                        file_patterns=[stage.lower(), status.lower()]
+                    )
+
                 anomalies.append({
                     "type": "stage_incomplete",
                     "severity": "warning",
                     "stage": stage,
                     "status": status,
                     "description": f"Stage '{stage}' ended with status {status}",
-                    "query_log": f"grep '\"stage\": \"{stage}\"' events.jsonl",
-                    "query_git": f"git log --all --grep='{stage}' --since='{duration_info['start']}'"
+                    "log_results": log_results[:5],
+                    "git_results": git_results[:3],
+                    "artifacts": artifacts
                 })
 
     except Exception as error:
@@ -251,7 +320,9 @@ def detect_anomalies(session: DebugSession) -> list[dict]:
             "type": "analysis_error",
             "severity": "warning",
             "description": f"Error during anomaly detection: {error}",
-            "query_log": "cat events.jsonl | tail -100"
+            "log_results": [],
+            "git_results": [],
+            "artifacts": {}
         })
 
     return anomalies
@@ -393,30 +464,60 @@ def generate_markdown_report(report: dict, output_path: Path):
 
             lines.append("")
 
-            # Query suggestions
-            if 'query_log' in anomaly:
-                lines.append("**日志查询**:")
-                lines.append("```bash")
-                lines.append(anomaly['query_log'])
-                lines.append("```")
+            # Show actual log query results
+            if 'log_results' in anomaly and anomaly['log_results']:
+                lines.append("#### 📝 日志事件")
+                lines.append("")
+                for log_event in anomaly['log_results'][:3]:  # Show top 3
+                    lines.append(f"**时间**: `{log_event.get('timestamp', 'N/A')}`")
+                    lines.append(f"- **消息**: {log_event.get('message', 'N/A')}")
+                    lines.append(f"- **级别**: {log_event.get('level', 'N/A')}")
+                    if log_event.get('data'):
+                        lines.append(f"- **详情**: `{json.dumps(log_event['data'], ensure_ascii=False)[:200]}`")
+                    lines.append("")
+                if len(anomaly['log_results']) > 3:
+                    lines.append(f"*...还有 {len(anomaly['log_results']) - 3} 个相关事件*")
+                    lines.append("")
+
+            # Show actual git query results
+            if 'git_results' in anomaly and anomaly['git_results']:
+                lines.append("#### 🔖 相关Git提交")
+                lines.append("")
+                lines.append("| 提交哈希 | 时间 | 消息 |")
+                lines.append("|---------|------|------|")
+                for commit in anomaly['git_results']:
+                    msg = commit['message'][:60] + "..." if len(commit['message']) > 60 else commit['message']
+                    lines.append(f"| `{commit['hash']}` | {commit['timestamp'][:19]} | {msg} |")
                 lines.append("")
 
-            if 'query_git' in anomaly:
-                lines.append("**Git查询**:")
-                lines.append("```bash")
-                lines.append(anomaly['query_git'])
-                lines.append("```")
+            # Show artifacts from checkpoints
+            if 'artifacts' in anomaly and anomaly['artifacts']:
+                lines.append("#### 📦 检查点产物")
                 lines.append("")
+                lines.append(f"从最相关的检查点提取了 {len(anomaly['artifacts'])} 个文件:")
+                lines.append("")
+                for file_path, content in list(anomaly['artifacts'].items())[:3]:  # Show top 3 files
+                    lines.append(f"**文件**: `{file_path}`")
+                    lines.append("```")
+                    lines.append(content[:500] if len(content) > 500 else content)
+                    lines.append("```")
+                    lines.append("")
 
-            # Show errors if present
+            # Show errors if present (for critical_errors anomaly type)
             if 'errors' in anomaly and anomaly['errors']:
-                lines.append("**错误详情**:")
+                lines.append("#### ❌ 错误详情")
                 lines.append("")
                 for error in anomaly['errors'][:3]:
-                    lines.append(f"- `{error.get('timestamp', 'N/A')}`: {error.get('message', 'N/A')}")
+                    lines.append(f"**时间**: `{error.get('timestamp', 'N/A')}`")
+                    lines.append(f"- **消息**: {error.get('message', 'N/A')}")
                     if error.get('error_code'):
-                        lines.append(f"  错误代码: `{error['error_code']}`")
-                lines.append("")
+                        lines.append(f"- **错误代码**: `{error['error_code']}`")
+                    if error.get('data'):
+                        lines.append(f"- **上下文**: `{json.dumps(error['data'], ensure_ascii=False)[:200]}`")
+                    lines.append("")
+
+            lines.append("---")
+            lines.append("")
 
     # Available features section
     lines.append("## 📝 可用功能")
