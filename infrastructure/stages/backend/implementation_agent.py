@@ -32,14 +32,16 @@ reads and writes aligned with each primitive's obligations and wire its declared
 - Read the schema and database client as evidence. Put new query helpers in writable API
   or service modules. Leave database-owned SQL, frontend code and workspace build configuration
   to their respective stages.
-- If the task includes repair diagnostics, start with the reported files and errors.
-  Use check_backend_types for an intermediate check. finish_implementation checks the
-  backend types. On NEEDS_REPAIR, fix the reported errors and finish again.
+- Submit the current edits with finish_implementation for the host type check. In a
+  repair batch, start from the reported paths and errors and submit once the edits are
+  ready. Use check_backend_types only when a missing diagnostic blocks the repair.
 """ + IMPLEMENTATION_WORKFLOW
 
 
 class BackendImplementationAgent(BaseAgent):
     """Agent for implementing backend code with flexible architecture."""
+
+    compact_history = True
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
                  output_dir: Path, *, max_turns: int = 40, check_types=None, source_context=None, **options):
@@ -86,24 +88,34 @@ class BackendImplementationAgent(BaseAgent):
                 "fields": fields_detail
             }
 
-        # Extract API signatures for quick analysis
-        api_signatures = [p["signature"] for p in self.primitives if p.get("type") == "api"]
-
+        file_scope = self.file_tools.scope_state()
+        existing_files = file_scope.pop("existing_files")
         prompt = {
             "task": f"Implement backend APIs for {self.source_context.get('name') or self.requirement_id}",
             "requirement_id": self.requirement_id,
             "requirement_source": self.source_context,
-            "primitive_count": len(self.primitives),
-            "api_signatures": api_signatures,
             "primitives": self.primitives,
             "database_schema": schema_inventory,
-            "file_scope": self.file_tools.scope_state(),
+            "file_scope": file_scope,
             "existing_files": {path: {"writable": self.file_tools.can_write(path)}
-                               for path in sorted(self.file_tools.available_paths)},
+                               for path in existing_files},
         }
 
         if task:
             prompt["implementation_task"] = task
+        if self.source_context.get("authorization_matrix"):
+            prompt["authorization_integration"] = (
+                "Read backend/src/auth/authorization-matrix.generated.ts first. For each business route controlled "
+                "by the source matrix, import matrixPolicy and use "
+                "api.authorized(method, path, matrixPolicy(resource, action), handler). Use the primitive's matrix "
+                "resource/action when supplied. Never replace the matrix with local grants, username checks, "
+                "or roles inferred from tests. If policies require record-level scope, explicitly use "
+                "matrixPolicy(resource, action, { scoped: true }) and scope.allows with trusted owner, unit and "
+                "assignee facts on every returned or mutated record. For creates, validate proposed facts "
+                "server-side. For updates, check both existing and changed security-relevant facts in the mutation "
+                "transaction. Session-only and public routes require source evidence for that classification. "
+                "A local database design summary cannot narrow or replace global role grants."
+            )
         return prompt
 
     def build_tools(self) -> list:

@@ -244,7 +244,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="limit",
                 type="integer",
-                description="Maximum number of files to return (default: 100)",
+                description="Page size from 1 to 100 (default: 100). Use next_offset for more paths.",
                 required=False,
                 default=100
             )
@@ -331,7 +331,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="limit",
                 type="integer",
-                description="Maximum number of matches to return (default: 20)",
+                description="Page size from 1 to 100 (default: 20). Use next_offset for more matches.",
                 required=False,
                 default=20
             ),

@@ -277,17 +277,17 @@ def declare_primitives(
 
 ## Instructions
 
-Resubmit the complete set of primitives to satisfy obligation conservation:
-1. Declare every primitive again using declare_api_primitive or declare_db_access_primitive
-2. Ensure REQ.obligation = ∪(API.obligation)
-3. Ensure each API.obligation = ∪(DBAccess.obligation) for its callees
-4. Call finish_declaration when fixed
+The existing declarations are still active. Redeclare only the primitives that need
+changes, using their existing IDs to update them, or add an ID for a missing primitive.
+If a primitive is genuinely extraneous, include its ID in finish_declaration's
+remove_primitive_ids and update any affected caller/callee references.
+Keep REQ.obligation = ∪(API.obligation) and each API.obligation = ∪(DBAccess.obligation)
+for its callees. Call finish_declaration to revalidate the combined declarations.
 """
         })
 
         agent.finished = False
-        agent.api_primitives = []
-        agent.db_primitives = []
+        agent.repairing = True
 
         try:
             for turn in range(20):

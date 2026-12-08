@@ -240,7 +240,10 @@ class FileTools:
             self.related_files.update(self._pending)
             self.files.update(self._pending)
             self.available_paths.update(self._pending)
-            self.changed_paths.update(self._pending)
+            changed = {change["path"] for change in self.last_changes if change["before"] != change["after"]}
+            self.changed_paths.update(changed)
+            for path in changed:
+                self.read_excerpts.pop(path, None)
             return results
         except Exception:
             for path in reversed(written):

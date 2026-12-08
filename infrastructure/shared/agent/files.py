@@ -3,6 +3,8 @@
 from pathlib import Path
 import os
 
+from infrastructure.shared.project.authorization_matrix import MATRIX_FILES
+
 
 SHARED_SOURCES = {"backend/src/api/register.ts", "backend/src/app.ts", "backend/src/server.ts", "backend/src/auth-extensions.ts",
     "frontend/src/main.tsx", "frontend/src/App.tsx", "frontend/src/ui-api.ts"}
@@ -27,6 +29,8 @@ def source_paths(output: Path, root: str) -> list[str]:
 
 def editable_application_path(output, relative):
     """One ownership rule for existing and newly created application helpers."""
+    if relative in MATRIX_FILES and (output / relative).is_file():
+        return False
     templates = Path(__file__).resolve().parents[1] / "project/templates"
     if (output / "backend/src/platform/settings.ts").is_file() and (
         relative.startswith("backend/src/platform/") or relative in {

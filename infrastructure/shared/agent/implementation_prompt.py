@@ -16,7 +16,9 @@ Working with files
 - Start from the supplied contracts, diagnostics and known paths. Use list_files to locate
   unknown paths and search_files for a named symbol. When several reads are independent,
   issue separate read_file calls in one response. Wait for the results before deciding edits
-  that depend on those reads. Reuse unchanged excerpts from earlier results.
+  that depend on those reads. Reuse unchanged excerpts from earlier results. For discovery,
+  use one narrow glob without brace expansion, at most 100 results, and context=0 for
+  symbol locations. Read only the affected range when you need surrounding code.
 - Match the local code and reuse existing helpers. Submit related edits as multiple edit_file
   calls in one response. Each call targets one file or one exact local span. For replace,
   copy old_content with its original spacing and include enough context to match once.

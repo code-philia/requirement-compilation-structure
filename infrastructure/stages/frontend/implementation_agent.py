@@ -5,7 +5,6 @@ Provides comprehensive error analysis, global search, and batch fix capabilities
 
 import subprocess
 from pathlib import Path
-from typing import List, Optional
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.tools import FileTools
@@ -22,12 +21,17 @@ the existing app shell, navigation and shared components.
 - Follow the project's visual language and use existing components. Use supplied UI
   references for layout, hierarchy and visible states. Keep controls accessible and
   usable on narrow and wide screens.
+- In this React/Arco workspace, Table receives rows through data, and Menu uses
+  onClickMenuItem for the selected key and mode="vertical" for a vertical menu. Follow
+  existing Arco usage for additional properties.
 - Use the element tree and each element's data, user_read and user_write to wire the flow.
   Trace user input into the declared state, and map API response fields back to the
   state that drives the required visible result. Keep data bindings distinct from static props.
 - For each trigger, wire its source and event, enforce the guard, read the declared
   state, execute actions in order and write the resulting state. For API actions use
-  inspect_api_contract to resolve the referenced method, path and request/response shape.
+  the supplied API contract brief first. Use inspect_api_contract only for missing detail
+  or a conflict that affects this scenario. For variants, compare the required fields
+  against the existing client or actual backend handler before choosing a wire format.
   Keep dependent UI updates and navigation tied to the appropriate outcome of the call.
   If the contract is unavailable or ambiguous, identify the trigger and conflicting API
   ID from the supplied evidence rather than inventing an endpoint.
@@ -59,6 +63,8 @@ the existing app shell, navigation and shared components.
 
 class FrontendImplementationAgent(BaseAgent):
     """Frontend agent with global error analysis and batch fix capabilities."""
+
+    compact_history = True
 
     def __init__(self, requirement_id: str, ui_elements: dict, triggers: dict,
                  pages: dict, output_dir: Path, arc_dir: Path = None,
@@ -97,6 +103,7 @@ class FrontendImplementationAgent(BaseAgent):
 
         self.implementation_complete = False
         self.code_files = {}
+        self.build_repair = False
         self.file_tools = None
         self.tool_adapter = None
         self.error_analyzer = TypeScriptErrorAnalyzer(self.frontend_dir)
@@ -136,18 +143,44 @@ class FrontendImplementationAgent(BaseAgent):
                               ("id", "source", "event", "guard", "read", "action", "write", "control_flow_obligations")
                               if trigger.get(key)}
                              for trigger in self.triggers.values()],
-                "api_signatures": {api_id: list(dict.fromkeys(
-                    item["primitive"]["signature"] for item in contracts if item["primitive"].get("signature")
-                )) for api_id, contracts in self.api_contracts.items()},
+                "api_contracts": {api_id: self._contract_brief(contracts)
+                                  for api_id, contracts in self.api_contracts.items()},
             },
         }
+        if self.file_tools:
+            prompt["existing_source_paths"] = sorted(path for path in self.file_tools.available_paths
+                                                     if path.startswith("frontend/src/"))
+            inline_specs = {spec["path"]: spec["source"] for spec in self.acceptance_specs if "source" in spec}
+            self.file_tools.supplied_contents.update(inline_specs)
+            self.file_tools.supplied_content_references = {
+                path: f"acceptance_specs entry for {path}" for path in inline_specs
+            }
         if self.images:
             prompt["_images"] = self.images
         if self.design_warnings:
             prompt["design_warnings"] = self.design_warnings
+        if any(item["primitive"].get("authorization", {}).get("kind") == "matrix"
+               for contracts in self.api_contracts.values() for item in contracts):
+            prompt["authorization_integration"] = (
+                "The backend matrix authorizes resource access. Use the actual API; any UI visibility rules "
+                "are presentation only. Handle a forbidden response as a permission denial while preserving "
+                "the authenticated session."
+            )
         if task:
             prompt["repair_feedback"] = task
         return prompt
+
+    def _contract_brief(self, contracts):
+        """Keep the wire contracts in the brief; full details are available by API ID."""
+        brief = []
+        for item in contracts:
+            primitive = item["primitive"]
+            contract = {key: primitive[key] for key in ("signature", "request", "response", "authorization")
+                        if key in primitive}
+            if len(contracts) > 1:
+                contract["requirement"] = item["requirement_id"]
+            brief.append(contract)
+        return brief
 
     def _element_constraints(self, element):
         """Keep hierarchy, semantic props and data-flow constraints."""
@@ -262,70 +295,6 @@ class FrontendImplementationAgent(BaseAgent):
             handler=analyze_build_errors_handler
         )
 
-        # Global search tool
-        def global_search_handler(pattern: str, file_types: Optional[List[str]] = None):
-            """Search for pattern across all frontend files.
-
-            Args:
-                pattern: Literal, case-sensitive text to find
-                file_types: List of file extensions (default: ['ts', 'tsx'])
-            """
-            if file_types is None:
-                file_types = ['ts', 'tsx']
-
-            results = []
-
-            for ext in file_types:
-                for file_path in self.src_dir.rglob(f"*.{ext}"):
-                    try:
-                        content = file_path.read_text()
-                        for line_num, line in enumerate(content.split('\n'), 1):
-                            if pattern in line:
-                                rel_path = str(file_path.relative_to(self.output_dir))
-                                results.append({
-                                    "file": rel_path,
-                                    "line": line_num,
-                                    "content": line.strip()
-                                })
-                    except Exception:
-                        continue
-
-            if not results:
-                return {
-                    "found": False,
-                    "message": f"Pattern '{pattern}' not found in any .{'/'.join(file_types)} files"
-                }
-
-            return {
-                "found": True,
-                "pattern": pattern,
-                "occurrence_count": len(results),
-                "files_affected": len(set(r['file'] for r in results)),
-                "occurrences": results[:50],  # Limit to first 50
-                "summary": f"Found {len(results)} occurrences in {len(set(r['file'] for r in results))} files"
-            }
-
-        search_tool = AgentTool(
-            name="global_search",
-            description="Find literal, case-sensitive text in frontend/src. Returns the first 50 matches plus total counts. Use to locate shared references before a rename or export repair.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "pattern": {
-                        "type": "string",
-                        "description": "The string pattern to search for (e.g., 'setFilterField', 'CustomerFilterField')"
-                    },
-                    "file_types": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "File extensions to search (default: ['ts', 'tsx'])"
-                    }
-                },
-                "required": ["pattern"]
-            },
-            handler=global_search_handler
-        )
-
         # Finish tool
         def finish_handler(summary: str):
             self.code_files = self._collect_code_files()
@@ -371,12 +340,10 @@ class FrontendImplementationAgent(BaseAgent):
             "Look up a trigger's backend API ID and return its canonical signature, input/output and pre/postconditions.",
             {"type": "object", "properties": {"api_id": {"type": "string"}},
              "required": ["api_id"], "additionalProperties": False}, inspect_api_contract)
-        return self.tool_adapter.get_agent_tools() + [
-            analyze_tool,
-            search_tool,
-            api_tool,
-            finish_tool
-        ]
+        tools = self.tool_adapter.get_agent_tools() + [api_tool, finish_tool]
+        if self.build_repair:
+            tools.append(analyze_tool)
+        return tools
 
     def _collect_code_files(self) -> dict:
         """Collect all code files created."""
@@ -397,6 +364,7 @@ class FrontendImplementationAgent(BaseAgent):
         max_turns = self.max_turns if max_turns is None else max_turns
         self.implementation_complete = False
         self.code_files = {}
+        self.build_repair = task.get("type") == "build_error" or task.get("status") == "BUILD_FAILED"
 
         try:
             status = "EXHAUSTED"
@@ -410,13 +378,15 @@ class FrontendImplementationAgent(BaseAgent):
                     break
                 self.execute_tools(message)
                 if self.implementation_complete:
-                    return {"status": "COMPLETE", "code_files": self.code_files, "fix_attempts": self.fix_attempts}
+                    return {"status": "COMPLETE", "code_files": self.code_files,
+                            "changed_paths": sorted(self.file_tools.changed_paths), "fix_attempts": self.fix_attempts}
             changed = {path: self.file_tools.path(path).read_text(encoding="utf-8")
                        for path in sorted(self.file_tools.changed_paths)}
             return {
                 "status": status,
                 "error": error_message,
                 "code_files": changed,
+                "changed_paths": list(changed),
                 "fix_attempts": self.fix_attempts
             }
 

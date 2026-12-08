@@ -505,9 +505,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         # Re-run agent with build feedback
                         try:
                             fix_result = agent.run(build_feedback, console=console, max_turns=max_turns // 2)
-                            if not _has_submission(fix_result):
+                            if not fix_result.get("changed_paths"):
                                 console.show(f'Frontend Implementation | {rid} - Fix attempt failed',
-                                            fix_result.get("error", "Agent could not fix the build errors"))
+                                            fix_result.get("error", "No files changed; keeping the current build diagnostics"))
                                 break
                         except Exception as e:
                             console.show(f'Frontend Implementation | {rid} - Fix attempt error',
@@ -541,7 +541,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                             "feedback": test_manager.get_test_feedback(test_result),
                             "instruction": "Fix the implementation for the reported E2E failures.",
                         }, console=console, max_turns=max_turns // 2)
-                        if not _has_submission(fix_result):
+                        if not fix_result.get("changed_paths"):
+                            console.show(f'Frontend Implementation | {rid} - No test fix applied',
+                                         fix_result.get("error", "No files changed; keeping the current E2E result"))
                             break
                         entry["build"] = verify_frontend_build(output_dir / "frontend", console)
                         if entry["build"]["status"] == "FAILED":

@@ -40,6 +40,8 @@ class BaseAgent:
     Use a separate instance per task; conversation state is not concurrency-safe.
     """
 
+    compact_history = False
+
     def __init__(self, model_name: str | None = None, *, model=None,
             json_mode: bool = False) -> None:
         self.model = model if model is not None else TextModel(
@@ -84,9 +86,13 @@ class BaseAgent:
         if not self.messages:
             raise RuntimeError("Call start(input) before step()")
         definitions = [tool.definition() for tool in self.tools.values()]
+        messages = self.messages
+        if self.compact_history:
+            from .implementation_history import compact_implementation_history
+            messages = compact_implementation_history(messages)
         for attempt in range(3):
             try:
-                message = self.model.chat(self.messages, tools=definitions, tool_choice=tool_choice)
+                message = self.model.chat(messages, tools=definitions, tool_choice=tool_choice)
                 break
             except ModelRequestError as error:
                 if not error.retryable or attempt==2:

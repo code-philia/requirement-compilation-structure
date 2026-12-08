@@ -78,6 +78,16 @@ class PrimitiveDeclarationAgent(BaseAgent):
         self.api_primitives = []
         self.db_primitives = []
         self.finished = False
+        self.repairing = False
+
+    def _declare(self, primitives, primitive):
+        if self.repairing:
+            for index, previous in enumerate(primitives):
+                if previous["id"] == primitive["id"]:
+                    primitives[index] = primitive
+                    return {"status": "updated", "primitive_id": primitive["id"]}
+        primitives.append(primitive)
+        return {"status": "declared", "primitive_id": primitive["id"]}
 
     def build_system_prompt(self) -> str:
         return PRIMITIVE_DECLARATION_PROMPT
@@ -170,8 +180,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
                 },
                 "callees": callees
             }
-            self.api_primitives.append(primitive)
-            return {"status": "declared", "primitive_id": primitive_id}
+            return self._declare(self.api_primitives, primitive)
 
         tools.append(AgentTool(
             name="declare_api_primitive",
@@ -210,8 +219,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
                 },
                 "callers": callers
             }
-            self.db_primitives.append(primitive)
-            return {"status": "declared", "primitive_id": primitive_id}
+            return self._declare(self.db_primitives, primitive)
 
         tools.append(AgentTool(
             name="declare_db_access_primitive",
@@ -232,8 +240,18 @@ class PrimitiveDeclarationAgent(BaseAgent):
         ))
 
         # finish_declaration
-        def finish_handler():
+        def finish_handler(remove_primitive_ids: list[str] | None = None):
             """Signal Declaration Stage completion."""
+            if remove_primitive_ids:
+                if not self.repairing:
+                    raise ValueError("Primitive removal is available during repair only")
+                available = {primitive["id"] for primitive in self.get_primitives()}
+                if not isinstance(remove_primitive_ids, list) or any(
+                    not isinstance(pid, str) or pid not in available for pid in remove_primitive_ids
+                ):
+                    raise ValueError("remove_primitive_ids must be an array of existing primitive IDs")
+                for collection in (self.api_primitives, self.db_primitives):
+                    collection[:] = [p for p in collection if p["id"] not in remove_primitive_ids]
             self.finished = True
             return {
                 "status": "declaration_complete",
@@ -246,7 +264,8 @@ class PrimitiveDeclarationAgent(BaseAgent):
             description="Signal that Declaration Stage declaration is complete",
             parameters={
                 "type": "object",
-                "properties": {},
+                "properties": {"remove_primitive_ids": {"type": "array", "items": {"type": "string"},
+                                                        "description": "Optional IDs to remove during obligation repair"}},
                 "additionalProperties": False
             },
             handler=finish_handler
