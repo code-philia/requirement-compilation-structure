@@ -258,17 +258,25 @@ class TriggerDesigner:
                  for pid, page in self.ui_primitives.get("pages", {}).items()}
         required_apis = self.backend.get("requirements", {}).get(rid, [])
         backend_apis = {aid: self.backend["apis"][aid] for aid in required_apis if aid in self.backend["apis"]}
+        api_contracts = {
+            aid: {key: api[key] for key in ("signature", "request", "response", "precondition", "postcondition")
+                  if key in api}
+            for aid, api in backend_apis.items()
+        }
+        element_context = {eid: {key: value for key, value in element.items()
+                                 if key not in {"created_by", "db_mapping", "component"}}
+                           for eid, element in ui_elements.items()}
         existing = self._get_existing_triggers(rid, ui_elements)
         prompt = TRIGGER_DESIGN_PROMPT_BASE.format(
             requirement_id=rid,
             requirement_name=requirement["name"],
             requirement_description=requirement["description"],
             scenarios=self.tree.concatenated_steps(rid),
-            ui_elements=json.dumps(ui_elements, ensure_ascii=False, indent=2),
-            pages=json.dumps(pages, ensure_ascii=False, indent=2),
-            backend_apis=json.dumps(backend_apis, ensure_ascii=False, indent=2),
+            ui_elements=json.dumps(element_context, ensure_ascii=False, separators=(",", ":")),
+            pages=json.dumps(pages, ensure_ascii=False),
+            backend_apis=json.dumps(api_contracts, ensure_ascii=False, separators=(",", ":")),
             required_apis=json.dumps(required_apis, ensure_ascii=False),
-            existing_triggers=json.dumps(existing, ensure_ascii=False, indent=2),
+            existing_triggers=json.dumps(existing, ensure_ascii=False, separators=(",", ":")),
         )
         feedback = {}
         errors = []

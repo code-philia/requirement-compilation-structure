@@ -22,7 +22,7 @@ class FrontendImplementationWithTests:
         count = sum(map(len, matched))
         if count:
             self.test_catalog.merge_dependencies()
-            prepare_source_e2e(self.output_dir, self.test_catalog)
+            prepare_source_e2e(self.output_dir)
             install_dependencies(self.output_dir)
             checks = SourceE2EChecks(self.output_dir, self.test_catalog)
             checks.install_browser()
@@ -64,6 +64,22 @@ class FrontendImplementationWithTests:
             "returncode": result["returncode"], "test_paths": paths,
             "stderr": result.get("stderr", "")[-1000:],
         }
+
+    def prompt_specs(self, requirement_id: str) -> list[dict]:
+        """Attach the bound specs as read-only acceptance evidence."""
+        paths = self.test_catalog.bindings.get(requirement_id, [])
+        if paths:
+            self.test_catalog.verify()
+        remaining = 16000
+        specs = []
+        for path in paths:
+            source = (self.output_dir / path).read_text(encoding="utf-8-sig")
+            if len(source) <= remaining:
+                specs.append({"path": path, "source": source})
+                remaining -= len(source)
+            else:
+                specs.append({"path": path, "note": "Read the full spec with read_file if needed."})
+        return specs
 
     def get_test_feedback(self, test_result: dict) -> str:
         """Format reporter failures for a frontend implementation repair."""

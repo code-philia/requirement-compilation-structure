@@ -208,3 +208,17 @@ def attach_images(stored, records):
         result.append({"id": record.get("id", reference), "reference": reference,
             "mime": item["mime"], "data": item["data"]})
     return result
+
+
+def requirement_image_records(tree, rid):
+    """Resolve screenshots declared on a leaf or cited by its requirement/scenario text."""
+    node = tree.raw[rid]
+    records = node_images(node)
+    legacy = node.get("images") or {}
+    records.extend(legacy.values() if isinstance(legacy, dict) else legacy)
+    refs = set(REFERENCE.findall(json.dumps({key: value for key, value in node.items()
+                                             if key != "children"}, ensure_ascii=False)))
+    if refs:
+        records.extend(record for owner in tree.raw.values() for record in node_images(owner)
+                       if record.get("id") in refs)
+    return records

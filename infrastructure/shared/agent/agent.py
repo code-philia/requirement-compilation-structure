@@ -69,11 +69,14 @@ class BaseAgent:
         if len(self.tools) != len(tools):
             raise ValueError("Agent tool names must be unique")
         prompt = self.build_user_prompt(input)
+        attachments = []
         if isinstance(prompt, dict):
-            prompt = json.dumps(prompt, ensure_ascii=False)
+            attachments = prompt.get("_images", [])
+            prompt = json.dumps({key: value for key, value in prompt.items() if key != "_images"}, ensure_ascii=False)
         self.messages = [{"role": "system", "content": self.build_system_prompt()},
-            {"role": "user", "content": prompt}]
+            {"role": "user", "content": image_content(prompt, attachments) if attachments else prompt}]
         self.pending_images, self.sent_images = [], set()
+        self.sent_images.update(item["reference"] for item in attachments)
         return self.messages
 
     def step(self, *, tool_choice: str | dict = "auto"):

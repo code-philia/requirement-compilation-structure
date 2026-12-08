@@ -315,9 +315,9 @@ class UIObligationPropagator:
             requirement_name=requirement["name"],
             requirement_description=requirement_description,
             scenarios=scenarios_text,
-            ui_elements=json.dumps(ui_elements, ensure_ascii=False, indent=2),
-            backend_apis=json.dumps(backend_apis, ensure_ascii=False, indent=2),
-            database_schema=json.dumps(db_schema, ensure_ascii=False, indent=2)
+            ui_elements=json.dumps(ui_elements, ensure_ascii=False, separators=(",", ":")),
+            backend_apis=json.dumps(backend_apis, ensure_ascii=False, separators=(",", ":")),
+            database_schema=json.dumps(db_schema, ensure_ascii=False, separators=(",", ":"))
         )
 
     def _validate_structure(self, analysis):

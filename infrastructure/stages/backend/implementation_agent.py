@@ -90,12 +90,12 @@ class BackendImplementationAgent(BaseAgent):
         api_signatures = [p["signature"] for p in self.primitives if p.get("type") == "api"]
 
         prompt = {
-            "task": f"Implement backend APIs for requirement {self.requirement_id}",
+            "task": f"Implement backend APIs for {self.source_context.get('name') or self.requirement_id}",
             "requirement_id": self.requirement_id,
+            "requirement_source": self.source_context,
             "primitive_count": len(self.primitives),
             "api_signatures": api_signatures,
             "primitives": self.primitives,
-            "requirement_source": self.source_context,
             "database_schema": schema_inventory,
             "file_scope": self.file_tools.scope_state(),
             "existing_files": {path: {"writable": self.file_tools.can_write(path)}

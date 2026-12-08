@@ -12,7 +12,7 @@ from infrastructure.stages.frontend.ui_primitives import (
     build_element_tree
 )
 from infrastructure.shared.models.text import TextModel
-from infrastructure.stages.requirements.images import read_compressed, attach_images
+from infrastructure.stages.requirements.images import read_compressed, attach_images, requirement_image_records
 from infrastructure.utils.files import save_json
 
 
@@ -403,7 +403,7 @@ class UIFrameworkBuilder:
 
         if self.compressed_images:
             # Get images for this requirement
-            req_images = requirement.get("images", {})
+            req_images = requirement_image_records(self.tree, rid)
             if req_images:
                 attachments = attach_images(self.compressed_images, req_images)
                 if attachments:

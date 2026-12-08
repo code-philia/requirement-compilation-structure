@@ -124,39 +124,22 @@ class SourceTests:
             'note':'Coverage counts the selected source spec files.'}
 
 
-def prepare_source_e2e(output, catalog):
-    """Adapt only the host launcher; source specs, support and config stay byte-identical."""
+def prepare_source_e2e(output):
+    """Launch supplied specs through Playwright CLI with the host's own configuration."""
     from infrastructure.stages.frontend.triggers.e2e_runtime import prepare_e2e, CONFIG, CONFIG_SOURCE, RUNNER, RUNNER_SOURCE
     prepare_e2e(output)
-    config = next((path for path in catalog.files if Path(path).name in
-        {'playwright.config.ts','playwright.config.js','playwright.config.mjs','playwright.config.mts','playwright.config.cts'}
-        and Path(path).parent.as_posix()==ROOT),None)
-    if config:
-        specifier = './'+Path(config).relative_to('frontend').as_posix()
-        wrapper = ('import sourceModule from '+json.dumps(specifier)+';\n'
-            'const sourceConfig = (sourceModule as unknown as { default?: import("@playwright/test").PlaywrightTestConfig }).default ?? sourceModule;\n'+CONFIG_SOURCE)
-    else:
-        wrapper = 'const sourceConfig: import("@playwright/test").PlaywrightTestConfig = {};\n'+CONFIG_SOURCE
-    wrapper = wrapper.replace('export default defineConfig({','export default defineConfig({\n  ...sourceConfig,')
-    wrapper = wrapper.replace('testDir: "./tests/e2e"','testDir: "./tests/e2e/source"')
-    wrapper = wrapper.replace('timeout: 30000, expect: { timeout: 5000 }, reporter: "json",',
-        'timeout: sourceConfig.timeout ?? 30000, expect: sourceConfig.expect ?? { timeout: 5000 }, reporter: "json",')
-    wrapper = wrapper.replace('use: { baseURL:', 'use: { ...sourceConfig.use, storageState: undefined, proxy: undefined, baseURL:')
-    wrapper = wrapper.replace('browserName: "chromium", headless: true,',
-        'browserName: sourceConfig.use?.browserName ?? "chromium", headless: sourceConfig.use?.headless ?? true,')
-    wrapper = wrapper.replace('chromiumLaunchOptions(),', 'chromiumLaunchOptions(sourceConfig.use),')
-    wrapper = wrapper.replace('fullyParallel: false, retries: 0, forbidOnly: true,',
-        'fullyParallel: false, retries: 0, forbidOnly: true, updateSnapshots: "none",\n'
-        '  projects: sourceConfig.projects?.map(project => ({ ...project, testDir: "./tests/e2e/source", '
-        'use: { ...sourceConfig.use, ...project.use, storageState: undefined, proxy: undefined, '
-        'launchOptions: chromiumLaunchOptions({ ...sourceConfig.use, ...project.use, '
-        'launchOptions: { ...sourceConfig.use?.launchOptions, ...project.use?.launchOptions } }), '
-        'baseURL: `http://127.0.0.1:${frontendPort}` } })),')
+    config = CONFIG_SOURCE.replace('testDir: "./tests/e2e"', 'testDir: "./tests/e2e/source"')
+    # Match the timeouts and viewport used by the supplied exploration suites.
+    config = config.replace('timeout: 30000, expect: { timeout: 5000 },',
+        'timeout: 180000, expect: { timeout: 30000 }, updateSnapshots: "none",')
+    config = config.replace('browserName: "chromium", headless: true,',
+        'browserName: "chromium", headless: true, viewport: { width: 1920, height: 1080 },\n'
+        '    actionTimeout: 15000, navigationTimeout: 60000,')
     # No remote browser session/proxy may bypass login against the newly built app.
     runner = RUNNER_SOURCE.replace('ARC_E2E_DB_FILE: join(directory, "app.db")',
         'ARC_E2E_DB_FILE: join(directory, "app.db"), E2E_BASE_URL: `http://127.0.0.1:${frontend}`, '
         'E2E_STORAGE_STATE: "", E2E_PROXY: ""')
-    save_text(output/CONFIG,wrapper)
+    save_text(output/CONFIG,config)
     save_text(output/RUNNER,runner)
 
 

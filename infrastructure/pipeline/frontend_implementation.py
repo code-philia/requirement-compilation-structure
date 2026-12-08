@@ -11,6 +11,7 @@ from pathlib import Path
 
 from infrastructure.stages.frontend.implementation_agent import FrontendImplementationAgent
 from infrastructure.stages.frontend.implementation_tests import FrontendImplementationWithTests
+from infrastructure.stages.requirements.images import requirement_image_records
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
@@ -408,16 +409,17 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         scenario_steps = [{**tree.steps[sid], "triggers": trigger_primitives.get("steps", {}).get(sid, [])}
                           for sid in tree.own_steps[rid]]
         
-        # Find pages used by this requirement
-        pages = {}
+        # Include ancestor routes and explicit navigation targets, even when shared.
+        page_ids = {action.get("page") for trigger in triggers.values() for action in trigger.get("action", [])
+                    if action.get("kind") == "navigation"}
+        ancestors = set(element_ids)
         for eid in element_ids:
-            elem = ui_primitives["elements"].get(eid)
-            if elem and elem.get("type") == "page":
-                # This is a page root, find the page definition
-                for page_id, page in ui_primitives.get("pages", {}).items():
-                    if page.get("root") == eid:
-                        pages[page_id] = page
-                        break
+            parent = ui_primitives["elements"].get(eid, {}).get("parent")
+            while parent and parent not in ancestors:
+                ancestors.add(parent)
+                parent = ui_primitives["elements"].get(parent, {}).get("parent")
+        pages = {page_id: page for page_id, page in ui_primitives.get("pages", {}).items()
+                 if page_id in page_ids or page.get("root") in ancestors}
         if warnings and not pages:
             pages = ui_primitives.get("pages", {})
         
@@ -438,6 +440,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 scenario_steps=scenario_steps,
                 api_contracts={api_id: api_contracts.get(api_id, []) for api_id in sorted(api_ids)},
                 design_warnings=warnings,
+                image_records=requirement_image_records(tree, rid),
+                acceptance_specs=test_manager.prompt_specs(rid),
                 max_turns=max_turns
             )
 

@@ -9,18 +9,20 @@ from typing import List, Optional
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.tools import FileTools
+from infrastructure.stages.requirements.images import attach_images, read_compressed
 from .error_analyzer import TypeScriptErrorAnalyzer
 
 
 FRONTEND_IMPLEMENTATION_PROMPT = """
-Implement the assigned frontend requirement from its page, element and trigger primitives.
-Wire the route, interactive controls, state and backend calls so the user can complete the
-specified flow. Preserve the existing app shell, navigation and shared components.
+Implement the user-facing feature and scope described in requirement. Start with its
+business rules and Given/When/Then flow. Use the screenshots for visual states and use
+the design constraints to wire routes, controls, state and real backend calls. Preserve
+the existing app shell, navigation and shared components.
 
 - Follow the project's visual language and use existing components. Use supplied UI
   references for layout, hierarchy and visible states. Keep controls accessible and
   usable on narrow and wide screens.
-- Start with the element tree and each element's data, user_read and user_write.
+- Use the element tree and each element's data, user_read and user_write to wire the flow.
   Trace user input into the declared state, and map API response fields back to the
   state that drives the required visible result. Keep data bindings distinct from static props.
 - For each trigger, wire its source and event, enforce the guard, read the declared
@@ -32,6 +34,13 @@ specified flow. Preserve the existing app shell, navigation and shared component
 - Trace the scenario's Given/When/Then through the route and trigger. Implement the
   relevant loading, empty, success and error states. Keep the existing selectors, routes
   and shared navigation relied on by other requirements.
+- Treat acceptance_specs as read-only evidence of what users can do and observe. The
+  host populates the database with the supplied test data. Render data returned by the
+  real API and submit actual user inputs through it. Never hardcode fixture credentials,
+  record IDs, observed rows, or expected results in production code. Do not special-case
+  the test runner, fake request results, or edit tests. Build behavior that works for
+  other inputs and persisted records too. Follow requirement scope if a spec and the
+  source requirement disagree, and report the discrepancy.
 - If design_warnings are supplied, preserve usable primitives and recover incomplete
   data bindings or triggers from the scenario steps and confirmed API contracts.
   Inspect the listed contracts before wiring missing actions. An optional column with
@@ -54,7 +63,8 @@ class FrontendImplementationAgent(BaseAgent):
     def __init__(self, requirement_id: str, ui_elements: dict, triggers: dict,
                  pages: dict, output_dir: Path, arc_dir: Path = None,
                  requirement: dict = None, *, max_turns: int = 50, scenario_steps=None,
-                 api_contracts=None, design_warnings=None, **options):
+                 api_contracts=None, design_warnings=None, image_records=None,
+                 acceptance_specs=None, **options):
         """Initialize frontend implementation agent.
 
         Args:
@@ -64,7 +74,7 @@ class FrontendImplementationAgent(BaseAgent):
             pages: Pages dict
             output_dir: Output directory
             arc_dir: Arc directory for loading images
-            requirement: Original requirement dict (for images)
+            requirement: Business requirement title and description
             max_turns: Maximum turns
             **options: Additional options
         """
@@ -79,6 +89,7 @@ class FrontendImplementationAgent(BaseAgent):
         self.scenario_steps = scenario_steps or []
         self.api_contracts = api_contracts or {}
         self.design_warnings = design_warnings or []
+        self.acceptance_specs = acceptance_specs or []
         self.max_turns = max_turns
 
         self.frontend_dir = output_dir / "frontend"
@@ -94,67 +105,63 @@ class FrontendImplementationAgent(BaseAgent):
         self.error_history = []
         self.fix_attempts = 0
 
-        # Load compressed images for UI references
-        from infrastructure.stages.requirements.images import read_compressed
-        self.compressed_images = read_compressed(arc_dir) if arc_dir else {}
+        image_records = image_records or []
+        self.images = attach_images(read_compressed(arc_dir), image_records) if arc_dir else []
+        attached = {image["reference"] for image in self.images}
+        self.image_references = [{key: record[key] for key in ("id", "reference", "name", "page", "description")
+                                  if record.get(key)}
+                                 for record in image_records if isinstance(record, dict)
+                                 and record.get("reference") in attached]
 
     def build_system_prompt(self) -> str:
         return FRONTEND_IMPLEMENTATION_PROMPT
 
     def build_user_prompt(self, task: dict) -> dict:
         """Build implementation task prompt."""
-        elements_by_type = {}
-        for elem in self.ui_elements.values():
-            elem_type = elem.get("type", "unknown")
-            elements_by_type[elem_type] = elements_by_type.get(elem_type, 0) + 1
-
-        triggers_by_event = {}
-        for trigger in self.triggers.values():
-            event = trigger.get("event", "unknown")
-            triggers_by_event[event] = triggers_by_event.get(event, 0) + 1
-
-        page_routes = []
-        for page in self.pages.values():
-            page_routes.append({
-                "id": page.get("id"),
-                "name": page.get("name"),
-                "route": page.get("route"),
-                "root": page.get("root")
-            })
-
         prompt = {
-            "task": f"Implement frontend for requirement {self.requirement_id}",
-            "requirement_id": self.requirement_id,
-            "summary": {
-                "total_elements": len(self.ui_elements),
-                "elements_by_type": elements_by_type,
-                "total_triggers": len(self.triggers),
-                "triggers_by_event": triggers_by_event,
-                "total_pages": len(self.pages),
-                "page_routes": page_routes
+            "task": f"Implement {self.requirement.get('name') or self.requirement_id}",
+            "requirement": {
+                "id": self.requirement_id,
+                "name": self.requirement.get("name", ""),
+                "description": self.requirement.get("description", ""),
+                "scenario_steps": self.scenario_steps,
+                "visual_references": self.image_references,
             },
-            "ui_elements": list(self.ui_elements.values()),
-            "triggers": list(self.triggers.values()),
-            "pages": list(self.pages.values()),
-            "scenario_steps": self.scenario_steps,
-            "referenced_api_ids": list(self.api_contracts),
+            "acceptance_specs": self.acceptance_specs,
+            "design_constraints": {
+                "pages": [{key: page[key] for key in ("id", "name", "route", "root") if key in page}
+                          for page in self.pages.values()],
+                "elements": [self._element_constraints(element) for element in self.ui_elements.values()],
+                "triggers": [{key: trigger[key] for key in
+                              ("id", "source", "event", "guard", "read", "action", "write", "control_flow_obligations")
+                              if trigger.get(key)}
+                             for trigger in self.triggers.values()],
+                "api_signatures": {api_id: list(dict.fromkeys(
+                    item["primitive"]["signature"] for item in contracts if item["primitive"].get("signature")
+                )) for api_id, contracts in self.api_contracts.items()},
+            },
         }
-
-        # Add UI reference images if available
-        if self.compressed_images and self.requirement:
-            from infrastructure.stages.requirements.images import attach_images
-            req_images = self.requirement.get("images", {})
-            if req_images:
-                attachments = attach_images(self.compressed_images, req_images)
-                if attachments:
-                    prompt["_images"] = attachments
-                    prompt["ui_reference_note"] = "Use the matching UI references for layout, hierarchy and visible states."
-
+        if self.images:
+            prompt["_images"] = self.images
         if self.design_warnings:
             prompt["design_warnings"] = self.design_warnings
         if task:
             prompt["repair_feedback"] = task
         return prompt
+
+    def _element_constraints(self, element):
+        """Keep hierarchy, semantic props and data-flow constraints."""
+        result = {key: element[key] for key in
+                  ("id", "type", "parent", "component", "mode", "data", "user_read", "user_write", "api_mapping")
+                  if element.get(key)}
+        props = {key: value for key, value in element.get("prop", {}).items()
+                 if key not in {"style", "className", "width", "size", "layout", "direction", "autoSize"}}
+        if props:
+            result["props"] = props
+        if owner := element.get("created_by"):
+            if owner != self.requirement_id:
+                result["shared_owner"] = owner
+        return result
 
     def build_tools(self) -> list:
         """Build tools including global analysis tools."""

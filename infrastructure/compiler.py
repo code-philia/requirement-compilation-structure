@@ -210,11 +210,16 @@ class Compiler:
             self.current_stage = None
             incomplete = [name for name, result in self.report["stages"].items()
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED"}]
+            warnings = [name for name, result in self.report["stages"].items()
+                if result["status"] == "READY_WITH_WARNINGS"]
+            if warnings:
+                self.report["warning_stages"] = warnings
             self.report["status"] = "COMPLETED_WITH_FAILURES" if incomplete else "GREEN"
             save_json(self.arc_dir / "compilation.json", self.report)
             show_panel("[DONE] Requirement compilation | " + self.report["status"],
                 f"Application: {self.output_dir}\nReport: {self.arc_dir / 'compilation.json'}"
-                + ("\nIncomplete stages: " + ", ".join(incomplete) if incomplete else ""),
+                + ("\nIncomplete stages: " + ", ".join(incomplete) if incomplete else "")
+                + ("\nStages with warnings: " + ", ".join(warnings) if warnings else ""),
                 tone="error" if incomplete else "success")
             return self.output_dir
         except BaseException as error:
