@@ -148,17 +148,22 @@ def detect_anomalies(session: DebugSession) -> list[dict]:
             return anomalies
 
         # Anomaly 1: Repeated failures in same stage
+        # CRITICAL: Use data.status, NOT level field!
+        # level="error" is just a log level, not execution status
+        # Actual failures have data.status in ["FAILED", "INTERRUPTED"]
         stage_failures = {}
         stage_failure_events = {}
         for event in events:
-            # Events are JSON dicts, access with .get()
-            if event.get("level") == "error" or event.get("event_type") == "failure":
-                stage = event.get("stage")
-                if stage:
-                    stage_failures[stage] = stage_failures.get(stage, 0) + 1
-                    if stage not in stage_failure_events:
-                        stage_failure_events[stage] = []
-                    stage_failure_events[stage].append(event)
+            # Only count stage_end events with actual failure status
+            if event.get("event_type") == "stage_end":
+                status = event.get("data", {}).get("status")
+                if status in ["FAILED", "INTERRUPTED"]:
+                    stage = event.get("data", {}).get("stage")
+                    if stage:
+                        stage_failures[stage] = stage_failures.get(stage, 0) + 1
+                        if stage not in stage_failure_events:
+                            stage_failure_events[stage] = []
+                        stage_failure_events[stage].append(event)
 
         for stage, count in stage_failures.items():
             if count >= 3:

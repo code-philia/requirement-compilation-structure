@@ -119,7 +119,7 @@ export { expect };
 '''
 
 
-def prepare_e2e(output, backend):
+def prepare_e2e(output):
     """Write E2E configuration, real-server launchers, isolated database fixtures, and the npm test command."""
     # String proxy shorthand rewrites Host, breaking the platform same-origin guard.
     sources = {CONFIG: CONFIG_SOURCE, RUNNER: RUNNER_SOURCE,

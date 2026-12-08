@@ -232,6 +232,57 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 f'UI Elements: {len(ui_primitives.get("elements", {}))}, '
                 f'Triggers: {len(trigger_primitives.get("triggers", {}))}')
 
+    # Check Backend implementation status before starting Frontend
+    console.show('Frontend Implementation | Checking Backend',
+                'Verifying Backend implementation status')
+
+    try:
+        backend_impl = read_artifact(arc_dir, "backend_implementation.json")
+        backend_status = backend_impl.get("status")
+        backend_completed = backend_impl.get("summary", {}).get("completed", 0)
+        backend_total = backend_impl.get("summary", {}).get("total", 0)
+
+        if backend_status == "FAILED" or backend_completed == 0:
+            # Backend completely failed - Frontend will not work
+            console.show('Frontend Implementation | Backend FAILED',
+                        f'Backend implementation failed (0/{backend_total} requirements implemented)')
+            console.show('Frontend Implementation | WARNING',
+                        'Frontend will be generated but APIs will not be available. '
+                        'The application will not work at runtime.')
+
+            # Ask user whether to continue
+            import sys
+            if sys.stdin.isatty():
+                response = input("\nContinue with Frontend implementation despite Backend failure? (y/N): ")
+                if response.lower() not in ['y', 'yes']:
+                    return {
+                        "status": "BLOCKED",
+                        "error": f"Backend implementation failed - user chose to stop",
+                        "backend_status": backend_status,
+                        "backend_completed": f"{backend_completed}/{backend_total}",
+                        "requirements": {}
+                    }
+            else:
+                # Non-interactive mode: log warning and continue
+                console.show('Frontend Implementation | Non-interactive mode',
+                            'Continuing despite Backend failure (non-interactive)')
+
+        elif backend_status == "PARTIAL":
+            # Backend partially succeeded - warn but continue
+            console.show('Frontend Implementation | Backend PARTIAL',
+                        f'Backend partially implemented ({backend_completed}/{backend_total} requirements)')
+            console.show('Frontend Implementation | Note',
+                        'Some APIs may not be available. Frontend will be generated but may have runtime errors.')
+
+        else:
+            # Backend succeeded
+            console.show('Frontend Implementation | Backend OK',
+                        f'Backend implementation: {backend_status} ({backend_completed}/{backend_total})')
+
+    except FileNotFoundError:
+        console.show('Frontend Implementation | Backend not found',
+                    'Backend implementation artifact missing - continuing anyway')
+
     # Ensure npm dependencies are installed
     console.show('Frontend Implementation | Checking dependencies',
                 'Verifying npm packages')
@@ -246,41 +297,24 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             "requirements": {}
         }
 
-    # Prepare test environment
-    test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir)
-
-    console.show('Frontend Implementation | Preparing tests',
-                'Setting up E2E test environment')
-
-    test_prep_ok = True
-    try:
-        test_prep = test_manager.prepare_tests()
-        console.show('Frontend Implementation | Tests ready',
-                    f"Found {test_prep.get('test_count', 0)} test files")
-    except Exception as e:
-        test_prep_ok = False
-        console.show('Frontend Implementation | Test prep failed',
-                    f'{type(e).__name__}: {str(e)}')
-        console.show('Frontend Implementation | Tests disabled',
-                    'Build verification will still run, but E2E tests will be skipped')
-        # Keep test_manager for potential future use, but mark it as not ready
-        test_manager.test_checks = None
-
-    # Initialize report
     report = {
         "status": "RUNNING",
         "requirements": {},
-        "summary": {
-            "total": len(tree.leaves),
-            "completed": 0,
-            "failed": 0,
-            "skipped": 0
-        }
+        "summary": {"total": len(tree.leaves), "completed": 0, "failed": 0, "skipped": 0},
     }
-    
-    # Implement each requirement
-    accepted = []
-    
+
+    console.show('Frontend Implementation | Preparing tests', 'Setting up E2E test environment')
+    try:
+        test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir, tree.leaves)
+        report["test_preparation"] = test_manager.prepare_tests()
+    except Exception as error:
+        report.update(status="FAILED", error=f"E2E preparation failed: {error}")
+        report["test_preparation"] = {"status": "FAILED", "error": str(error)}
+        save_json(arc_dir / 'frontend_implementation.json', report)
+        return report
+    console.show('Frontend Implementation | Tests',
+                 f"{report['test_preparation']['test_count']} bound E2E spec files")
+
     for idx, rid in enumerate(tree.leaves, 1):
         requirement = tree.requirements.get(rid, {})
         requirement_name = requirement.get("name", rid)
@@ -297,14 +331,16 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         # Get UI elements for this requirement
         element_ids = ui_primitives.get("requirements", {}).get(rid, [])
         if not element_ids:
-            entry["status"] = "SKIPPED"
+            paths = test_manager.test_catalog.bindings[rid]
+            entry["status"] = "TESTS_NOT_RUN" if paths else "SKIPPED"
             entry["error"] = "No UI elements for this requirement"
+            if paths:
+                entry["test_result"] = {"status": "NOT_RUN", "test_paths": paths}
             report["requirements"][rid] = entry
-            report["summary"]["skipped"] += 1
-            console.show(f'Frontend Implementation | {rid} - SKIPPED',
-                        'No UI elements')
+            report["summary"]["failed" if paths else "skipped"] += 1
+            console.show(f'Frontend Implementation | {rid} - {entry["status"]}', entry["error"])
             continue
-        
+
         # Get triggers for this requirement
         trigger_ids = trigger_primitives.get("requirements", {}).get(rid, [])
         
@@ -354,8 +390,6 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             entry["files_created"] = len(result.get("code_files", {}))
 
             if result["status"] == "COMPLETE":
-                accepted.append(rid)
-
                 # Verify build with iteration (up to max_test_iterations)
                 build_iteration = 0
                 max_build_iterations = max_test_iterations  # Use same iteration limit
@@ -423,108 +457,49 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     entry["status"] = "BUILD_FAILED"
                     entry["build_iterations"] = build_iteration
                     report["summary"]["failed"] += 1
-                    continue
-
-                # Run E2E tests (only if test_manager is available and test_checks is ready)
-                if test_manager and test_manager.test_checks:
-                    console.show(f'Frontend Implementation | {rid} - Running tests',
-                                'Executing E2E tests')
-
-                    test_iteration = 0
+                else:
+                    entry["status"] = "COMPLETE"
                     test_result = test_manager.run_requirement_tests(rid)
                     entry["test_result"] = test_result
+                    test_iteration = 0
 
-                    # Log test status
-                    if test_result["status"] == "NO_TESTS":
-                        console.show(f'Frontend Implementation | {rid} - No tests',
-                                    test_result.get("message", "No tests found"))
-                    elif test_result["status"] == "NOT_READY":
-                        console.show(f'Frontend Implementation | {rid} - Tests not ready',
-                                    test_result.get("error", "Test environment not prepared"))
-
-                    # Iterate to fix test failures
                     while test_result["status"] == "FAILED" and test_iteration < max_test_iterations:
                         test_iteration += 1
+                        entry["test_iterations"] = test_iteration
                         console.show(f'Frontend Implementation | {rid} - Test iteration {test_iteration}',
-                                    f"Failed: {test_result['failed']}/{test_result['total']}")
-
-                        # Get feedback for agent
-                        test_feedback = test_manager.get_test_feedback(test_result)
-
-                        # Add instruction for fixing tests
-                        test_feedback_with_instruction = {
+                                     f"Failed: {test_result['failed']}/{test_result['total']}")
+                        fix_result = agent.run({
                             "type": "test_failure",
                             "iteration": test_iteration,
-                            "failed_count": test_result.get('failed', 0),
-                            "total_count": test_result.get('total', 0),
-                            "feedback": test_feedback,
-                            "instruction": (
-                                f"E2E tests failed: {test_result.get('failed', 0)} of {test_result.get('total', 0)} tests. "
-                                "Please analyze the test failures and fix the issues. "
-                                "Focus on API responses, component behavior, and user interactions."
-                            )
-                        }
-
-                        # Re-run agent with test feedback
-                        try:
-                            console.show(f'Frontend Implementation | {rid} - Attempting test fix',
-                                        f'Iteration {test_iteration}: Re-running agent with test feedback')
-
-                            fix_result = agent.run(test_feedback_with_instruction, console=console, max_turns=max_turns // 2)
-
-                            if fix_result["status"] != "COMPLETE":
-                                console.show(f'Frontend Implementation | {rid} - Fix attempt failed',
-                                            fix_result.get("error", "Agent could not fix the test failures"))
-                                break
-
-                            # Re-verify build after fixes
-                            build_check = verify_frontend_build(output_dir / "frontend", console)
-                            if build_check["status"] == "FAILED":
-                                console.show(f'Frontend Implementation | {rid} - Build broken by fix',
-                                            'Fixes introduced new build errors')
-                                entry["status"] = "BUILD_FAILED"
-                                break
-
-                            # Re-run tests to check if fixed
-                            test_result = test_manager.run_requirement_tests(rid)
-                            entry["test_result"] = test_result
-
-                            if test_result["status"] == "PASSED":
-                                console.show(f'Frontend Implementation | {rid} - Tests PASSED',
-                                            f'All tests passing after {test_iteration} iteration(s)')
-                                break
-
-                        except Exception as e:
-                            console.show(f'Frontend Implementation | {rid} - Test fix error',
-                                        f'{type(e).__name__}: {str(e)}')
+                            "feedback": test_manager.get_test_feedback(test_result),
+                            "instruction": "Fix the implementation for the reported E2E failures.",
+                        }, console=console, max_turns=max_turns // 2)
+                        if fix_result["status"] != "COMPLETE":
                             break
+                        entry["build"] = verify_frontend_build(output_dir / "frontend", console)
+                        if entry["build"]["status"] == "FAILED":
+                            entry["status"] = "BUILD_FAILED"
+                            break
+                        test_result = test_manager.run_requirement_tests(rid)
+                        entry["test_result"] = test_result
 
-                    # Record final test iteration count
                     entry["test_iterations"] = test_iteration
-
-                    if test_result["status"] == "PASSED":
+                    status = test_result["status"]
+                    if status in ("PASSED", "NO_TESTS"):
                         report["summary"]["completed"] += 1
-                        console.show(f'Frontend Implementation | {rid} - TESTS PASSED',
-                                    f"All {test_result['total']} tests passed")
-                    elif test_result["status"] == "NO_TESTS":
-                        report["summary"]["completed"] += 1
-                        console.show(f'Frontend Implementation | {rid} - NO TESTS',
-                                    'No E2E tests for this requirement')
                     else:
+                        if entry["status"] != "BUILD_FAILED":
+                            entry["status"] = "TESTS_FAILED" if status == "FAILED" else "TEST_EXECUTION_FAILED"
                         report["summary"]["failed"] += 1
-                        entry["status"] = "TESTS_FAILED"
-                        console.show(f'Frontend Implementation | {rid} - TESTS_FAILED',
-                                    f"Failed {test_result['failed']} tests after {test_iteration} iterations")
-                else:
-                    report["summary"]["completed"] += 1
-                    console.show(f'Frontend Implementation | {rid} - COMPLETE',
-                                f'Created {entry["files_created"]} files (tests skipped)')
+                    console.show(f'Frontend Implementation | {rid} - {entry["status"]}',
+                                 f"E2E: {status}")
             elif result["status"] == "NOT_IMPLEMENTED":
                 entry["note"] = result.get("note", "")
                 entry["error"] = result.get("error", "")
-                report["summary"]["skipped"] += 1
-                console.show(f'Frontend Implementation | {rid} - NOT_IMPLEMENTED',
-                            'Full agent implementation needed')
+                paths = test_manager.test_catalog.bindings[rid]
+                if paths:
+                    entry["test_result"] = {"status": "NOT_RUN", "test_paths": paths}
+                report["summary"]["failed" if paths else "skipped"] += 1
             elif result["status"] == "EXHAUSTED":
                 entry["error"] = result.get("error", "Max turns reached")
                 report["summary"]["failed"] += 1
@@ -551,7 +526,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         save_json(arc_dir / 'frontend_implementation.json', report)
     
     # Final summary
-    report["status"] = "COMPLETE" if report["summary"]["failed"] == 0 else "PARTIAL"
+    report["status"] = "COMPLETE" if report["summary"]["failed"] == 0 else "COMPLETED_WITH_FAILURES"
     save_json(arc_dir / 'frontend_implementation.json', report)
     
     console.show('Frontend Implementation | Complete',

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from infrastructure.utils.files import save_bytes, save_json
@@ -20,6 +21,7 @@ class SourceTests:
         self.bindings = {rid:[] for rid in requirements}
         self.files, self.unmatched = {}, []
         self.specs = []
+
         if self.source.is_dir():
             for path in sorted(self.source.rglob('*')):
                 parts = path.relative_to(self.source).parts
@@ -29,17 +31,19 @@ class SourceTests:
                     raise ValueError('Source test bundle must use regular files: '+path.relative_to(self.source).as_posix())
                 if not path.is_file():
                     continue
-                relative = path.relative_to(self.source).as_posix()
-                self.files[ROOT+'/'+relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+                # Keep run directories to preserve imports and same-named specs.
+                target_path = ROOT+'/'+path.relative_to(self.source).as_posix()
+                self.files[target_path] = hashlib.sha256(path.read_bytes()).hexdigest()
+
                 suffix = next((suffix for suffix in SUFFIXES if path.name.endswith(suffix)),None)
                 if suffix:
                     rid = path.name[:-len(suffix)]
-                    target = ROOT+'/'+relative
-                    self.specs.append(target)
+                    self.specs.append(target_path)
                     if rid in self.bindings:
-                        self.bindings[rid].append(target)
+                        self.bindings[rid].append(target_path)
                     else:
-                        self.unmatched.append({'id':rid,'test_path':target})
+                        self.unmatched.append({'id':rid,'test_path':target_path})
         self.manifest = {'mode':'supplied_source_tests','root':ROOT,'files':self.files,
             'requirements':self.bindings,
             'unmatched_tests':self.unmatched,'binding_policy':'Exact filename stem equals requirement ID; no semantic guessing.'}
@@ -57,25 +61,34 @@ class SourceTests:
                 path = self.output/relative
                 if relative not in self.files and path.resolve().is_relative_to((self.output/ROOT).resolve()) and path.is_file():
                     path.unlink()
+
         for relative in self.files:
-            source = self.source/Path(relative).relative_to(ROOT)
+            source = self.source / Path(relative).relative_to(ROOT)
             target = self.output/relative
+
             if not target.resolve().is_relative_to(self.output) or any(parent.is_symlink() for parent in [target,*target.parents] if parent.is_relative_to(self.output)):
                 raise ValueError('Source-test destination must not use symlinks: '+relative)
+
             save_bytes(target,source.read_bytes())
+
         save_json(previous,self.manifest)
-        # Reuse the workspace's Playwright runtime, adding only additional declared
-        # source-test dependencies. Never run package scripts from the source bundle.
-        source_package = self.source/'package.json'
+
+    def merge_dependencies(self):
+        """Add source dependencies without importing its npm scripts."""
+        from infrastructure.stages.frontend.ui.runtime import PLAYWRIGHT_VERSION
+
+        path = self.output / 'package.json'
+        package = json.loads(path.read_text(encoding='utf-8-sig'))
+        source_package = self.source / 'package.json'
         if source_package.is_file():
             declared = json.loads(source_package.read_text(encoding='utf-8-sig'))
-            path = self.output/'package.json'
-            package = json.loads(path.read_text(encoding='utf-8-sig'))
             for section in ('dependencies','devDependencies'):
                 for name,version in declared.get(section,{}).items():
                     if name not in package.get('dependencies',{}) and name not in package.get('devDependencies',{}):
                         package.setdefault('devDependencies',{})[name] = version
-            save_json(path,package)
+        if '@playwright/test' not in package.get('dependencies', {}):
+            package.setdefault('devDependencies', {}).setdefault('@playwright/test', PLAYWRIGHT_VERSION)
+        save_json(path, package)
 
     def selected(self, requirements):
         return sorted({path for rid in requirements for path in self.bindings.get(rid,[])})
@@ -95,26 +108,26 @@ class SourceTests:
         return {'tests':selected,'files':{path:digest for path,digest in self.files.items()
             if path in selected or path not in self.specs}}
 
-    def coverage(self, executed):
+    def coverage(self, executed, files=None):
         cases = executed.get('cases',[])
-        files = {str(case.get('file','')).replace('\\','/') for case in cases}
+        observed_files = {str(case.get('file','')).replace('\\','/') for case in cases}
         def observed(path):
             suffix = path.split('frontend/',1)[-1]
             source_relative = Path(path).relative_to(ROOT).as_posix()
-            return any(name in {path,suffix,source_relative} or name.endswith('/'+suffix) or name.endswith('/'+source_relative) for name in files)
-        not_executed = [path for path in self.specs if not observed(path)]
+            return any(name in {path, suffix, source_relative} or name.endswith('/' + suffix)
+                       for name in observed_files)
+        not_executed = [path for path in (self.specs if files is None else files) if not observed(path)]
         return {'status':'FAILED' if not_executed else 'GREEN',
             'basis':'Immutable source tests selected by requirement ID, not generated SCN assertions',
             'missing_requirements':[],'missing_scenarios':[],
             'unexecuted_test_files':not_executed,'unmatched_test_ids':self.unmatched,
-            'note':'Only published source test files require execution. Other requirements complete through implementation; no tests are generated.'}
+            'note':'Coverage counts the selected source spec files.'}
 
 
-def prepare_source_e2e(output, backend, catalog, arc_dir):
+def prepare_source_e2e(output, catalog):
     """Adapt only the host launcher; source specs, support and config stay byte-identical."""
     from infrastructure.stages.frontend.triggers.e2e_runtime import prepare_e2e, CONFIG, CONFIG_SOURCE, RUNNER, RUNNER_SOURCE
-    prepare_e2e(output,backend)
-    catalog.publish(arc_dir)
+    prepare_e2e(output)
     config = next((path for path in catalog.files if Path(path).name in
         {'playwright.config.ts','playwright.config.js','playwright.config.mjs','playwright.config.mts','playwright.config.cts'}
         and Path(path).parent.as_posix()==ROOT),None)
@@ -164,20 +177,9 @@ class SourceE2EChecks(E2EChecks):
         return super().tests(files)
 
     def test_filters(self, files):
-        """Convert full paths to relative paths from testDir for Playwright CLI.
-
-        Playwright expects paths relative to testDir (./tests/e2e/source).
-        Input: frontend/tests/e2e/source/run-.../REQ-LEAF-CUST-LIST.spec.ts
-        Output: run-.../REQ-LEAF-CUST-LIST.spec.ts
-        """
-        from pathlib import Path
-        relative_paths = []
-        for file_path in files:
-            # Remove the testDir prefix
-            if file_path.startswith("frontend/tests/e2e/source/"):
-                relative = file_path.replace("frontend/tests/e2e/source/", "")
-                relative_paths.append(relative)
-            else:
-                # Fallback: use as-is
-                relative_paths.append(file_path)
-        return relative_paths
+        """Select exact spec paths relative to the Playwright test directory."""
+        separator = r'[/\\]'
+        source_dir = separator.join(Path(ROOT).parts[1:])
+        prefix = rf'^(?:(?:.*{separator})?{source_dir}{separator})?'
+        return [prefix + separator.join(map(re.escape, Path(path).relative_to(ROOT).parts)) + '$'
+                for path in files]

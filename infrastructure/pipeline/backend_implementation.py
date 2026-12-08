@@ -331,20 +331,18 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                 break
 
             # Get the agent from the last successful requirement
-            primitives = [p for p in backend_design['api_primitives']
+            primitives = [p for p in design['api_primitives']
                          if p.get('requirement_id') == last_rid]
 
             if not primitives:
                 break
-
-            # Create agent for global fix
-            from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
             fix_agent = BackendImplementationAgent(
                 requirement_id=last_rid,
                 primitives=primitives,
-                output_dir=output_dir,
-                arc_dir=arc_dir,
-                db_operations=backend_design['db_operations']
+                schema=schema,
+                output_dir=output,
+                max_turns=20,
+                model=TextModel(json_mode=False)
             )
 
             # Prepare comprehensive error feedback
@@ -410,15 +408,50 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             console.show('Backend Implementation | Final fix exhausted',
                         'Build still failing after all fix attempts')
 
-    report['status'] = 'COMPLETE' if all_passed and report['summary']['failed'] == 0 else 'PARTIAL'
+    # Determine final status based on implementation results and verification
+    completed = report['summary']['completed']
+    failed = report['summary']['failed']
+    total = report['summary']['total']
+
+    if completed == 0:
+        # No requirements implemented successfully → FAILED
+        report['status'] = 'FAILED'
+        console.show(
+            'Backend Implementation | FAILED',
+            f'No requirements implemented (0/{total})'
+        )
+    elif all_passed and failed == 0:
+        # All requirements successful and verification passed → COMPLETE
+        report['status'] = 'COMPLETE'
+        console.show(
+            'Backend Implementation | COMPLETE',
+            f'All requirements implemented ({completed}/{total})'
+        )
+    elif completed > 0 and completed < total:
+        # Some requirements successful → PARTIAL
+        report['status'] = 'PARTIAL'
+        console.show(
+            'Backend Implementation | PARTIAL',
+            f'Partial implementation ({completed}/{total} succeeded, {failed} failed)'
+        )
+    elif not all_passed:
+        # All requirements implemented but verification failed → PARTIAL
+        report['status'] = 'PARTIAL'
+        console.show(
+            'Backend Implementation | PARTIAL',
+            f'Implementation complete but verification failed'
+        )
+    else:
+        # Unexpected state → FAILED
+        report['status'] = 'FAILED'
+        console.show(
+            'Backend Implementation | FAILED',
+            f'Unexpected state: completed={completed}, failed={failed}, total={total}'
+        )
+
     report['check_cache'] = cached.stats
 
     save_json(arc_dir / 'backend_implementation.json', report)
-
-    console.show(
-        'Backend Implementation | Complete',
-        f"Implemented {report['summary']['completed']}/{report['summary']['total']} requirements"
-    )
 
     return report
 

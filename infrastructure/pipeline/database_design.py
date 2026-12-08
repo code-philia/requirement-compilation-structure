@@ -137,11 +137,10 @@ def build_baseline_schema(sources, root_data, raw, arc_dir):
 class SchemaRefinementAgent(DatabaseDesignAgent):
     """Refine schema based on a batch of requirements (one module)."""
 
-    def __init__(self, schema, sources, batch_nodes, visuals, tests, stored, **options):
+    def __init__(self, schema, sources, batch_nodes, visuals, stored, **options):
         super().__init__(schema, sources, mode="er", **options)
         self.batch_nodes = batch_nodes
         self.visuals = visuals
-        self.tests = tests
         self.stored = stored
         self.pending_images = []
 
@@ -154,8 +153,7 @@ Reviewing {len(self.batch_nodes)} requirements from one module to refine schema.
 Analyze:
 1. Requirements descriptions and scenarios
 2. ER references in requirements
-3. Test expectations
-4. Current schema coverage
+3. Current schema coverage
 
 Identify gaps:
 - Missing entities (new business concepts)
@@ -202,7 +200,7 @@ Call finish_schema when done reviewing this batch.
         return {"visual_evidence": evidence}
 
 
-def refine_schema_by_modules(schema, sources, raw, visuals, tests, stored, arc_dir):
+def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir):
     """Refine schema by processing each top-level module."""
     modules = identify_top_modules(raw)
 
@@ -221,7 +219,6 @@ def refine_schema_by_modules(schema, sources, raw, visuals, tests, stored, arc_d
             sources=sources,
             batch_nodes=batch_nodes,
             visuals=visuals,
-            tests=tests,
             stored=stored,
             persist=lambda: save_json(arc_dir / "db_schema.json", schema)
         )
@@ -321,12 +318,11 @@ def set_request_session_reads(schema, read):
 class ObligationRecordingAgent(DatabaseDesignAgent):
     """Record obligations for a batch of requirements with locked schema."""
 
-    def __init__(self, schema, sources, batch_nodes, visuals, tests, stored, inserts,
+    def __init__(self, schema, sources, batch_nodes, visuals, stored, inserts,
                  authorization_by_requirement, workflow_by_requirement, **options):
         super().__init__(schema, sources, mode="obligation", **options)
         self.batch_nodes = batch_nodes
         self.visuals = visuals
-        self.tests = tests
         self.stored = stored
         self.inserts = inserts
         self.authorization_by_requirement = authorization_by_requirement
@@ -341,7 +337,7 @@ OBLIGATION RECORDING - SCHEMA LOCKED
 Schema is LOCKED. Record read/write obligations for {len(self.batch_nodes)} requirements.
 
 For each requirement:
-1. Analyze description, scenarios, tests
+1. Analyze description and scenarios
 2. Identify table.field symbols READ (existing values needed)
 3. Identify table.field symbols WRITTEN (created/updated/deleted)
 4. Record authorization if applicable
@@ -365,8 +361,7 @@ After all requirements, call finish_batch_obligations.
                 "description": node.get("description", {}),
                 "scenarios": node.get("scenarios", []),
                 "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
-                "workflow_evidence": self.workflow_by_requirement.get(node["id"], {}),
-                "source_tests": self.tests.get(node["id"], [])
+                "workflow_evidence": self.workflow_by_requirement.get(node["id"], {})
             }
             prompt["progress"] = f"{self.cursor + 1}/{len(self.batch_nodes)}"
         return prompt
@@ -432,7 +427,7 @@ After all requirements, call finish_batch_obligations.
         return self.completed
 
 
-def record_obligations_by_modules(schema, raw, visuals, tests, stored, inserts,
+def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
                                   authorization_by_requirement, workflow_by_requirement, arc_dir):
     """Record obligations for all requirements, organized by module."""
     modules = identify_top_modules(raw)
@@ -465,7 +460,6 @@ def record_obligations_by_modules(schema, raw, visuals, tests, stored, inserts,
             sources={},  # Schema locked, no need for ER sources
             batch_nodes=atomic_nodes,
             visuals=visuals,
-            tests=tests,
             stored=stored,
             inserts=inserts,
             authorization_by_requirement=authorization_by_requirement,
@@ -508,17 +502,9 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     raw = read_artifact(arc_dir, "requirements.json")
     from infrastructure.shared.project.authentication import contract
     from infrastructure.stages.backend.evidence import compile_evidence, scoped_evidence
-    from infrastructure.stages.frontend.source_tests import ROOT, SourceTests
 
     # Prepare common data
     nodes = collect_requirement_nodes(raw)
-    source_tests = SourceTests(input_dir, arc_dir.parent, [node["id"] for node in nodes])
-    tests = {}
-    for rid, paths in source_tests.bindings.items():
-        if paths:
-            tests[rid] = [
-                {"path": relative, "content": input_file(input_dir, relative).read_text(encoding="utf-8-sig")}
-                for relative in ("tests/" + path.removeprefix(ROOT + "/") for path in paths)]
 
     visual_path = arc_dir / "compressed_images.json"
     stored = read_artifact(arc_dir, visual_path.name) if visual_path.is_file() else {}
@@ -541,10 +527,9 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
 
     # Check cache
     signature = source_fingerprint({
-        "version": "schema_insert_ir_v10_three_phase",
+        "version": "schema_insert_ir_v11_requirements_only",
         "evidence": design_input,
         "requirements": nodes,
-        "test_files": source_tests.files,
         "er": sources,
         "visuals": visuals
     })
@@ -582,7 +567,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
 
     # === Phase 2: Refine schema by modules ===
     console.show("Phase 2: Schema Refinement", "Processing modules to complete schema")
-    schema = refine_schema_by_modules(schema, sources, raw, visuals, tests, stored, arc_dir)
+    schema = refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir)
     save_json(schema_path, schema)
     # Use debugging module checkpoint
     if debug_session:
@@ -620,7 +605,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
             key: authorization[key] for key in ("policies", "hierarchy") if key in authorization}
 
     record_obligations_by_modules(
-        schema, raw, visuals, tests, stored, inserts,
+        schema, raw, visuals, stored, inserts,
         authorization_by_requirement, workflow_by_requirement, arc_dir
     )
 
