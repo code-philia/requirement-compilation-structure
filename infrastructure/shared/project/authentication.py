@@ -5,6 +5,7 @@ import json
 import secrets
 from pathlib import Path
 
+from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.utils.files import save_json
 
 ENTITIES = {'auth_account', 'auth_session'}
@@ -118,7 +119,7 @@ def publish(output, raw):
     accounts={}
     unresolved=[]
     conflicts=set()
-    for row in raw.get('data',[]) or []:
+    for row in source_data_records(raw):
         if row.get('entity')!='test account' or row.get('lifecycle')!='SEED':
             continue
         properties=row.get('properties',{})

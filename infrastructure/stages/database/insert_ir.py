@@ -3,6 +3,7 @@
 import json
 
 from infrastructure.shared.agent import AgentTool
+from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.utils.files import save_json
 
 RULES = """
@@ -68,21 +69,46 @@ class InsertIR:
         self.arc_dir, self.schema = arc_dir, schema
         self.document = document if document is not None else {
             "version": 1, "rows": {}, "requirement_reviews": {}, "changes": []}
-        self.source_ids = {
-            row["id"] for row in raw.get("data", [])
-            if row.get("lifecycle", "SEED") == "SEED" and row.get("entity") != "test account"
-        }
+        self.seed_sources = {row["id"]: row for row in source_data_records(raw)
+                             if row["lifecycle"] == "SEED" and row["entity"] != "test account"}
+        self.source_ids = set(self.seed_sources)
 
     def save(self):
         save_json(self.arc_dir / "db_insert_ir.json", self.document)
 
     def select(self, entities=(), ids=()):
-        return {"rows": {key: row for key, row in self.document["rows"].items()
-            if key in ids or row["entity"] in entities}}
+        rows = self.document["rows"]
+        if not entities and not ids:
+            return {"row_index": [{"id": key, "entity": row["entity"], "locator": row["locator"]}
+                                  for key, row in list(rows.items())[:150]], "total": len(rows)}
+        return {"rows": {key: row for key, row in rows.items() if key in ids or row["entity"] in entities
+                         or any(ref in ids for ref in row["source_refs"])}}
+
+    def missing_sources(self):
+        covered = set(self.document.get("source_dispositions", {}))
+        for row in self.document["rows"].values():
+            for ref in row["source_refs"]:
+                source = self.seed_sources.get(ref)
+                if source and (row["id"] == ref or source["entity"] not in self.schema["entities"]
+                               or row["entity"] == source["entity"]):
+                    covered.add(ref)
+        return self.source_ids - covered
+
+    def classify_source(self, id, lifecycle, reason):
+        source = self.seed_sources.get(id)
+        if not source or not source.get("lifecycle_inferred") or lifecycle not in ("CREATED", "DERIVED"):
+            raise ValueError("Only an unlabelled data source can be classified as CREATED or DERIVED")
+        if any(id in row["source_refs"] for row in self.document["rows"].values()) or not reason.strip():
+            raise ValueError("Remove any already-mapped startup rows and provide evidence for this lifecycle")
+        self.document.setdefault("source_dispositions", {})[id] = {"lifecycle": lifecycle, "reason": reason}
+        self.save()
+        return {"source": id, "lifecycle": lifecycle}
 
     def upsert(self, id, entity, values, locator, source_refs, reason):
         if not id.strip() or not reason.strip() or not source_refs or any(not ref.strip() for ref in source_refs):
             raise ValueError("Supply a stable ID, evidence and a concrete mapping rationale")
+        if set(source_refs) & self.document.get("source_dispositions", {}).keys():
+            raise ValueError("A source classified as CREATED or DERIVED cannot be inserted as startup data")
         row = dict(id=id, entity=entity, values=values, locator=locator, source_refs=source_refs, reason=reason)
         self.assertion(row)
         self.document["rows"][id] = row
@@ -120,7 +146,7 @@ class InsertIR:
 
     def validate(self):
         rows = list(self.document["rows"].values())
-        missing = self.source_ids - {ref for row in rows for ref in row["source_refs"]}
+        missing = self.missing_sources()
         if missing:
             raise ValueError(f"Root SEED IDs missing from insertion IR: {sorted(missing)}")
         assertions = [self.assertion(row) for row in rows]
@@ -135,13 +161,19 @@ class InsertIR:
                 raise ValueError(f"{rid}: review references removed IR rows")
         return assertions
 
-    def tools(self):
+    def tools(self, *, allow_source_classification=False):
         def tool(name, description, properties, handler):
             return AgentTool(name, description, {"type": "object", "properties": properties,
                 "required": list(properties), "additionalProperties": False}, handler)
-        return [
-            tool("read_insert_rows", "Read existing rows by canonical tables or stable IR IDs. Pass [] for unused selectors.",
+        tools = [
+            tool("read_insert_rows", "Read rows by canonical table, IR ID or source data ID. Use the returned row IDs in reviews. "
+                 "With both selectors empty, list available row IDs and unique locators.",
                 {"entities": STRINGS, "ids": STRINGS}, self.select),
             tool("upsert_insert_row", "Create or fully replace one evidence-backed IR row.", ROW["properties"], self.upsert),
             tool("remove_insert_row", "Remove a superseded IR row and record the reason.", {"id": STRING, "reason": STRING}, self.remove),
         ]
+        if allow_source_classification:
+            tools.append(tool("classify_data_source", "Record why an unlabelled source describes CREATED or DERIVED data that must not be preloaded.",
+                              {"id": STRING, "lifecycle": {"type": "string", "enum": ["CREATED", "DERIVED"]},
+                               "reason": STRING}, self.classify_source))
+        return tools

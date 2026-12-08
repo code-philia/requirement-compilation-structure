@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+from difflib import get_close_matches
 from pathlib import Path
+import re
 
 from infrastructure.shared.agent import AgentTool
 from infrastructure.shared.debugging_integration import get_debug_session
@@ -10,6 +12,7 @@ from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCH
 from infrastructure.stages.database.fixed_auth import FIXED_AUTH_ENTITIES
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
+from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.stages.requirements.images import input_file, attach_images
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
@@ -37,7 +40,7 @@ def collect_requirement_nodes(raw):
     nodes = []
     def visit(node, parent=None):
         nodes.append({key: value for key, value in node.items()
-            if key != "children" and not (key == "data" and isinstance(value, list))} | {"parent": parent})
+            if key != "children" and not (key == "data" and parent is None and isinstance(value, list))} | {"parent": parent})
         for child in node.get("children", []) or []:
             visit(child, node["id"])
     visit(raw)
@@ -67,26 +70,24 @@ def obligation_batches(raw):
 class BaselineSchemaAgent(DatabaseDesignAgent):
     """Build baseline schema from ER sources and fixed auth."""
 
-    def __init__(self, schema, sources, root_data, inserts, **options):
+    def __init__(self, schema, sources, root_data, **options):
         super().__init__(schema, sources, mode="er", **options)
         self.root_data = root_data
-        self.inserts = inserts
 
     def build_system_prompt(self):
-        return SCHEMA_RULES + INSERT_RULES + """
+        return SCHEMA_RULES + """
 BASELINE SCHEMA CONSTRUCTION
 
-Convert ALL entities from ER sources to schema. Create insertion IR for root SEED data.
+Convert ALL entities from ER sources to schema. Use startup data as evidence of table and column semantics.
 
 Steps:
 1. Convert every entity in ER sources using upsert_entity
 2. Map user_ref fields to user.id FK references
 3. Add created_at, updated_at to all entities
-4. For each root SEED data entry, create insertion IR row using upsert_row
-5. Call finish_schema when complete
+4. Call finish_schema when complete
 
 Fixed auth entities (user, user_role, user_session) are injected automatically.
-Root SEED data MUST be mapped to insertion IR - this is critical for validation.
+Source data is mapped to the final locked schema in a separate phase.
 """
 
     def build_user_prompt(self, input):
@@ -95,12 +96,7 @@ Root SEED data MUST be mapped to insertion IR - this is critical for validation.
         prompt["root_seed_data"] = self.root_data
         return prompt
 
-    def build_tools(self):
-        base_tools = super().build_tools()
-        return [*base_tools, *self.inserts.tools()]
-
-
-def build_baseline_schema(sources, root_data, raw, arc_dir):
+def build_baseline_schema(sources, root_data, arc_dir):
     """Build baseline schema from ER and inject fixed auth."""
     schema = {
         "entities": {},
@@ -118,27 +114,70 @@ def build_baseline_schema(sources, root_data, raw, arc_dir):
     for name, entity in FIXED_AUTH_ENTITIES.items():
         schema["entities"][name] = entity
 
-    # Create InsertIR for root data
-    inserts = InsertIR(arc_dir, schema, raw)
-
     agent = BaselineSchemaAgent(
         schema=schema,
         sources=sources,
         root_data=root_data,
-        inserts=inserts,
-        persist=lambda: (save_json(arc_dir / "db_schema.json", schema), inserts.save())
+        persist=lambda: save_json(arc_dir / "db_schema.json", schema),
     )
 
     result = agent.run({
-        "task": "Convert all ER entities to schema, create insertion IR for root SEED data"
+        "task": "Convert all ER entities to schema and account for startup data facts"
     }, max_turns=30)
 
     if schema_issues(schema):
         raise ValueError(f"Baseline schema has issues: {schema_issues(schema)}")
 
-    inserts.validate()
     schema["er_design"]["baseline_summary"] = result.get("summary", "")
-    return schema, inserts
+    return schema
+
+
+class StartupDataAgent(DatabaseDesignAgent):
+    """Map source data facts to insertion rows after schema refinement."""
+
+    completion_tool_name = "finish_startup_data"
+
+    def __init__(self, schema, inserts, **options):
+        super().__init__(schema, {}, mode="startup data", **options)
+        self.inserts = inserts
+
+    def build_system_prompt(self):
+        return INSERT_RULES + """
+Map the supplied startup data evidence to the locked schema. Evidence can be prose,
+structured records, or observed partial fields. Resolve entity and field aliases by
+meaning against retrieve_entity; preserve source business values and provenance.
+Use an existing compatible row when available. Emit only schema-bound insertion rows
+for the supplied sources; scenario-specific prerequisites are reviewed later.
+If an input describes data created by a scenario or derived later, record that
+lifecycle instead of preloading it. Call finish_startup_data once every source is resolved.
+"""
+
+    def build_tools(self):
+        return [
+            AgentTool("retrieve_entity", "Read canonical field and key definitions from the locked schema.",
+                      {"type": "object", "properties": {"names": STRINGS}, "required": ["names"],
+                       "additionalProperties": False}, self.retrieve_entity),
+            *self.inserts.tools(allow_source_classification=True),
+            AgentTool("finish_startup_data", "Validate startup data coverage and save the insertion IR.",
+                      {"type": "object", "properties": {}, "additionalProperties": False}, self.finish_startup_data),
+        ]
+
+    def finish_startup_data(self):
+        self.inserts.validate()
+        self.inserts.save()
+        self.completed = {"rows": len(self.inserts.document["rows"])}
+        return self.completed
+
+
+def map_startup_data(schema, inserts):
+    missing = inserts.missing_sources()
+    if not missing:
+        inserts.validate()
+        return
+    agent = StartupDataAgent(schema, inserts, persist=inserts.save)
+    agent.run({"task": "Map source data to the locked database schema",
+               "source_data": [inserts.seed_sources[key] for key in sorted(missing)]},
+              max_turns=max(15, 4 * len(missing) + 5))
 
 
 class SchemaRefinementAgent(DatabaseDesignAgent):
@@ -305,15 +344,43 @@ def save_review(inserts, requirement_id, **review):
     review.setdefault("business_prerequisites", previous.get("business_prerequisites", []))
     if "workflow" not in review and "workflow" in previous:
         review["workflow"] = previous["workflow"]
-    review["rows"] = list(dict.fromkeys([*review["rows"], *review.get("authorization", {}).get("startup_rows", [])]))
-    workflow_rows = [row for process in review.get("workflow", {}).get("processes", []) for row in process.get("startup_rows", [])]
-    review["rows"] = list(dict.fromkeys([*review["rows"], *workflow_rows]))
-    missing = set(review["rows"]) - inserts.document["rows"].keys()
-    if missing:
-        raise ValueError(f"{requirement_id}: unknown startup IR row IDs {sorted(missing)}")
+    sections = [review.get("authorization", {}), *review.get("workflow", {}).get("processes", [])]
+    requested = list(dict.fromkeys([*review["rows"], *(row for section in sections
+                                                      for row in section.get("startup_rows", []))]))
+    rows = inserts.document["rows"]
+    contextual_sources = {ref for key in requested if key in rows for ref in rows[key]["source_refs"]
+                          if ref in inserts.source_ids and ref in rows}
+    aliases = {}
+    unknown = {}
+    for key in requested:
+        if key in rows:
+            continue
+        mapped = [rid for rid, row in rows.items() if key in inserts.source_ids and key in row["source_refs"]]
+        if len(mapped) == 1:
+            aliases[key] = mapped[0]
+            continue
+        # Correct a duplicated/dropped character only when provenance of an already
+        # selected row identifies one exact source ID from the same reference family.
+        canonical = re.sub(r"(.)\1+", r"\1", key)
+        nearby = [rid for rid in contextual_sources if key.startswith("DATA-") and rid.startswith("DATA-")
+                  and abs(len(rid) - len(key)) <= 2 and re.sub(r"(.)\1+", r"\1", rid) == canonical]
+        if len(nearby) == 1:
+            aliases[key] = nearby[0]
+        else:
+            unknown[key] = mapped or get_close_matches(key, sorted(rows), n=3, cutoff=0.8)
+    if unknown:
+        raise ValueError(f"{requirement_id}: unresolved startup references and suggested canonical IR IDs: {unknown}. "
+                         "Use read_insert_rows to confirm the row ID and keep existing declarations.")
+    review["rows"] = list(dict.fromkeys(aliases.get(key, key) for key in requested))
+    for section in sections:
+        if "startup_rows" in section:
+            section["startup_rows"] = list(dict.fromkeys(aliases.get(key, key) for key in section["startup_rows"]))
     obligation = validate_review(inserts.schema, requirement_id, review)
     inserts.document["requirement_reviews"][requirement_id] = {**review, **obligation}
+    if aliases:
+        inserts.document["changes"].append({"requirement": requirement_id, "normalized_startup_refs": aliases})
     inserts.save()
+    return aliases
 
 
 def set_request_session_reads(schema, read):
@@ -369,6 +436,7 @@ After all requirements, call finish_batch_obligations.
                 "name": node.get("name"),
                 "description": node.get("description", {}),
                 "scenarios": node.get("scenarios", []),
+                "source_data": node.get("data"),
                 "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
                 "workflow_evidence": self.workflow_by_requirement.get(node["id"], {})
             }
@@ -421,13 +489,15 @@ After all requirements, call finish_batch_obligations.
         if current["id"] != requirement_id:
             raise ValueError(f"Expected {current['id']}, got {requirement_id}")
 
-        save_review(self.inserts, requirement_id, **review)
+        aliases = save_review(self.inserts, requirement_id, **review)
         self.cursor += 1
 
         if self.cursor < len(self.batch_nodes):
-            return {"recorded": requirement_id, "next": self.batch_nodes[self.cursor]["id"]}
+            node = self.batch_nodes[self.cursor]
+            next_requirement = {key: node[key] for key in ("id", "name", "description", "scenarios", "data") if key in node}
         else:
-            return {"recorded": requirement_id, "next": "call finish_batch_obligations"}
+            next_requirement = "call finish_batch_obligations"
+        return {"recorded": requirement_id, "next": next_requirement, "normalized_startup_refs": aliases}
 
     def finish_batch(self, summary):
         if self.cursor != len(self.batch_nodes):
@@ -453,6 +523,9 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
         ])
 
     for idx, (module, atomic_nodes) in enumerate(batches, 1):
+        atomic_nodes = [node for node in atomic_nodes if node["id"] not in inserts.document["requirement_reviews"]]
+        if not atomic_nodes:
+            continue
         module_name = module.get("name", module["id"])
         console.show(f"Module {idx}/{len(batches)}: {module_name}",
                     f"Recording {len(atomic_nodes)} atomic requirements")
@@ -471,7 +544,7 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
 
         agent.run({
             "task": f"Record obligations for module '{module_name}'"
-        }, max_turns=5 + len(atomic_nodes) * 3)
+        }, max_turns=8 + len(atomic_nodes) * 4)
 
     return inserts
 
@@ -499,7 +572,7 @@ def sync_requirement_support(schema, inserts):
 
 
 def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
-    """Three-phase database design: baseline → refinement → obligation recording."""
+    """Build the locked schema, map startup evidence, and record requirement obligations."""
     sources = er_sources(input_dir)
     raw = read_artifact(arc_dir, "requirements.json")
     from infrastructure.shared.project.authentication import contract
@@ -538,66 +611,81 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
     save_json(arc_dir / "backend_evidence.json", evidence)
     schema_path, ir_path = arc_dir / "db_schema.json", arc_dir / "db_insert_ir.json"
 
-    if schema_path.is_file() and ir_path.is_file():
+    schema = None
+    if schema_path.is_file():
         previous = read_artifact(arc_dir, schema_path.name)
         design = previous.get("er_design", {})
-        if design.get("startup_sha256") == signature and design.get("status") == "GREEN" and not schema_issues(previous):
-            saved = InsertIR(arc_dir, previous, raw, read_artifact(arc_dir, ir_path.name))
+        if design.get("startup_sha256") == signature and previous.get("locked") and not schema_issues(previous):
+            schema = previous
+            document = read_artifact(arc_dir, ir_path.name) if ir_path.is_file() else None
+            inserts = InsertIR(arc_dir, schema, raw, document)
             expected_reviews = {node["id"] for _, batch in obligation_batches(raw) for node in batch}
-            if set(saved.document["requirement_reviews"]) == expected_reviews:
-                saved.validate()
-                sync_requirement_support(previous, saved)
-                save_json(schema_path, previous)
-                save_json(arc_dir / "db_requirement_support.json", previous["requirement_support"])
-                return previous
+            if set(inserts.document["requirement_reviews"]) == expected_reviews and not inserts.missing_sources():
+                inserts.validate()
+                sync_requirement_support(schema, inserts)
+                schema["er_design"]["status"] = "GREEN"
+                save_json(schema_path, schema)
+                save_json(arc_dir / "db_requirement_support.json", schema["requirement_support"])
+                return schema
 
     console = DemoConsole(pause)
-    console.show("Database | Three-Phase Design", f"{len(nodes)} requirements, {len(identify_top_modules(raw))} modules")
+    console.show("Database | Schema and Startup Data Design", f"{len(nodes)} requirements, {len(identify_top_modules(raw))} modules")
 
-    # === Phase 1: Build baseline schema ===
-    console.show("Phase 1: Baseline Schema", "Converting ER to schema + fixed auth")
-    schema, inserts = build_baseline_schema(sources, raw.get("data", []), raw, arc_dir)
-    schema["er_design"]["startup_sha256"] = signature
-    schema["er_design"]["status"] = "BUILDING"
-    save_json(schema_path, schema)
-    # Use debugging module checkpoint
-    debug_session = get_debug_session()
-    if debug_session:
-        debug_session.checkpoint(
-            "Baseline schema: Convert ER and inject fixed auth",
-            task="Baseline schema", action="Convert ER and inject fixed auth",
-            status="GREEN", entities=len(schema["entities"])
-        )
+    if schema is None:
+        # === Phase 1: Build baseline schema ===
+        console.show("Phase 1: Baseline Schema", "Converting ER to schema + fixed auth")
+        root_facts = [record for record in source_data_records(raw) if record["lifecycle"] == "SEED"
+                      and record["entity"] != "test account"]
+        schema = build_baseline_schema(sources, root_facts, arc_dir)
+        inserts = InsertIR(arc_dir, schema, raw)
+        inserts.save()
+        schema["er_design"]["startup_sha256"] = signature
+        schema["er_design"]["status"] = "BUILDING"
+        save_json(schema_path, schema)
+        # Use debugging module checkpoint
+        debug_session = get_debug_session()
+        if debug_session:
+            debug_session.checkpoint(
+                "Baseline schema: Convert ER and inject fixed auth",
+                task="Baseline schema", action="Convert ER and inject fixed auth",
+                status="GREEN", entities=len(schema["entities"])
+            )
 
-    # === Phase 2: Refine schema by modules ===
-    console.show("Phase 2: Schema Refinement", "Processing modules to complete schema")
-    schema = refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir)
-    save_json(schema_path, schema)
-    # Use debugging module checkpoint
-    if debug_session:
-        debug_session.checkpoint(
-            "Schema refinement: Complete schema by modules",
-            task="Schema refinement", action="Complete schema by modules",
-            status="GREEN", entities=len(schema["entities"])
-        )
+        # === Phase 2: Refine schema by modules ===
+        console.show("Phase 2: Schema Refinement", "Processing modules to complete schema")
+        schema = refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir)
+        save_json(schema_path, schema)
+        # Use debugging module checkpoint
+        if debug_session:
+            debug_session.checkpoint(
+                "Schema refinement: Complete schema by modules",
+                task="Schema refinement", action="Complete schema by modules",
+                status="GREEN", entities=len(schema["entities"])
+            )
 
-    # === Phase 3: Lock schema ===
-    schema["locked"] = True
-    schema["er_design"]["phase"] = "locked"
-    if schema_issues(schema):
-        raise ValueError(f"Schema has unresolved issues: {schema_issues(schema)}")
-    save_json(schema_path, schema)
-    # Use debugging module checkpoint
-    if debug_session:
-        debug_session.checkpoint(
-            "Lock schema: Lock schema for obligation recording",
-            task="Lock schema", action="Lock schema for obligation recording",
-            status="GREEN"
-        )
+        # === Phase 3: Lock schema ===
+        schema["locked"] = True
+        schema["er_design"]["phase"] = "locked"
+        if schema_issues(schema):
+            raise ValueError(f"Schema has unresolved issues: {schema_issues(schema)}")
+        save_json(schema_path, schema)
+        # Use debugging module checkpoint
+        if debug_session:
+            debug_session.checkpoint(
+                "Lock schema: Lock schema for obligation recording",
+                task="Lock schema", action="Lock schema for obligation recording",
+                status="GREEN"
+            )
 
-    # === Phase 4: Record obligations ===
-    console.show("Phase 4: Obligation Recording", "Recording read/write for all requirements")
-    # Reuse inserts from baseline phase - it already contains root data IR
+    else:
+        console.show("Database | Resume locked schema",
+                     f"Retained {len(inserts.document['rows'])} IR rows and "
+                     f"{len(inserts.document['requirement_reviews'])} completed reviews")
+
+    console.show("Phase 4: Startup Data Mapping", "Map source data evidence into the locked schema")
+    map_startup_data(schema, inserts)
+
+    console.show("Phase 5: Obligation Recording", "Record read/write and required startup resources")
 
     authorization_by_requirement = {}
     workflow_by_requirement = {}

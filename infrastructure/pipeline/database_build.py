@@ -18,6 +18,7 @@ from infrastructure.stages.database.file_agent import DatabaseFileAgent
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES
 from infrastructure.stages.database.runtime import initializer_source, seed_source
 from infrastructure.stages.database.testing import DatabaseChecks
+from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.utils.files import read_artifact, save_json, save_text
 from infrastructure.utils.files import read_source, normalize_newlines
 from infrastructure.utils.presentation.console import DemoConsole
@@ -302,8 +303,8 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         if self.batch_index < len(self.batches):
             raise ValueError('Implement the remaining schema batches before reading root data')
         self.root_read = True
-        accounts = [row for row in self.raw.get('data', [])
-            if row.get('entity') == 'test account' and row.get('lifecycle', 'SEED') == 'SEED']
+        accounts = [row for row in source_data_records(self.raw)
+                    if row['entity'] == 'test account' and row['lifecycle'] == 'SEED']
         return {'template_auth': self.authentication, 'source_accounts': accounts,
             'request_session_read': self.schema.get('request_session_read'),
             'authorization_requirements': [rid for rid, review in self.inserts.document['requirement_reviews'].items()
