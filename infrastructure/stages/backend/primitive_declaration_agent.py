@@ -1,0 +1,260 @@
+"""Declaration Stage Agent: Declare primitives with signatures and obligations."""
+
+import json
+from typing import Dict, Any
+from infrastructure.shared.agent import BaseAgent, AgentTool
+from infrastructure.shared.models.text import TextModel
+
+
+PRIMITIVE_DECLARATION_PROMPT = """
+# PRIMITIVE DECLARATION: DECLARE BACKEND PRIMITIVES
+
+Your task is to declare API and DB Access primitives with signatures and data obligations.
+
+## Input
+
+You receive:
+- Requirement description (name, steps with Given/When/Then)
+- Database schema (tables, fields, types)
+- Data obligations (fields that must be read/written)
+- UI screenshots (if available)
+
+## Output
+
+For each requirement, declare:
+
+### 1. API Primitives
+Each API primitive must have:
+- **signature**: HTTP method and path (e.g., "POST /api/auth/login")
+- **data_obligation**:
+  - `read`: List of fields to read (e.g., ["user.username", "user.password_hash"])
+  - `write`: List of fields to write (e.g., ["session.token", "session.user_id"])
+- **callees**: List of DB Access primitive IDs this API calls
+
+### 2. DB Access Primitives
+Each DB Access primitive must have:
+- **signature**: Function signature (e.g., "findUserByUsername(username: string)")
+- **data_obligation**:
+  - `read`: Database fields to read
+  - `write`: Database fields to write
+- **callers**: List of API primitive IDs that call this
+
+## Rules
+
+1. **Obligation Conservation**:
+   - REQ.obligation = ∪ (API.obligation) for all APIs
+   - API.obligation = ∪ (DBAccess.obligation) for all callees
+
+2. **Naming**:
+   - API IDs: `api-{domain}-{action}` (e.g., `api-auth-login`)
+   - DB Access IDs: `db-{entity}-{action}` (e.g., `db-user-find-by-username`)
+
+3. **Completeness**:
+   - Every step's Given/When/Then must be covered by primitives
+   - Every required field must appear in obligations
+
+4. **Field Format**:
+   - Use dot notation: `{table}.{field}` (e.g., `user.username`)
+   - Only reference fields that exist in schema
+
+## Tools
+
+Use `declare_api_primitive` and `declare_db_access_primitive` to create primitives.
+
+Call `finish_declaration` when all primitives are declared.
+"""
+
+
+class PrimitiveDeclarationAgent(BaseAgent):
+    """Agent for Declaration Stage: Declare primitives with signatures and obligations."""
+
+    def __init__(self, requirement_id: str, requirement: dict, schema: dict,
+                 images: list = None, model: TextModel = None, **options):
+        super().__init__(model=model, **options)
+        self.requirement_id = requirement_id
+        self.requirement = requirement
+        self.schema = schema
+        self.images = images or []
+
+        self.api_primitives = []
+        self.db_primitives = []
+        self.finished = False
+
+    def build_system_prompt(self) -> str:
+        return PRIMITIVE_DECLARATION_PROMPT
+
+    def build_user_prompt(self, task: dict) -> str:
+        """Build Declaration Stage task prompt."""
+        # Extract step details
+        steps_detail = []
+        step_obligations = self.requirement.get("step_db_obligations", {})
+
+        for step in self.requirement.get("steps", []):
+            step_id = step["id"]
+            step_obl = step_obligations.get(step_id, {})
+
+            steps_detail.append({
+                "id": step_id,
+                "scenario": step.get("scenario", {}).get("name", ""),
+                "Given": step.get("Given", ""),
+                "When": step.get("When", ""),
+                "Then": step.get("Then", ""),
+                "obligation": {
+                    "read": step_obl.get("read", []),
+                    "write": step_obl.get("write", [])
+                }
+            })
+
+        # Build schema inventory
+        schema_inventory = {}
+        for name, entity in self.schema["entities"].items():
+            fields_detail = {}
+            for field_name, field_def in entity["fields"].items():
+                fields_detail[field_name] = {
+                    "type": field_def["type"],
+                    "nullable": field_def["nullable"],
+                    "references": field_def.get("references")
+                }
+            schema_inventory[name] = {
+                "description": entity["description"],
+                "fields": fields_detail
+            }
+
+        # Requirement obligation
+        req_obligation = self.requirement.get("db_obligation", {})
+
+        prompt = {
+            "task": "Declare API and DB Access primitives with signatures and obligations",
+            "requirement": {
+                "id": self.requirement_id,
+                "name": self.requirement.get("name", ""),
+                "description": self.requirement.get("description", ""),
+                "steps": steps_detail
+            },
+            "requirement_obligation": {
+                "read": req_obligation.get("read", []),
+                "write": req_obligation.get("write", [])
+            },
+            "database_schema": schema_inventory,
+            "has_images": len(self.images) > 0,
+            "instructions": [
+                "1. Analyze each step (Given/When/Then) and its obligations",
+                "2. Declare API primitives with HTTP method + path",
+                "3. Declare DB Access primitives with function signatures",
+                "4. Ensure obligation conservation holds",
+                "5. Call finish_declaration when done"
+            ]
+        }
+
+        return json.dumps(prompt, ensure_ascii=False, indent=2)
+
+    def build_tools(self) -> list[AgentTool]:
+        """Build tools for declaring primitives."""
+        tools = []
+
+        # declare_api_primitive
+        def declare_api_handler(
+            primitive_id: str,
+            signature: str,
+            read_fields: list,
+            write_fields: list,
+            callees: list
+        ):
+            """Declare an API primitive."""
+            primitive = {
+                "id": primitive_id,
+                "type": "api",
+                "signature": signature,
+                "data_obligation": {
+                    "read": read_fields,
+                    "write": write_fields
+                },
+                "callees": callees
+            }
+            self.api_primitives.append(primitive)
+            return {"status": "declared", "primitive_id": primitive_id}
+
+        tools.append(AgentTool(
+            name="declare_api_primitive",
+            description="Declare an API primitive with signature and data obligations",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "primitive_id": {"type": "string", "description": "Primitive ID (e.g., 'api-auth-login')"},
+                    "signature": {"type": "string", "description": "HTTP method and path (e.g., 'POST /api/auth/login')"},
+                    "read_fields": {"type": "array", "items": {"type": "string"}, "description": "Fields to read (e.g., ['user.username'])"},
+                    "write_fields": {"type": "array", "items": {"type": "string"}, "description": "Fields to write"},
+                    "callees": {"type": "array", "items": {"type": "string"}, "description": "DB Access primitive IDs this API calls"}
+                },
+                "required": ["primitive_id", "signature", "read_fields", "write_fields", "callees"],
+                "additionalProperties": False
+            },
+            handler=declare_api_handler
+        ))
+
+        # declare_db_access_primitive
+        def declare_db_handler(
+            primitive_id: str,
+            signature: str,
+            read_fields: list,
+            write_fields: list,
+            callers: list
+        ):
+            """Declare a DB Access primitive."""
+            primitive = {
+                "id": primitive_id,
+                "type": "db_access",
+                "signature": signature,
+                "data_obligation": {
+                    "read": read_fields,
+                    "write": write_fields
+                },
+                "callers": callers
+            }
+            self.db_primitives.append(primitive)
+            return {"status": "declared", "primitive_id": primitive_id}
+
+        tools.append(AgentTool(
+            name="declare_db_access_primitive",
+            description="Declare a DB Access primitive with signature and data obligations",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "primitive_id": {"type": "string", "description": "Primitive ID (e.g., 'db-user-find')"},
+                    "signature": {"type": "string", "description": "Function signature (e.g., 'findUserByUsername(username: string)')"},
+                    "read_fields": {"type": "array", "items": {"type": "string"}, "description": "Database fields to read"},
+                    "write_fields": {"type": "array", "items": {"type": "string"}, "description": "Database fields to write"},
+                    "callers": {"type": "array", "items": {"type": "string"}, "description": "API primitive IDs that call this"}
+                },
+                "required": ["primitive_id", "signature", "read_fields", "write_fields", "callers"],
+                "additionalProperties": False
+            },
+            handler=declare_db_handler
+        ))
+
+        # finish_declaration
+        def finish_handler():
+            """Signal Declaration Stage completion."""
+            self.finished = True
+            return {
+                "status": "declaration_complete",
+                "api_primitives_count": len(self.api_primitives),
+                "db_primitives_count": len(self.db_primitives)
+            }
+
+        tools.append(AgentTool(
+            name="finish_declaration",
+            description="Signal that Declaration Stage declaration is complete",
+            parameters={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False
+            },
+            handler=finish_handler
+        ))
+
+        return tools
+
+    def get_primitives(self) -> list:
+        """Get all declared primitives."""
+        return self.api_primitives + self.db_primitives

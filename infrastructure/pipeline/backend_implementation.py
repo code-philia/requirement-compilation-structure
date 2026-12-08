@@ -19,7 +19,7 @@ from infrastructure.pipeline.backend_design import load_backend_design, get_requ
 STAGE = 'implement_backend'
 
 
-def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iterations=3, *, batch_size=1):
+def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iterations=10, *, batch_size=1):
     """Implement backend APIs from pre-designed primitives with obligation verification.
 
     Args:
@@ -309,9 +309,107 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
     all_passed = all(check['returncode'] == 0 for check in final_checks.values())
 
     report['final_checks'] = {
-        name: {'passed': check['returncode'] == 0}
+        name: {'passed': check['returncode'] == 0, 'stderr': check.get('stderr', '')[:1000]}
         for name, check in final_checks.items()
     }
+
+    # If final checks failed, attempt global fix
+    if not all_passed and len(accepted) > 0:
+        console.show('Backend Implementation | Final checks failed',
+                     'Attempting to fix cross-requirement build errors')
+
+        # Identify which check failed
+        failed_checks = [name for name, check in final_checks.items() if check['returncode'] != 0]
+
+        for fix_attempt in range(1, 4):  # Up to 3 fix attempts
+            console.show(f'Backend Implementation | Global fix attempt {fix_attempt}/3',
+                        f'Fixing {", ".join(failed_checks)} errors')
+
+            # Prepare feedback for the last successful requirement's agent
+            last_rid = accepted[-1] if accepted else None
+            if not last_rid:
+                break
+
+            # Get the agent from the last successful requirement
+            primitives = [p for p in backend_design['api_primitives']
+                         if p.get('requirement_id') == last_rid]
+
+            if not primitives:
+                break
+
+            # Create agent for global fix
+            from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
+            fix_agent = BackendImplementationAgent(
+                requirement_id=last_rid,
+                primitives=primitives,
+                output_dir=output_dir,
+                arc_dir=arc_dir,
+                db_operations=backend_design['db_operations']
+            )
+
+            # Prepare comprehensive error feedback
+            error_feedback = {
+                "type": "final_build_error",
+                "iteration": fix_attempt,
+                "failed_checks": failed_checks,
+                "instruction": "CRITICAL: Final build verification failed after all requirements were implemented. "
+                              "This indicates cross-requirement conflicts or integration issues. "
+                              "Analyze the errors below and fix them. Focus on:\n"
+                              "1. Import/export conflicts between modules\n"
+                              "2. Type inconsistencies across requirements\n"
+                              "3. Duplicate or conflicting function/variable names\n"
+                              "4. Missing dependencies or circular imports"
+            }
+
+            # Add error details
+            if 'typecheck' in failed_checks:
+                error_feedback['typecheck_error'] = final_checks['typecheck'].get('stderr', '')
+            if 'build' in failed_checks:
+                error_feedback['build_error'] = final_checks['build'].get('stderr', '')
+
+            try:
+                fix_result = fix_agent.run(error_feedback, console=console, max_turns=20)
+
+                if fix_result['status'] != 'COMPLETE':
+                    console.show(f'Backend Implementation | Global fix attempt {fix_attempt} failed',
+                                fix_result.get('error', 'Could not fix final build errors'))
+                    break
+
+                # Re-run final checks
+                console.show('Backend Implementation | Re-verifying after fix',
+                            f'Attempt {fix_attempt}')
+
+                final_checks = {
+                    'typecheck': cached.run('typecheck', []),
+                    'build': checks.build()
+                }
+
+                all_passed = all(check['returncode'] == 0 for check in final_checks.values())
+
+                report['final_checks'] = {
+                    name: {'passed': check['returncode'] == 0, 'stderr': check.get('stderr', '')[:1000]}
+                    for name, check in final_checks.items()
+                }
+                report['final_fix_attempts'] = fix_attempt
+
+                if all_passed:
+                    console.show('Backend Implementation | Final fix successful',
+                                f'Build passed after {fix_attempt} attempt(s)')
+                    break
+                else:
+                    failed_checks = [name for name, check in final_checks.items() if check['returncode'] != 0]
+                    console.show(f'Backend Implementation | Fix attempt {fix_attempt} - still failing',
+                                f'Still have errors in: {", ".join(failed_checks)}')
+
+            except Exception as e:
+                console.show(f'Backend Implementation | Global fix attempt {fix_attempt} error',
+                            f'{type(e).__name__}: {str(e)}')
+                break
+
+        if not all_passed:
+            console.show('Backend Implementation | Final fix exhausted',
+                        'Build still failing after all fix attempts')
+
     report['status'] = 'COMPLETE' if all_passed and report['summary']['failed'] == 0 else 'PARTIAL'
     report['check_cache'] = cached.stats
 

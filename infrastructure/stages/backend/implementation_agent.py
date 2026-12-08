@@ -156,7 +156,7 @@ class BackendImplementationAgent(BaseAgent):
             ]
         }
 
-        return json.dumps(prompt, ensure_ascii=False, indent=2)
+        return prompt
 
     def build_tools(self) -> list:
         """Build tools using unified tool system."""

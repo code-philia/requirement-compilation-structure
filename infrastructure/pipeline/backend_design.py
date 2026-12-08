@@ -1,10 +1,20 @@
-"""Backend API design phase with external verification loop."""
+"""Backend API design phase with programmatic two-stage workflow.
+
+Stage 1: Declare primitives per requirement
+  - For each REQ: LLM declares API + DB Access primitives with signatures and obligations
+  - Verify and fix obligations (up to budget)
+
+Stage 2: Complete primitives
+  - For each REQ: LLM adds Request/Response/Precondition/Postcondition to each primitive
+
+Result: API and DB Access primitives with complete data-flow and control-flow obligations
+"""
 
 import json
 from pathlib import Path
+from typing import Dict, List, Any
 
 from infrastructure.stages.backend.context import load_context, requirement_context
-from infrastructure.stages.backend.design_agent import BackendDesignAgent
 from infrastructure.shared.models.text import TextModel
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
@@ -14,32 +24,24 @@ STAGE = 'design_backend'
 MAX_FIX_ITERATIONS = 5  # Maximum verification-fix cycles
 
 
-def design_backend(arc_dir: Path, pause=False, max_turns=30, *, input_dir=None):
-    """Design backend APIs for all requirements with obligation-based verification.
-
-    This function implements the external verification loop:
-    1. Agent designs primitives
-    2. Program verifies obligation conservation
-    3. If fails, agent fixes based on verification report
-    4. Repeat until success or max iterations
+def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
+    """Design backend with two-phase programmatic workflow.
 
     Args:
         arc_dir: Arc directory with database schema and requirements
         pause: Whether to pause at checkpoints
-        max_turns: Maximum turns per design/fix pass
         input_dir: Optional input directory override
 
     Returns:
-        Design report with status and primitives for each requirement
+        Design report with primitives for each requirement
     """
     output = arc_dir.parent.resolve()
     console = DemoConsole(pause)
 
     # Load context
-    console.show('Backend Design | Loading context',
-                 'Loading requirement tree, database schema, and obligations')
+    console.show('Backend Design | Loading',
+                 'Loading requirements, schema, and obligations')
     tree, schema = load_context(arc_dir)
-    raw = read_artifact(arc_dir, 'requirements.json')
 
     # Load compressed images
     compressed_images_path = arc_dir / 'compressed_images.json'
@@ -49,230 +51,393 @@ def design_backend(arc_dir: Path, pause=False, max_turns=30, *, input_dir=None):
         console.show('Backend Design | Images',
                      f'Loaded {len(compressed_images)} compressed images')
 
-    # Initialize design report
+    # Initialize report
     report = {
-        'version': 'v2_external_verification',
+        'version': 'v3_two_phase_programmatic',
         'stage': STAGE,
         'status': 'DESIGNING',
         'requirements': {},
         'order': tree.leaves,
         'summary': {
             'total': len(tree.leaves),
-            'completed': 0,
+            'primitives_declared': 0,
+            'primitives_completed': 0,
             'failed': 0
         }
     }
 
-    # Design APIs for each requirement
+    # PHASE 1: Declare primitives for all requirements
+    console.show('Backend Design | Stage 1 - Declaration',
+                 'Declaring primitives with signatures and obligations')
+
     for idx, rid in enumerate(tree.leaves, 1):
         console.show(
-            f'Backend Design | {rid} ({idx}/{len(tree.leaves)})',
-            f'Designing primitives with external verification loop'
+            f'Backend Design | Stage 1 - Declaration | {rid} ({idx}/{len(tree.leaves)})',
+            'Declaring API and DB Access primitives'
         )
 
         # Check for database design errors
         if rid in tree.database_design_errors:
             report['requirements'][rid] = {
                 'status': 'SKIPPED',
+                'stage': 'declaration',
                 'error': tree.database_design_errors[rid]
             }
             report['summary']['failed'] += 1
-            console.show(
-                f'Backend Design | {rid} - SKIPPED',
-                f"Database design error: {tree.database_design_errors[rid]}"
-            )
             continue
 
-        # Get requirement context
+        # Get requirement context and images
         req_context = requirement_context(tree, rid)
+        req_images = get_requirement_images(tree, rid, compressed_images)
 
-        # Find images for this requirement
-        requirement_images = []
-        req_node = tree.raw.get(rid, {})
-        description = req_node.get("description", {})
-
-        if isinstance(description, dict):
-            for field in ("image", "ui"):
-                entries = description.get(field, [])
-                if isinstance(entries, list):
-                    for entry in entries:
-                        if isinstance(entry, dict):
-                            reference = entry.get("reference", "")
-                            if reference in compressed_images:
-                                img_data = compressed_images[reference]
-                                requirement_images.append({
-                                    "reference": reference,
-                                    "mime": img_data["mime"],
-                                    "data": img_data["data"],
-                                    "name": entry.get("name", "")
-                                })
-
-        # Build design task
-        task = {
-            'requirement': req_context,
-            'images': requirement_images
-        }
-
-        # Run design with verification loop
+        # Stage 1 - Declaration: Declare primitives
         try:
-            result = design_requirement_with_verification(
-                rid, req_context, schema, task, console, max_turns
+            declaration_result = declare_primitives(
+                rid, req_context, schema, req_images, console
             )
-            report['requirements'][rid] = result
 
-            if result['status'] == 'COMPLETE':
-                report['summary']['completed'] += 1
-                console.show(
-                    f'Backend Design | {rid} - COMPLETE',
-                    f"Designed {len(result['primitives'])} primitives after {result['iterations']} iteration(s)"
-                )
+            report['requirements'][rid] = declaration_result
+
+            if declaration_result['status'] == 'PRIMITIVES_DECLARED':
+                report['summary']['primitives_declared'] += 1
             else:
                 report['summary']['failed'] += 1
-                console.show(
-                    f'Backend Design | {rid} - FAILED',
-                    result.get('error', 'Unknown error')
-                )
 
         except Exception as error:
             report['requirements'][rid] = {
                 'status': 'ERROR',
+                'stage': 'declaration',
                 'error': str(error)
             }
             report['summary']['failed'] += 1
-            console.show(
-                f'Backend Design | {rid} - ERROR',
-                str(error)
-            )
+            console.show(f'Backend Design | Stage 1 - Declaration | {rid} - ERROR', str(error))
 
-        # Save checkpoint after each requirement
+        # Save checkpoint
         save_json(arc_dir / 'backend_design.json', report)
 
-    # Finalize report
+    console.show('Backend Design | Stage 1 - Declaration Complete',
+                 f'Declared primitives for {report["summary"]["primitives_declared"]}/{report["summary"]["total"]} requirements')
+
+    # PHASE 2: Complete primitives for all requirements
+    console.show('Backend Design | Stage 2 - Completion',
+                 'Completing primitives with Request/Response/Pre/Post conditions')
+
+    for idx, rid in enumerate(tree.leaves, 1):
+        req_entry = report['requirements'].get(rid, {})
+
+        # Skip if Stage 1 - Declaration didn't complete
+        if req_entry.get('status') != 'PRIMITIVES_DECLARED':
+            console.show(
+                f'Backend Design | Stage 2 - Completion | {rid} ({idx}/{len(tree.leaves)}) - SKIPPED',
+                'Stage 1 - Declaration not completed'
+            )
+            continue
+
+        console.show(
+            f'Backend Design | Stage 2 - Completion | {rid} ({idx}/{len(tree.leaves)})',
+            'Completing primitive details'
+        )
+
+        # Get context
+        req_context = requirement_context(tree, rid)
+        req_images = get_requirement_images(tree, rid, compressed_images)
+
+        # Stage 2 - Completion: Complete primitives
+        try:
+            completion_result = complete_primitives(
+                rid, req_context, schema, req_images,
+                req_entry['primitives'],
+                console
+            )
+
+            # Merge Stage 2 - Completion results
+            req_entry.update(completion_result)
+
+            if completion_result['status'] == 'COMPLETE':
+                report['summary']['primitives_completed'] += 1
+                console.show(
+                    f'Backend Design | Stage 2 - Completion | {rid} - COMPLETE',
+                    f"Completed {len(completion_result['primitives'])} primitives"
+                )
+            else:
+                report['summary']['failed'] += 1
+                console.show(
+                    f'Backend Design | Stage 2 - Completion | {rid} - FAILED',
+                    completion_result.get('error', 'Unknown error')
+                )
+
+        except Exception as error:
+            req_entry['status'] = 'ERROR'
+            req_entry['phase'] = 'phase2'
+            req_entry['error'] = str(error)
+            report['summary']['failed'] += 1
+            console.show(f'Backend Design | Stage 2 - Completion | {rid} - ERROR', str(error))
+
+        # Save checkpoint
+        save_json(arc_dir / 'backend_design.json', report)
+
+    # Finalize
     report['status'] = 'COMPLETE' if report['summary']['failed'] == 0 else 'PARTIAL'
     save_json(arc_dir / 'backend_design.json', report)
 
     console.show(
         'Backend Design | Complete',
-        f"Designed APIs for {report['summary']['completed']}/{report['summary']['total']} requirements"
+        f"Completed {report['summary']['primitives_completed']}/{report['summary']['total']} requirements"
     )
 
     return report
 
 
-def design_requirement_with_verification(
+def declare_primitives(
     requirement_id: str,
     requirement: dict,
     schema: dict,
-    task: dict,
-    console: DemoConsole,
-    max_turns: int
+    images: list,
+    console: DemoConsole
 ) -> dict:
-    """Design one requirement with external verification loop.
+    """Stage 1 - Declaration: Declare primitives with signatures and obligations.
 
-    Args:
-        requirement_id: Requirement ID
-        requirement: Requirement context
-        schema: Database schema
-        task: Design task with images
-        console: Console for progress
-        max_turns: Max turns per design/fix pass
-
-    Returns:
-        {
-            "status": "COMPLETE" | "INCOMPLETE",
-            "primitives": [...],
-            "iterations": int,
-            "verification_history": [...]
-        }
+    Includes SUB-PHASE-1-1: Verify and fix obligations with budget.
     """
-    agent = BackendDesignAgent(
+    from infrastructure.stages.backend.primitive_declaration_agent import PrimitiveDeclarationAgent
+    from infrastructure.stages.backend.primitive_obligation_verifier import (
+        verify_primitive_obligations,
+        format_verification_report
+    )
+
+    console.show(f'Stage 1 - Declaration | {requirement_id} | Declaring',
+                 'LLM declaring primitives')
+
+    agent = PrimitiveDeclarationAgent(
         requirement_id=requirement_id,
         requirement=requirement,
         schema=schema,
-        max_turns=max_turns,
+        images=images,
         model=TextModel(json_mode=False)
     )
 
-    verification_history = []
+    # Run initial declaration
+    try:
+        agent.start({"requirement_id": requirement_id})
 
-    # Phase 1: Initial design
-    console.show(
-        f'Backend Design | {requirement_id} - Initial Design',
-        'Agent designing primitives...'
-    )
+        for turn in range(30):
+            if agent.finished:
+                break
 
-    design_result = agent.design(task, max_turns=max_turns)
+            message = agent.step()
 
-    if not design_result["completed"]:
-        return {
-            "status": "INCOMPLETE",
-            "error": design_result.get("error", "Design did not complete"),
-            "iterations": 1,
-            "verification_history": []
-        }
+            if message.tool_calls:
+                agent.execute_tools(message)
+            else:
+                break
 
-    # Phase 2: Verification loop
-    for iteration in range(1, MAX_FIX_ITERATIONS + 1):
-        console.show(
-            f'Backend Design | {requirement_id} - Verification {iteration}',
-            'Program verifying obligation conservation...'
-        )
-
-        # External verification by program
-        verification = agent.primitives.verify_obligations()
-        verification_history.append({
-            "iteration": iteration,
-            "satisfied": verification["satisfied"],
-            "primitives_count": len(agent.primitives.primitives)
-        })
-
-        if verification["satisfied"]:
-            console.show(
-                f'Backend Design | {requirement_id} - Verified',
-                f'Obligation conservation satisfied after {iteration} iteration(s)'
-            )
-            return {
-                "status": "COMPLETE",
-                "requirement_id": requirement_id,
-                "primitives": design_result["primitives"],
-                "iterations": iteration,
-                "verification_history": verification_history
-            }
-
-        # Verification failed - provide feedback to agent for fix
-        console.show(
-            f'Backend Design | {requirement_id} - Fix Attempt {iteration}',
-            f'Verification failed, agent fixing issues...'
-        )
-
-        fix_result = agent.fix(verification, max_turns=max_turns)
-
-        if not fix_result["completed"]:
+        if not agent.finished:
             return {
                 "status": "INCOMPLETE",
-                "error": f"Fix iteration {iteration} did not complete: {fix_result.get('error')}",
-                "iterations": iteration,
-                "verification_history": verification_history,
-                "last_verification": verification
+                "phase": "phase1",
+                "error": "Agent did not finish declaration",
+                "primitives": agent.get_primitives(),
+                "fix_attempts": 0
             }
 
-        # Update design_result with fixed primitives for next verification
-        design_result["primitives"] = fix_result["primitives"]
+        primitives = agent.get_primitives()
 
-    # Max iterations reached without success
-    final_verification = agent.primitives.verify_obligations()
-    return {
-        "status": "INCOMPLETE",
-        "error": f"Failed to satisfy obligation conservation after {MAX_FIX_ITERATIONS} fix iterations",
-        "iterations": MAX_FIX_ITERATIONS + 1,
-        "verification_history": verification_history,
-        "last_verification": final_verification,
-        "primitives": design_result["primitives"]  # Include partial design
-    }
+    except Exception as error:
+        return {
+            "status": "ERROR",
+            "phase": "phase1",
+            "error": str(error),
+            "primitives": [],
+            "fix_attempts": 0
+        }
+
+    # SUB-PHASE-1-1: Verify obligations
+    console.show(f'Stage 1 - Declaration | {requirement_id} | Verifying',
+                 'Checking obligation conservation')
+
+    req_obligation = requirement.get("db_obligation", {})
+    verification = verify_primitive_obligations(req_obligation, primitives)
+
+    fix_attempts = 0
+
+    while not verification["passed"] and fix_attempts < MAX_FIX_BUDGET:
+        fix_attempts += 1
+
+        console.show(
+            f'Stage 1 - Declaration | {requirement_id} | Fixing ({fix_attempts}/{MAX_FIX_BUDGET})',
+            'LLM fixing obligation issues'
+        )
+
+        verification_report = format_verification_report(verification)
+
+        agent.messages.append({
+            "role": "user",
+            "content": f"""
+# OBLIGATION VERIFICATION FAILED
+
+{verification_report}
+
+## Instructions
+
+Fix the primitives to satisfy obligation conservation:
+1. Update primitive obligations using declare_api_primitive or declare_db_access_primitive
+2. Ensure REQ.obligation = ∪(API.obligation)
+3. Ensure each API.obligation = ∪(DBAccess.obligation) for its callees
+4. Call finish_phase1 when fixed
+"""
+        })
+
+        agent.finished = False
+        agent.api_primitives = []
+        agent.db_primitives = []
+
+        try:
+            for turn in range(20):
+                if agent.finished:
+                    break
+
+                message = agent.step()
+
+                if message.tool_calls:
+                    agent.execute_tools(message)
+                else:
+                    break
+
+            if not agent.finished:
+                break
+
+            primitives = agent.get_primitives()
+            verification = verify_primitive_obligations(req_obligation, primitives)
+
+        except Exception as error:
+            console.show(f'Stage 1 - Declaration | {requirement_id} | Fix Error', str(error))
+            break
+
+    if verification["passed"]:
+        console.show(f'Stage 1 - Declaration | {requirement_id} | Verified',
+                     f'Obligation conservation verified')
+
+        return {
+            "status": "PRIMITIVES_DECLARED",
+            "phase": "phase1",
+            "primitives": primitives,
+            "obligation_verification": verification,
+            "fix_attempts": fix_attempts
+        }
+    else:
+        console.show(f'Stage 1 - Declaration | {requirement_id} | Incomplete',
+                     f'Verification failed after {fix_attempts} attempts')
+
+        return {
+            "status": "INCOMPLETE",
+            "phase": "phase1",
+            "error": "Obligation verification failed",
+            "primitives": primitives,
+            "obligation_verification": verification,
+            "fix_attempts": fix_attempts
+        }
+
+
+def complete_primitives(
+    requirement_id: str,
+    requirement: dict,
+    schema: dict,
+    images: list,
+    declared_primitives: list,
+    console: DemoConsole
+) -> dict:
+    """Stage 2 - Completion: Complete primitives with Request/Response/Pre/Post conditions.
+
+    Args:
+        declared_primitives: Primitives from Stage 1 - Declaration with signatures and obligations
+    """
+    from infrastructure.stages.backend.primitive_completion_agent import PrimitiveCompletionAgent
+
+    console.show(f'Stage 2 - Completion | {requirement_id} | Completing',
+                 'LLM adding Request/Response/Pre/Post conditions')
+
+    agent = PrimitiveCompletionAgent(
+        requirement_id=requirement_id,
+        requirement=requirement,
+        schema=schema,
+        declared_primitives=declared_primitives,
+        images=images,
+        model=TextModel(json_mode=False)
+    )
+
+    try:
+        agent.start({"requirement_id": requirement_id})
+
+        for turn in range(30):
+            if agent.finished:
+                break
+
+            message = agent.step()
+            if message.tool_calls:
+                agent.execute_tools(message)
+            else:
+                break
+
+        if not agent.finished:
+            return {
+                "status": "INCOMPLETE",
+                "phase": "phase2",
+                "error": "Agent did not finish Stage 2 - Completion",
+                "primitives": agent.get_completed_primitives()
+            }
+
+        completed = agent.get_completed_primitives()
+
+        if len(completed) == len(declared_primitives):
+            return {
+                "status": "COMPLETE",
+                "phase": "phase2",
+                "primitives": completed
+            }
+        else:
+            return {
+                "status": "INCOMPLETE",
+                "phase": "phase2",
+                "error": f"Completed {len(completed)}/{len(declared_primitives)}",
+                "primitives": completed
+            }
+
+    except Exception as error:
+        return {
+            "status": "ERROR",
+            "phase": "phase2",
+            "error": str(error),
+            "primitives": []
+        }
+
+
+def get_requirement_images(tree, requirement_id: str, compressed_images: dict) -> list:
+    """Extract images for a requirement from compressed images."""
+    requirement_images = []
+    req_node = tree.raw.get(requirement_id, {})
+    description = req_node.get("description", {})
+
+    if isinstance(description, dict):
+        for field in ("image", "ui"):
+            entries = description.get(field, [])
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        reference = entry.get("reference", "")
+                        if reference in compressed_images:
+                            img_data = compressed_images[reference]
+                            requirement_images.append({
+                                "reference": reference,
+                                "mime": img_data["mime"],
+                                "data": img_data["data"],
+                                "name": entry.get("name", "")
+                            })
+
+    return requirement_images
 
 
 def load_backend_design(arc_dir: Path) -> dict:
-    """Load completed backend design from arc directory."""
+    """Load backend design from arc directory."""
     design_path = arc_dir / 'backend_design.json'
     if not design_path.is_file():
         raise ValueError(f"Backend design not found at {design_path}")
@@ -280,18 +445,24 @@ def load_backend_design(arc_dir: Path) -> dict:
     design = read_artifact(arc_dir, 'backend_design.json')
 
     if design.get('status') not in ('COMPLETE', 'PARTIAL'):
-        raise ValueError(f"Backend design status is {design.get('status')}, expected COMPLETE or PARTIAL")
+        raise ValueError(f"Backend design status is {design.get('status')}")
 
     return design
 
 
-def get_requirement_primitives(design: dict, requirement_id: str) -> list[dict]:
-    """Get primitives for a specific requirement."""
+def get_requirement_primitives(design: dict, requirement_id: str) -> list:
+    """Extract primitives for a specific requirement."""
     req_design = design['requirements'].get(requirement_id)
+
     if not req_design:
         raise ValueError(f"No design found for requirement {requirement_id}")
 
-    if req_design['status'] != 'COMPLETE':
-        raise ValueError(f"Design for {requirement_id} is not complete: {req_design.get('status')}")
+    if req_design.get('status') not in ('COMPLETE', 'PRIMITIVES_DECLARED'):
+        raise ValueError(f"Requirement {requirement_id} design status is {req_design.get('status')}")
 
-    return req_design['primitives']
+    primitives = req_design.get('primitives', [])
+
+    if not primitives:
+        raise ValueError(f"No primitives found for requirement {requirement_id}")
+
+    return primitives
