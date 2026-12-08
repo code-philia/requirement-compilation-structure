@@ -57,6 +57,13 @@ def collect_module_descendants(module):
     return result
 
 
+def obligation_batches(raw):
+    for module in identify_top_modules(raw):
+        nodes = [node for node in collect_module_descendants(module) if node.get("type") == "ATOMIC"]
+        if nodes:
+            yield module, nodes
+
+
 class BaselineSchemaAgent(DatabaseDesignAgent):
     """Build baseline schema from ER sources and fixed auth."""
 
@@ -318,6 +325,8 @@ def set_request_session_reads(schema, read):
 class ObligationRecordingAgent(DatabaseDesignAgent):
     """Record obligations for a batch of requirements with locked schema."""
 
+    completion_tool_name = "finish_batch_obligations"
+
     def __init__(self, schema, sources, batch_nodes, visuals, stored, inserts,
                  authorization_by_requirement, workflow_by_requirement, **options):
         super().__init__(schema, sources, mode="obligation", **options)
@@ -430,10 +439,10 @@ After all requirements, call finish_batch_obligations.
 def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
                                   authorization_by_requirement, workflow_by_requirement, arc_dir):
     """Record obligations for all requirements, organized by module."""
-    modules = identify_top_modules(raw)
+    batches = list(obligation_batches(raw))
 
     console = DemoConsole(False)
-    console.show("Obligation Recording", f"Processing {len(modules)} modules")
+    console.show("Obligation Recording", f"Processing {len(batches)} modules")
 
     # Set request_session_read once before recording obligations
     # Use template default: user session reads user.id, user.username, user_role fields
@@ -443,16 +452,9 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
             "user_role.role", "user_role.unit"
         ])
 
-    for idx, module in enumerate(modules, 1):
+    for idx, (module, atomic_nodes) in enumerate(batches, 1):
         module_name = module.get("name", module["id"])
-        all_nodes = collect_module_descendants(module)
-        # Only process ATOMIC requirements
-        atomic_nodes = [n for n in all_nodes if n.get("type") == "ATOMIC"]
-
-        if not atomic_nodes:
-            continue
-
-        console.show(f"Module {idx}/{len(modules)}: {module_name}",
+        console.show(f"Module {idx}/{len(batches)}: {module_name}",
                     f"Recording {len(atomic_nodes)} atomic requirements")
 
         agent = ObligationRecordingAgent(
@@ -541,9 +543,11 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
         design = previous.get("er_design", {})
         if design.get("startup_sha256") == signature and design.get("status") == "GREEN" and not schema_issues(previous):
             saved = InsertIR(arc_dir, previous, raw, read_artifact(arc_dir, ir_path.name))
-            if set(saved.document["requirement_reviews"]) == {node["id"] for node in nodes}:
+            expected_reviews = {node["id"] for _, batch in obligation_batches(raw) for node in batch}
+            if set(saved.document["requirement_reviews"]) == expected_reviews:
                 saved.validate()
                 sync_requirement_support(previous, saved)
+                save_json(schema_path, previous)
                 save_json(arc_dir / "db_requirement_support.json", previous["requirement_support"])
                 return previous
 

@@ -183,7 +183,8 @@ def ensure_npm_dependencies(output_dir: Path, console: DemoConsole) -> bool:
         return False
 
 
-def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_turns: int = 50, max_test_iterations: int = 10):
+def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_turns: int = 50,
+                       max_test_iterations: int = 10, *, previous_requirements: dict | None = None):
     """Frontend implementation stage: Generate code from UI and Trigger primitives with testing.
 
     This stage:
@@ -201,6 +202,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         pause: Whether to pause after displays
         max_turns: Maximum agent turns per requirement
         max_test_iterations: Maximum test-fix iterations per requirement
+        previous_requirements: Outcomes from this run's first pass, for one recovery sweep
 
     Returns:
         Implementation report with status for each requirement
@@ -302,6 +304,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         "requirements": {},
         "summary": {"total": len(tree.leaves), "completed": 0, "failed": 0, "skipped": 0},
     }
+    previous_requirements = previous_requirements or {}
+    reused = []
 
     console.show('Frontend Implementation | Preparing tests', 'Setting up E2E test environment')
     try:
@@ -316,6 +320,15 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                  f"{report['test_preparation']['test_count']} bound E2E spec files")
 
     for idx, rid in enumerate(tree.leaves, 1):
+        previous = previous_requirements.get(rid, {})
+        if previous.get("status") in {"COMPLETE", "SKIPPED"}:
+            report["requirements"][rid] = dict(previous)
+            if previous["status"] == "COMPLETE":
+                reused.append(rid)
+                report["summary"]["completed"] += 1
+            else:
+                report["summary"]["skipped"] += 1
+            continue
         requirement = tree.requirements.get(rid, {})
         requirement_name = requirement.get("name", rid)
 
@@ -384,7 +397,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 max_turns=max_turns
             )
 
-            result = agent.run({}, console=console, max_turns=max_turns)
+            repair_feedback = {key: previous[key] for key in ("status", "error", "build", "test_result")
+                               if key in previous}
+            result = agent.run(repair_feedback, console=console, max_turns=max_turns)
             
             entry["status"] = result["status"]
             entry["files_created"] = len(result.get("code_files", {}))
@@ -525,6 +540,26 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         # Save checkpoint
         save_json(arc_dir / 'frontend_implementation.json', report)
     
+    if reused:
+        build = verify_frontend_build(output_dir / "frontend", console)
+        for rid in reused:
+            entry = report["requirements"][rid]
+            entry["build"] = build
+            if build["status"] == "FAILED":
+                entry["status"] = "BUILD_FAILED"
+                entry.pop("test_result", None)
+            else:
+                try:
+                    result = test_manager.run_requirement_tests(rid)
+                except (ValueError, RuntimeError, OSError) as error:
+                    result = {"status": "EXECUTION_FAILED", "details": [str(error)]}
+                entry["test_result"] = result
+                if result["status"] not in ("PASSED", "NO_TESTS"):
+                    entry["status"] = "TESTS_FAILED" if result["status"] == "FAILED" else "TEST_EXECUTION_FAILED"
+            if entry["status"] != "COMPLETE":
+                report["summary"]["completed"] -= 1
+                report["summary"]["failed"] += 1
+
     # Final summary
     report["status"] = "COMPLETE" if report["summary"]["failed"] == 0 else "COMPLETED_WITH_FAILURES"
     save_json(arc_dir / 'frontend_implementation.json', report)

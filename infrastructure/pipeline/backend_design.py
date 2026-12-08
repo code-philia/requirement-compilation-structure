@@ -178,6 +178,7 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
 
     # Finalize
     report['status'] = 'COMPLETE' if report['summary']['failed'] == 0 else 'PARTIAL'
+    report['usable_artifacts'] = {'backend_primitives': report['summary']['primitives_completed'] > 0}
     save_json(arc_dir / 'backend_design.json', report)
 
     console.show(
@@ -260,11 +261,11 @@ def declare_primitives(
 
     fix_attempts = 0
 
-    while not verification["passed"] and fix_attempts < MAX_FIX_BUDGET:
+    while not verification["passed"] and fix_attempts < MAX_FIX_ITERATIONS:
         fix_attempts += 1
 
         console.show(
-            f'Stage 1 - Declaration | {requirement_id} | Fixing ({fix_attempts}/{MAX_FIX_BUDGET})',
+            f'Stage 1 - Declaration | {requirement_id} | Fixing ({fix_attempts}/{MAX_FIX_ITERATIONS})',
             'LLM fixing obligation issues'
         )
 
@@ -279,11 +280,11 @@ def declare_primitives(
 
 ## Instructions
 
-Fix the primitives to satisfy obligation conservation:
-1. Update primitive obligations using declare_api_primitive or declare_db_access_primitive
+Resubmit the complete set of primitives to satisfy obligation conservation:
+1. Declare every primitive again using declare_api_primitive or declare_db_access_primitive
 2. Ensure REQ.obligation = ∪(API.obligation)
 3. Ensure each API.obligation = ∪(DBAccess.obligation) for its callees
-4. Call finish_phase1 when fixed
+4. Call finish_declaration when fixed
 """
         })
 
@@ -353,6 +354,10 @@ def complete_primitives(
     """
     from infrastructure.stages.backend.primitive_completion_agent import PrimitiveCompletionAgent
 
+    declared_ids = [primitive["id"] for primitive in declared_primitives]
+    if len(set(declared_ids)) != len(declared_ids):
+        raise ValueError(f"{requirement_id}: declaration contains duplicate primitive IDs")
+
     console.show(f'Stage 2 - Completion | {requirement_id} | Completing',
                  'LLM adding Request/Response/Pre/Post conditions')
 
@@ -388,19 +393,19 @@ def complete_primitives(
 
         completed = agent.get_completed_primitives()
 
-        if len(completed) == len(declared_primitives):
+        completed_ids = [primitive["id"] for primitive in completed]
+        if sorted(completed_ids) == sorted(declared_ids):
             return {
                 "status": "COMPLETE",
                 "phase": "phase2",
                 "primitives": completed
             }
-        else:
-            return {
-                "status": "INCOMPLETE",
-                "phase": "phase2",
-                "error": f"Completed {len(completed)}/{len(declared_primitives)}",
-                "primitives": completed
-            }
+        return {
+            "status": "INCOMPLETE",
+            "phase": "phase2",
+            "error": "Completed primitive IDs do not match the declaration",
+            "primitives": completed
+        }
 
     except Exception as error:
         return {

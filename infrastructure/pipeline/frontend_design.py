@@ -82,7 +82,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                 api_ids = []
                 for primitive in primitives:
                     prim_id = primitive.get("id")
-                    if prim_id:
+                    if prim_id and primitive.get("type") == "api":
                         backend["apis"][prim_id] = primitive
                         api_ids.append(prim_id)
                 backend["requirements"][rid] = api_ids
@@ -216,8 +216,10 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                     f"UI actions: {stats['ui_actions']}")
 
         # Save summary
+        passed = all((validation.get("valid"), trigger_validation.get("valid"),
+                      obligation_verification.get("all_satisfied"), trigger_verification.get("all_satisfied")))
         summary = {
-            "status": "SUCCESS" if validation.get("valid", True) and trigger_validation.get("valid", True) else "SUCCESS_WITH_WARNINGS",
+            "status": "GREEN" if passed else "COMPLETED_WITH_FAILURES",
             "statistics": stats,
             "framework_validation": validation,
             "obligation_verification": obligation_verification,
@@ -235,12 +237,14 @@ def design_frontend(arc_dir: Path, pause: bool = False):
 
         # Return result for compiler
         return {
-            "status": "GREEN",
+            "status": summary["status"],
             "statistics": stats,
-            "validation": validation,
-            "obligation_verification": obligation_verification,
-            "trigger_validation": trigger_validation,
-            "trigger_verification": trigger_verification
+            "verification": {
+                "framework_validation": validation,
+                "obligation_verification": obligation_verification,
+                "trigger_validation": trigger_validation,
+                "trigger_verification": trigger_verification,
+            },
         }
 
     except FileNotFoundError as e:

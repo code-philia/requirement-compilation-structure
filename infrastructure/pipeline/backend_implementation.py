@@ -331,8 +331,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                 break
 
             # Get the agent from the last successful requirement
-            primitives = [p for p in design['api_primitives']
-                         if p.get('requirement_id') == last_rid]
+            primitives = get_requirement_primitives(design, last_rid)
 
             if not primitives:
                 break
@@ -450,6 +449,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
         )
 
     report['check_cache'] = cached.stats
+    report['usable_artifacts'] = {'backend_build': all_passed and completed > 0}
 
     save_json(arc_dir / 'backend_implementation.json', report)
 
