@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
+from infrastructure.shared.agent.context import implementation_sources
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
@@ -101,6 +102,12 @@ class BackendImplementationAgent(BaseAgent):
             "file_scope": file_scope,
             "existing_files": {path: {"writable": self.file_tools.can_write(path)}
                                for path in existing_files},
+            "current_sources": implementation_sources(self.file_tools, (
+                "backend/src/api/register.ts", "backend/src/api/endpoint.ts",
+                "backend/src/api/types.ts", "backend/src/api/protected.ts",
+                "backend/src/app.ts", "backend/src/auth-extensions.ts",
+                "backend/src/db/client.ts", "backend/src/auth/authorization-matrix.generated.ts",
+            ), task),
         }
 
         if task:

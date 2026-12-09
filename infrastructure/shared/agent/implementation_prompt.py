@@ -13,7 +13,8 @@ Implementing primitives
 - While implementing each required path, account for what it reads, writes, calls and returns.
 
 Working with files
-- Start from the supplied contracts, diagnostics and known paths. Use list_files to locate
+- Start from the supplied contracts, diagnostics and current_sources. Treat supplied
+  source as a fresh read. If it covers an edit, submit that edit immediately. Use list_files to locate
   unknown paths and search_files for a named symbol. When several reads are independent,
   issue separate read_file calls in one response. Wait for the results before deciding edits
   that depend on those reads. Reuse unchanged excerpts from earlier results. For discovery,

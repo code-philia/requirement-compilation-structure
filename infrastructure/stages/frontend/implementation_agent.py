@@ -6,6 +6,7 @@ Provides comprehensive error analysis, global search, and batch fix capabilities
 import subprocess
 from pathlib import Path
 from infrastructure.shared.agent import BaseAgent, AgentTool
+from infrastructure.shared.agent.context import implementation_sources
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
@@ -156,13 +157,19 @@ class FrontendImplementationAgent(BaseAgent):
             },
         }
         if self.file_tools:
+            prompt["current_sources"] = implementation_sources(self.file_tools, (
+                "frontend/src/App.tsx", "frontend/src/application.tsx",
+                "frontend/src/navigation.ts", "frontend/src/frame-routing.tsx",
+                "frontend/src/auth/SessionProvider.tsx", "frontend/src/auth/client.ts",
+                "frontend/src/api/client.ts", "frontend/src/ui-api.ts",
+            ), task)
             prompt["existing_source_paths"] = sorted(path for path in self.file_tools.available_paths
                                                      if path.startswith("frontend/src/"))
             inline_specs = {spec["path"]: spec["source"] for spec in self.acceptance_specs if "source" in spec}
             self.file_tools.supplied_contents.update(inline_specs)
-            self.file_tools.supplied_content_references = {
+            self.file_tools.supplied_content_references.update({
                 path: f"acceptance_specs entry for {path}" for path in inline_specs
-            }
+            })
         if self.images:
             prompt["_images"] = self.images
         if self.design_warnings:

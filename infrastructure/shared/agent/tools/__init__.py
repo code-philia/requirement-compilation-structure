@@ -62,6 +62,7 @@ class FileTools:
             self.available_paths.update(prefix+'/'+path for path in source_paths(root,''))
         self.available_paths = {path for path in self.available_paths if self.can_read(path)}
         self.supplied_contents, self.read_excerpts, self._pending = {}, {}, {}
+        self.supplied_content_references = {}
         for path in self.files:
             self.path(path)
 

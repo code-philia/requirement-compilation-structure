@@ -1,9 +1,53 @@
 """Requirement-to-file links and the small, common project context for implementation."""
 
-from infrastructure.utils.files import read_artifact, save_json
+import re
+from collections import defaultdict
+
+from infrastructure.utils.files import read_artifact, read_source, save_json
 
 
 FILE_LINKS = "requirement_files.json"
+
+
+def implementation_sources(files, entry_points, feedback):
+    """Pin fresh local code near compiler diagnostics and likely edit points."""
+    directory = files.scope[0]
+    diagnostics = defaultdict(list)
+    for line in str(feedback).splitlines():
+        match = re.search(r"(?P<path>(?:frontend/|backend/)?src/[\w./@-]+)\((?P<line>\d+),\d+\)",
+                          line.replace("\\", "/"))
+        if match:
+            path = match["path"]
+            if path.startswith("src/"):
+                path = f"{directory}/{path}"
+            diagnostics[path].append(int(match["line"]))
+    related = sorted(path for path in files.related_files if path.endswith((".ts", ".tsx", ".js", ".jsx")))
+    candidates = dict.fromkeys((*diagnostics, *entry_points, *related))
+    sources, remaining = {}, 20000
+    for path in candidates:
+        if path not in files.available_paths or not path.startswith(f"{directory}/src/"):
+            continue
+        target = files.path(path)
+        if not target.is_file():
+            continue
+        content = read_source(target)
+        lines = content.splitlines(keepends=True)
+        if len(content) <= min(5000, remaining):
+            sources[path] = {"content": content, "writable": files.can_write(path)}
+            files.supplied_contents[path] = content
+            files.supplied_content_references[path] = f"current_sources[{path}]"
+            remaining -= len(content)
+        elif path in diagnostics:
+            excerpts = []
+            for number in dict.fromkeys(diagnostics[path]):
+                start, end = max(1, number - 8), min(len(lines), number + 8)
+                excerpt = "".join(lines[start - 1:end])
+                if excerpt and len(excerpt) <= min(2500, remaining):
+                    excerpts.append({"start_line": start, "end_line": end, "content": excerpt})
+                    remaining -= len(excerpt)
+            if excerpts:
+                sources[path] = {"excerpts": excerpts, "writable": files.can_write(path)}
+    return sources
 
 
 def related_files(output, requirements):
