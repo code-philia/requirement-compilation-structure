@@ -20,170 +20,45 @@ from infrastructure.utils.files import save_json
 
 
 # Trigger Design Prompt (with retry support)
-TRIGGER_DESIGN_PROMPT_BASE = """# Task: Trigger Primitive Design
+TRIGGER_DESIGN_PROMPT_BASE = """Design ordered trigger actions for the requirement and its steps using the supplied UI,
+pages and APIs. Cover every required API. Reuse accepted triggers by ID where applicable.
+Start from requirement_description and each ordered Given/When/Then in scenarios.
+Treat references as context for the step. Use ui_elements and backend_apis to connect
+the required user action to its actual inputs, outputs and observable result.
 
-You are designing trigger primitives for a web application. Triggers describe how user interactions (clicks, form submissions, etc.) trigger actions (API calls, UI updates).
+For each action-bearing scenario step, identify the actual source element and event
+(such as mount, click, submit or change). Link every trigger needed to perform that step.
+Include every scenario step ID in step_triggers. Use [] for a step without a trigger,
+such as a pure observation. A guard is the enabling condition before the
+action runs. Read variables come from the supplied bindings in the relevant UI context.
+Write variables are the state actually changed by the action.
 
-## Key Concepts
+Describe the data sources for API inputs and how the UI handles success and failure.
+Order validation before mutations. Make conditional UI changes and navigation explicit,
+including when the user stays on the current page after failure. Preserve the source
+behavior and accepted action order when reusing a shared trigger.
 
-**Trigger Primitive**: A behavioral specification with the following structure:
+Return a JSON object:
+{
+  "triggers": {
+    "TR-LOGIN-SUBMIT": {
+      "source":"UI-LOGIN-SUBMIT","event":"click","read":["identifier","password"],
+      "action":[{"kind":"api","api":"api-login","description":"Send the form values. On rejection, display the returned error."},
+                {"kind":"navigation","page":"PAGE-HOME","description":"On success, open home"}],
+      "write":["loginError"]
+    }
+  },
+  "step_triggers":{"STEP-LOGIN":["TR-LOGIN-SUBMIT"]},
+  "reuse_triggers":["TR-LOAD-SESSION"]
+}
 
-```json
-{{
-  "id": "TR-LOGIN-SUBMIT",
-  "source": "UI-LOGIN-SUBMIT-BUTTON",
-  "event": "click",
-  "guard": "form is valid",
-  "read": ["username", "password"],
-  "action": [
-    {{
-      "kind": "api",
-      "api": "api-login",
-      "description": "Submit username and password to login API; on success set token and navigate to dashboard; on error show error message"
-    }}
-  ],
-  "write": ["authToken", "loginError"]
-}}
-```
-
-**Fields:**
-- `id`: Unique identifier (format: TR-<FEATURE>-<ACTION>)
-- `source`: UI element ID that emits the event (MUST exist in provided UI elements)
-- `event`: Interaction event (click, submit, change, mount, focus, blur)
-- `guard`: Optional condition (plain language), null if always enabled
-- `read`: Frontend variables consumed (MUST exist in UI element data or parent elements)
-- `action`: **Ordered array** of actions to execute
-- `write`: Frontend variables updated/produced (should be declared in UI elements)
-
-**Action Types:**
-1. **API action** (`kind: "api"`):
-   - Call a backend API (api field MUST be in available APIs)
-   - Description covers: input source, success/error handling, state updates
-
-2. **UI action** (`kind: "ui"`):
-   - Update UI element state (ui field MUST be valid UI element ID)
-   - Description covers: what gets updated and why
-
-3. **Navigation action** (`kind: "navigation"`):
-   - Set `page` to a page ID from Available Pages, or `ui` to an existing UI element ID.
-   - A URL in `description` is explanatory and does not set the destination.
-   - Example: `{{"kind":"navigation","page":"PAGE-DESTINATION","description":"Open the selected section"}}`.
-
-## Current Requirement
-
-**Requirement ID**: {requirement_id}
-**Requirement Name**: {requirement_name}
-**Description**: {requirement_description}
-
-**Scenarios**:
-{scenarios}
-
-## UI Elements for This Requirement
-
-{ui_elements}
-
-## Available Pages
-
-{pages}
-
-## Available Backend APIs
-
-{backend_apis}
-
-## ⚠️ CRITICAL: Required Control-Flow Obligations
-
-This requirement MUST call ALL of these backend APIs through triggers:
-{required_apis}
-
-**You MUST ensure that your triggers' actions collectively call every API in the list above.**
-Missing any required API will cause validation failure.
-
-## Existing Triggers (read-only)
-
-{existing_triggers}
-
-Reuse an existing trigger by listing its ID in requirement_triggers and relevant step_triggers.
-Do not redeclare it. New trigger definitions must use fresh IDs and be listed in requirement_triggers.
-Retain the existing action order and API calls when a scenario depends on a shared trigger.
-
-## Output Format (JSON)
-
-If the request includes repair feedback, fix those errors in a complete replacement proposal.
-Return a JSON object with these exact keys:
-
-```json
-{{
-  "triggers": {{
-    "TR-ID": {{
-      "id": "TR-ID",
-      "source": "UI-ELEMENT-ID",
-      "event": "click",
-      "guard": null,
-      "read": ["var1", "var2"],
-      "action": [
-        {{
-          "kind": "api",
-          "api": "api-id",
-          "description": "..."
-        }}
-      ],
-      "write": ["var3"]
-    }}
-  }},
-  "requirement_triggers": ["TR-ID"],
-  "step_triggers": {{
-    "STEP-ID": ["TR-ID"]
-  }}
-}}
-```
-
-## Validation Rules (MUST FOLLOW)
-
-1. **Source validation**: Every trigger's `source` MUST be a valid UI element ID from the provided elements
-2. **API validation**: Every API action's `api` field MUST be in the available backend APIs
-3. **Variable validation**: Variables in `read` should exist in UI element data (or parent elements)
-4. **Control-flow obligation**: ALL required APIs MUST be called by at least one trigger's action
-5. **Step mapping**: Map each supplied scenario step ID in `step_triggers`. Use [] only when
-   that step has no trigger. A step can reference only triggers in `requirement_triggers`.
-6. **Action order**: Actions execute in array order; order matters for correctness
-
-## Common Patterns
-
-**Form submission with API call:**
-```json
-{{
-  "source": "UI-SUBMIT-BUTTON",
-  "event": "click",
-  "read": ["field1", "field2"],
-  "action": [
-    {{
-      "kind": "api",
-      "api": "api-create",
-      "description": "Submit field1 and field2; on success clear form and show message; on error show validation errors"
-    }}
-  ],
-  "write": ["formErrors", "successMessage"]
-}}
-```
-
-**Page mount (data loading):**
-```json
-{{
-  "source": "UI-PAGE-ROOT",
-  "event": "mount",
-  "read": [],
-  "action": [
-    {{
-      "kind": "api",
-      "api": "api-load-data",
-      "description": "Load data on mount; populate list on success; show error on failure"
-    }}
-  ],
-  "write": ["dataList", "loadError"]
-}}
-```
-
-Now design the triggers ensuring ALL validation rules are satisfied.
+Each API action names an available api ID. Each UI action names an existing ui element ID.
+Each navigation action names an existing page ID or ui element ID in a structured field.
+Only those fields set the destination. Omit guard, read or write when
+empty. List reused triggers in reuse_triggers only if they
+are not already referenced by a step. The compiler assigns trigger IDs from the trigger
+keys, collects requirement and step associations, and extracts API control-flow obligations.
+On retry return the complete corrected proposal. Existing triggers are read-only.
 """
 
 
@@ -228,7 +103,7 @@ class TriggerDesigner:
                     self.trigger_framework["steps"].update({sid: [] for sid in self.tree.own_steps[rid]})
                 continue
 
-            candidate, errors = self._design_with_retry(rid, requirement, element_ids)
+            candidate, errors = self._design_with_retry(rid, element_ids)
             if errors:
                 failures.append({"type": "trigger_proposal_rejected" if candidate is None else "trigger_proposal_fallback",
                                  "requirement_id": rid,
@@ -251,7 +126,7 @@ class TriggerDesigner:
                               f"{validation['stats']['triggers']} validated triggers, {len(validation['errors'])} errors")
         return self.trigger_framework
 
-    def _design_with_retry(self, rid, requirement, element_ids, max_retries=3):
+    def _design_with_retry(self, rid, element_ids, max_retries=3):
         all_elements = self.ui_primitives["elements"]
         ui_elements = {eid: all_elements[eid] for eid in element_ids if eid in all_elements}
         pages = {pid: {"route": page.get("route"), "root": page.get("root"), "name": page.get("name")}
@@ -267,25 +142,20 @@ class TriggerDesigner:
                                  if key not in {"created_by", "db_mapping", "component"}}
                            for eid, element in ui_elements.items()}
         existing = self._get_existing_triggers(rid, ui_elements)
-        prompt = TRIGGER_DESIGN_PROMPT_BASE.format(
-            requirement_id=rid,
-            requirement_name=requirement["name"],
-            requirement_description=requirement["description"],
-            scenarios=self.tree.concatenated_steps(rid),
-            ui_elements=json.dumps(element_context, ensure_ascii=False, separators=(",", ":")),
-            pages=json.dumps(pages, ensure_ascii=False),
-            backend_apis=json.dumps(api_contracts, ensure_ascii=False, separators=(",", ":")),
-            required_apis=json.dumps(required_apis, ensure_ascii=False),
-            existing_triggers=json.dumps(existing, ensure_ascii=False, separators=(",", ":")),
-        )
+        prompt = TRIGGER_DESIGN_PROMPT_BASE
+        payload = {**self.tree.design_source(rid),
+                   "ui_elements": element_context, "pages": pages, "backend_apis": api_contracts,
+                   "required_apis": required_apis, "existing_triggers": existing}
         feedback = {}
         errors = []
         fallback = None
         fallback_errors = []
         for attempt in range(1, max_retries + 1):
             proposal = None
+            response = None
             try:
-                proposal = self.model.generate_json(prompt, feedback)
+                response = self.model.generate_json(prompt, {**payload, **feedback})
+                proposal = self._normalize_proposal(response)
                 candidate = self._candidate(rid, proposal, ui_elements, backend_apis, existing)
                 validation = validate_trigger_framework(candidate, self.ui_primitives, self.backend)
                 verification = verify_obligation_conservation(candidate, self.ui_primitives, self.backend, self.requirements)
@@ -308,8 +178,8 @@ class TriggerDesigner:
             feedback = {"repair": {"attempt": attempt, "errors": errors,
                                     "instruction": "Return a complete proposal addressing these errors. "
                                                    "Existing triggers can only be reused by ID."}}
-            if proposal is not None and len(json.dumps(proposal, ensure_ascii=False)) <= 24000:
-                feedback["repair"]["rejected_proposal"] = proposal
+            if response is not None and len(json.dumps(response, ensure_ascii=False)) <= 24000:
+                feedback["repair"]["rejected_proposal"] = response
             if self.console:
                 status = "RETRY" if attempt < max_retries else "FAILED"
                 self.console.show(f"Trigger Designer | {status} | {rid}",
@@ -320,6 +190,29 @@ class TriggerDesigner:
         if fallback_errors != errors:
             fallback_errors = [*fallback_errors, *errors]
         return fallback, fallback_errors
+
+    @staticmethod
+    def _normalize_proposal(proposal):
+        """Expand the sparse model output to the trigger framework's proposal shape."""
+        if not isinstance(proposal, dict):
+            raise ValueError("Trigger proposal must be an object")
+        if unknown := proposal.keys() - {"triggers", "step_triggers", "reuse_triggers", "requirement_triggers"}:
+            raise ValueError(f"Unknown trigger proposal fields: {sorted(unknown)}")
+        proposed = proposal.get("triggers", {})
+        step_map = proposal.get("step_triggers", {})
+        reused = proposal.get("reuse_triggers", proposal.get("requirement_triggers", []))
+        if not isinstance(proposed, dict) or not isinstance(step_map, dict) or not is_id_list(reused):
+            raise ValueError("triggers and step_triggers must be objects; reuse_triggers must be an array of IDs")
+
+        triggers = {}
+        for tid, trigger in proposed.items():
+            if isinstance(trigger, dict):
+                triggers[tid] = {"guard": None, "read": [], "write": [], **trigger, "id": tid}
+            else:
+                triggers[tid] = trigger
+        step_refs = [tid for refs in step_map.values() if is_id_list(refs) for tid in refs]
+        return {"triggers": triggers, "requirement_triggers": list(dict.fromkeys([*triggers, *reused, *step_refs])),
+                "step_triggers": step_map}
 
     def _fallback_candidate(self, rid, proposal, ui_elements, backend_apis, existing):
         """Keep individually valid new triggers and reuse accepted definitions by ID."""
@@ -351,16 +244,13 @@ class TriggerDesigner:
 
     def _candidate(self, rid, proposal, ui_elements, backend_apis, existing):
         """Build a candidate without modifying any accepted trigger or association."""
-        if not isinstance(proposal, dict) or set(proposal) != {"triggers", "requirement_triggers", "step_triggers"}:
-            raise ValueError("Return exactly triggers, requirement_triggers and step_triggers in a JSON object")
         proposed = proposal["triggers"]
         trigger_ids = proposal["requirement_triggers"]
         step_map = proposal["step_triggers"]
-        if not isinstance(proposed, dict) or not is_id_list(trigger_ids) or not isinstance(step_map, dict):
-            raise ValueError("triggers and step_triggers must be objects; requirement_triggers must be an array of IDs")
         errors = []
         step_ids = set(self.tree.own_steps[rid])
-        missing_steps, unknown_steps = step_ids - step_map.keys(), step_map.keys() - step_ids
+        missing_steps = step_ids - step_map.keys()
+        unknown_steps = step_map.keys() - step_ids
         if missing_steps or unknown_steps:
             errors.append(f"Step mapping for {rid}: missing {sorted(missing_steps)}, unknown {sorted(unknown_steps)}")
 
@@ -368,9 +258,6 @@ class TriggerDesigner:
         triggers = dict(accepted["triggers"])
         new_ids = proposed.keys() - triggers.keys()
         for trigger_id, trigger in proposed.items():
-            if isinstance(trigger, dict) and trigger.get("id") != trigger_id:
-                errors.append(f"Trigger {trigger_id} must have a matching id field")
-                continue
             if trigger_id in triggers:
                 old = triggers[trigger_id]
                 metadata = {"created_by", "control_flow_obligations"}
@@ -396,10 +283,8 @@ class TriggerDesigner:
 
         linked = set(trigger_ids)
         unavailable = linked - (new_ids | existing.keys())
-        unlinked = new_ids - linked
-        if unavailable or unlinked:
-            errors.append(f"Trigger links for {rid}: unavailable IDs {sorted(unavailable)}, "
-                          f"new triggers missing from requirement_triggers {sorted(unlinked)}")
+        if unavailable:
+            errors.append(f"Trigger links for {rid}: unavailable IDs {sorted(unavailable)}")
         for sid, ids in step_map.items():
             if not is_id_list(ids):
                 errors.append(f"Step {sid} must map to an array of trigger IDs")

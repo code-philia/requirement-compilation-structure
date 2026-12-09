@@ -12,153 +12,46 @@ from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
 
 # Obligation Analysis Prompt
-OBLIGATION_ANALYSIS_PROMPT = """# Task: UI Data Obligation Analysis
+OBLIGATION_ANALYSIS_PROMPT = """Bind the assigned UI elements to data needed by the requirement and its scenarios.
+Read requirement_description and the ordered Given/When/Then in scenarios first.
+Use ui_elements, backend_apis and database_schema to realize the required behavior.
+Cover user-entered values, displayed results and state that must survive navigation or
+refresh. Trace user inputs to actual request fields and persisted displays to actual
+response fields. The API primitive owns database reads and writes. Preserve the source
+meaning of identifiers, codes and values along this path.
+Map editable controls to user_write, displayed values to user_read, and collections to
+array bindings where appropriate. Every required value needs a binding or a concrete
+unresolved item. A binding may include db as Entity.field when the supplied schema and
+API obligations establish that exact source or destination.
 
-You are analyzing data obligations for UI elements in a web application. Your task is to determine what data each UI element reads/writes and how it maps to backend APIs and database fields.
+Use local variables for genuinely local state or UI-derived values, such as a row number
+computed from list order. A derived value based on persisted data still needs its source
+API binding. Report a missing API field as unresolved with the affected control or column.
+Omit elements whose accepted bindings already support this requirement. For a changed
+element, return its complete binding list including any bindings that still apply.
 
-## Key Concepts
+Return a JSON object with only nonempty element records:
+{
+  "element_obligations": {
+    "UI-LOGIN-IDENTIFIER": {"data":[{"var":"identifier","api":"api-login.input.identifier","db":"user.username"}]},
+    "UI-LOGIN-ERROR": {"data":[{"var":"error","dtype":"string","access":["user_read"]}]}
+  }
+}
 
-**Data-flow Obligation**: Describes what data flows through the system:
-- `O_UR (User-Read)`: Data that users READ from the UI (displayed to user)
-- `O_UW (User-Write)`: Data that users WRITE to the UI (user input)
-- `D_UI`: Frontend intermediate variables (exist in browser memory/state)
-- `D_API`: Backend API input/output fields
-- `D_DB`: Database fields (table.column format)
+Each variable gives var and, when bound to an API, api in the form API_ID.input.path
+or API_ID.output.path. Supply dtype only for local values or when the API contract
+does not specify a single type. Add constraints only for source-backed UI validation.
+When the element has one mode the compiler uses it. Add access on variables whose
+direction differs from that mode or whose element has zero or two modes. Use [] for
+an internal variable. Return {"data":[]} for an element whose bindings must be cleared.
 
-**Data Mapping**:
-- Frontend variables (D_UI) map to API parameters (D_API)
-- API parameters map to database fields (D_DB)
-- Example: username (UI) -> api-login.input.username (API) -> User.username (DB)
-
-**UI Element Data Field**: Each UI element has a `data` array containing:
-```json
-{{
-  "var": "username",           // Frontend variable name
-  "dtype": "string",           // Data type: string, integer, number, boolean, array, object, null
-  "constraints": ["non-empty", "length 3-20"]  // Validation constraints
-}}
-```
-
-## Current Requirement
-
-**Requirement ID**: {requirement_id}
-**Requirement Name**: {requirement_name}
-**Description**: {requirement_description}
-
-**Scenarios**:
-{scenarios}
-
-## Assigned UI Elements
-
-The following UI elements have been assigned to this requirement:
-
-{ui_elements}
-
-## Backend APIs
-
-The following backend APIs are available for this requirement:
-
-{backend_apis}
-
-## Database Schema
-
-Relevant database entities and fields:
-
-{database_schema}
-
-## Your Task
-
-For each UI element, determine:
-
-1. **What frontend variables does this element bind to?**
-   - Input fields bind to variables users write
-   - Display fields bind to variables users read
-   - Tables/lists bind to array variables
-
-2. **What is the data type and constraints?**
-   - string, integer, number, boolean, array, object, null
-   - Constraints: non-empty, length, format, range, etc.
-
-3. **User read/write obligations?**
-   - Which variables does the user READ from this element?
-   - Which variables does the user WRITE to this element?
-
-4. **How do these variables map to backend APIs?**
-   - Input variables -> API request parameters
-   - Display variables -> API response fields
-
-5. **How do backend API fields map to database?**
-   - API reads from which DB fields?
-   - API writes to which DB fields?
-
-## Output Format (JSON)
-
-Return a JSON object with these EXACT keys:
-
-```json
-{{
-  "element_obligations": {{
-    "UI-LOGIN-USERNAME-INPUT": {{
-      "data": [
-        {{
-          "var": "username",
-          "dtype": "string",
-          "constraints": ["non-empty", "length 3-20"]
-        }}
-      ],
-      "user_read": [],
-      "user_write": ["username"],
-      "api_mapping": {{
-        "username": "api-login.input.username"
-      }},
-      "db_mapping": {{
-        "username": "User.username"
-      }}
-    }}
-  }},
-  "requirement_data_flow": {{
-    "user_input_vars": ["username", "password"],
-    "user_display_vars": ["loginError"],
-    "api_calls": {{
-      "api-login": {{
-        "input_vars": ["username", "password"],
-        "output_vars": ["token", "errorMessage"]
-      }}
-    }},
-    "db_read": ["User.username", "User.password_hash"],
-    "db_write": []
-  }},
-  "verification": {{
-    "user_read_complete": true,
-    "user_write_complete": true,
-    "api_mapping_complete": true,
-    "missing_user_read": [],
-    "missing_user_write": [],
-    "missing_api_mapping": [],
-    "explanation": "All obligations satisfied"
-  }}
-}}
-```
-
-## Validation Rules
-
-1. **Element IDs**: Must match provided UI elements
-2. **API mapping format**: "api-{{api-id}}.input.{{field}}" or "api-{{api-id}}.output.{{field}}"
-3. **DB mapping format**: "{{Table}}.{{column}}" - must match database schema
-4. **API references**: Only use APIs from "Available Backend APIs"
-5. **Consistency**: user_input_vars = union of all element.user_write
-6. **Completeness**: All frontend variables should map to APIs or be UI-only
-
-The scenario and available contracts govern the data shown by the UI. For a table column,
-use the actual response item field or explain a valid UI-only derivation such as a row number.
-If the framework introduced an optional column that the source does not require and the API
-does not provide, use the repair feedback to request removal with an optional top-level column_repairs array.
-Each entry is {{"element_id":"UI-TABLE-ID","data_index":"field","reason":"not required by the scenario and absent from the API response"}}.
-Do not remove a source-required column to make validation pass. If a source-required field
-has no provider, keep it in missing_api_mapping and explain which contract needs revision.
-When repair feedback is attached, fix the named problems and return the complete analysis.
-
-Now analyze the UI elements and generate the JSON output.
+Report unresolved semantic requirements as optional
+"unresolved":{"user_read":["variable"],"user_write":["variable"],"api_mapping":["variable.field"],"explanation":"..."}.
+For a table without a required response field, report the collection variable and column
+path in api_mapping. If a diagnosed column is optional and unsupported, return a
+column_repairs entry with element_id, data_index and reason. Preserve source-required
+columns. The compiler derives requirement-level flow and verification from the bindings,
+API obligations and unresolved items. When retrying, return the complete corrected bindings.
 """
 
 
@@ -214,6 +107,10 @@ class UIObligationPropagator:
 
             # Fill element data fields
             self._apply_analysis(obligation_analysis)
+            scoped_elements = [self.ui_primitives["elements"][eid] for eid in element_ids
+                               if eid in self.ui_primitives["elements"]]
+            obligation_analysis["requirement_data_flow"] = self._summarize_flow(
+                scoped_elements, self._get_related_apis(rid))
 
             # Store obligation analysis
             self.ui_primitives["obligations"][rid] = obligation_analysis
@@ -243,8 +140,9 @@ class UIObligationPropagator:
 
         backend_apis = self._get_related_apis(rid)
         db_schema = self._get_relevant_schema(requirement, backend_apis)
-        prompt = self._build_prompt(rid, requirement, self.tree.concatenated_steps(rid), ui_elements,
-                                    backend_apis, db_schema)
+        payload = {**self.tree.design_source(rid), "ui_elements": ui_elements,
+                   "backend_apis": backend_apis, "database_schema": db_schema}
+        prompt = OBLIGATION_ANALYSIS_PROMPT
         feedback = {}
         errors = []
         known_gaps = {}
@@ -254,8 +152,8 @@ class UIObligationPropagator:
             analysis = None
             usable = None
             try:
-                analysis = self.model.generate_json(prompt, feedback)
-                self._validate_structure(analysis)
+                proposed = self.model.generate_json(prompt, {**payload, **feedback})
+                analysis = self._expand_analysis(proposed, ui_elements, backend_apis)
                 errors = self._validate_obligations(analysis, ui_elements, backend_apis)
                 issues = self._verification_issues(rid, analysis["verification"])
                 invalid_elements = {error["element"] for error in errors}
@@ -282,8 +180,8 @@ class UIObligationPropagator:
             repair = {"attempt": attempt, "issues": errors, "table_column_gaps": list(known_gaps.values()),
                       "instruction": "Resolve the named mappings using the supplied contracts. For an optional unsupported "
                                      "column return a column_repairs entry, retaining source-required columns."}
-            if analysis is not None and len(json.dumps(analysis, ensure_ascii=False)) <= 24000:
-                repair["rejected_analysis"] = analysis
+            if analysis is not None and len(json.dumps(proposed, ensure_ascii=False)) <= 24000:
+                repair["rejected_analysis"] = proposed
             feedback = {"repair": repair}
             if self.console:
                 status = "RETRY" if attempt < max_retries else "FAILED"
@@ -301,43 +199,95 @@ class UIObligationPropagator:
         return {"element_obligations": {}, "status": "FAILED", "diagnostics": errors,
                 "unresolved_columns": list(known_gaps.values())}
 
-    def _build_prompt(self, rid, requirement, scenarios_text, ui_elements, backend_apis, db_schema):
-
-        # Format requirement description
-        description = requirement.get("description", "")
-        if isinstance(description, dict):
-            requirement_description = description.get("text", "")
-        else:
-            requirement_description = str(description) if description else ""
-
-        return OBLIGATION_ANALYSIS_PROMPT.format(
-            requirement_id=rid,
-            requirement_name=requirement["name"],
-            requirement_description=requirement_description,
-            scenarios=scenarios_text,
-            ui_elements=json.dumps(ui_elements, ensure_ascii=False, separators=(",", ":")),
-            backend_apis=json.dumps(backend_apis, ensure_ascii=False, separators=(",", ":")),
-            database_schema=json.dumps(db_schema, ensure_ascii=False, separators=(",", ":"))
-        )
-
-    def _validate_structure(self, analysis):
+    def _expand_analysis(self, analysis, ui_elements, backend_apis):
+        """Resolve wire types and expand variable bindings into the persisted obligation shape."""
         if not isinstance(analysis, dict):
             raise ValueError("Obligation analysis must be an object")
-        for key in ("element_obligations", "requirement_data_flow", "verification"):
-            if not isinstance(analysis.get(key), dict):
-                raise ValueError(f"{key} must be an object")
-        for eid, obligation in analysis["element_obligations"].items():
-            if not isinstance(obligation, dict):
+        if unknown := analysis.keys() - {"element_obligations", "unresolved", "column_repairs",
+                                         "verification", "requirement_data_flow"}:
+            raise ValueError(f"Unknown obligation fields: {sorted(unknown)}")
+        proposed = analysis.get("element_obligations")
+        unresolved = analysis.get("unresolved", {})
+        legacy_verification = analysis.get("verification", {})
+        if not all(isinstance(value, dict) for value in (proposed, unresolved, legacy_verification)):
+            raise ValueError("element_obligations and unresolved must be objects")
+        verification = {"explanation": unresolved.get("explanation", legacy_verification.get("explanation", ""))}
+        for name in ("user_read", "user_write", "api_mapping"):
+            missing = unresolved.get(name, legacy_verification.get(f"missing_{name}", []))
+            verification[f"missing_{name}"] = missing
+            verification[f"{name}_complete"] = not missing and legacy_verification.get(f"{name}_complete", True)
+
+        obligations = {}
+        for eid, record in proposed.items():
+            if not isinstance(record, dict):
                 raise ValueError(f"{eid}: obligation must be an object")
-            for field in ("data", "user_read", "user_write"):
-                if not isinstance(obligation.get(field), list):
-                    raise ValueError(f"{eid}: {field} must be an array")
-            for field in ("api_mapping", "db_mapping"):
-                mappings = obligation.get(field)
-                if not isinstance(mappings, dict) or not all(isinstance(value, str) for value in mappings.values()):
-                    raise ValueError(f"{eid}: {field} must map variable names to strings")
-            if not all(isinstance(item, dict) for item in obligation["data"]):
-                raise ValueError(f"{eid}: data entries must be objects")
+            declared = record.get("data", [])
+            old_mapping = record.get("api_mapping", {})
+            old_db_mapping = record.get("db_mapping", {})
+            if not isinstance(declared, list) or not all(isinstance(mapping, dict)
+                                                        for mapping in (old_mapping, old_db_mapping)):
+                raise ValueError(f"{eid}: data must be an array and mappings must be objects")
+            legacy_access = {key: record[key] for key in ("user_read", "user_write") if key in record}
+            if not all(isinstance(value, list) for value in legacy_access.values()):
+                raise ValueError(f"{eid}: user_read and user_write must be arrays")
+            obligation = {"data": [], "user_read": [], "user_write": [], "api_mapping": {}, "db_mapping": {}}
+            mode = ui_elements.get(eid, {}).get("mode", [])
+            variables = set()
+            for item in declared:
+                if not isinstance(item, dict) or not isinstance(item.get("var"), str) or not item["var"].strip():
+                    raise ValueError(f"{eid}: every data entry needs a variable name")
+                var = item["var"]
+                if var in variables:
+                    raise ValueError(f"{eid}: variable {var} is declared more than once")
+                variables.add(var)
+                default_access = [key for key, names in legacy_access.items() if var in names]
+                if not legacy_access and len(mode) == 1:
+                    default_access = mode
+                access = item.get("access", default_access)
+                if not isinstance(access, list) or any(key not in ("user_read", "user_write") for key in access):
+                    raise ValueError(f"{eid}.{var}: access must list user_read or user_write")
+                for key in dict.fromkeys(access):
+                    obligation[key].append(var)
+
+                constraints = item.get("constraints", [])
+                if not isinstance(constraints, list) or not all(isinstance(value, str) for value in constraints):
+                    raise ValueError(f"{eid}.{var}: constraints must be an array of strings")
+                mapping = item.get("api", old_mapping.get(var))
+                dtype = item.get("dtype")
+                if mapping is not None:
+                    if not isinstance(mapping, str):
+                        raise ValueError(f"{eid}.{var}: api must be a contract field path")
+                    obligation["api_mapping"][var] = mapping
+                    wire_types = {schema_type for schema in self._api_field_schemas(mapping, backend_apis)
+                                  if isinstance(schema_type := schema.get("type"), str)}
+                    if len(wire_types) == 1:
+                        dtype = next(iter(wire_types))
+                db_field = item.get("db", old_db_mapping.get(var))
+                if db_field is not None:
+                    if not isinstance(db_field, str):
+                        raise ValueError(f"{eid}.{var}: db must be an Entity.field path")
+                    obligation["db_mapping"][var] = db_field
+                obligation["data"].append({"var": var, "dtype": dtype, "constraints": constraints})
+            obligations[eid] = obligation
+        return {"element_obligations": obligations, "verification": verification,
+                "column_repairs": analysis.get("column_repairs", [])}
+
+    @staticmethod
+    def _summarize_flow(elements, backend_apis):
+        calls = {aid: {"input_vars": set(), "output_vars": set()} for aid in backend_apis}
+        for element in elements:
+            for var, mapping in element.get("api_mapping", {}).items():
+                api_id, direction, _ = mapping.split(".", 2)
+                if api_id in calls:
+                    calls[api_id][f"{direction}_vars"].add(var)
+        flow = {f"user_{label}_vars": sorted({var for element in elements for var in element.get(field, [])})
+                for label, field in (("input", "user_write"), ("display", "user_read"))}
+        flow["api_calls"] = {aid: {field: sorted(values) for field, values in fields.items()}
+                             for aid, fields in calls.items()}
+        for direction in ("read", "write"):
+            flow[f"db_{direction}"] = sorted({symbol for api in backend_apis.values()
+                                             for symbol in api.get("data_obligation", api).get(direction, [])})
+        return flow
 
     @staticmethod
     def _verification_issues(rid, verification):
@@ -375,18 +325,41 @@ class UIObligationPropagator:
         return gaps
 
     @staticmethod
-    def _response_has_path(schema, path):
+    def _schemas_at_path(schema, path):
         if not isinstance(schema, dict):
-            return False
+            return
         if not path:
-            return True
+            yield schema
+            for variant in ("anyOf", "oneOf", "allOf"):
+                for child in schema.get(variant) or []:
+                    yield from UIObligationPropagator._schemas_at_path(child, path)
+            return
         properties = schema.get("properties", {})
-        if (isinstance(properties, dict) and path[0] in properties
-                and UIObligationPropagator._response_has_path(properties[path[0]], path[1:])):
-            return True
+        field = path[0].removesuffix("[]")
+        if isinstance(properties, dict) and field in properties:
+            target = properties[field]
+            if path[0] == field:
+                yield from UIObligationPropagator._schemas_at_path(target, path[1:])
+            else:
+                for array in UIObligationPropagator._schemas_at_path(target, []):
+                    yield from UIObligationPropagator._schemas_at_path(array.get("items"), path[1:])
         children = [schema.get("items"), *(schema.get("anyOf") or []), *(schema.get("oneOf") or []),
                     *(schema.get("allOf") or [])]
-        return any(UIObligationPropagator._response_has_path(child, path) for child in children)
+        for child in children:
+            yield from UIObligationPropagator._schemas_at_path(child, path)
+
+    @staticmethod
+    def _response_has_path(schema, path):
+        return next(UIObligationPropagator._schemas_at_path(schema, path), None) is not None
+
+    @staticmethod
+    def _api_field_schemas(mapping, backend_apis):
+        parts = mapping.split(".", 2)
+        if len(parts) != 3 or not parts[2] or parts[1] not in ("input", "output"):
+            return []
+        api_id, direction, path = parts
+        contract = backend_apis.get(api_id, {}).get("request" if direction == "input" else "response")
+        return list(UIObligationPropagator._schemas_at_path(contract, path.split(".")))
 
     def _validate_column_repairs(self, rid, analysis, ui_elements, backend_apis, known_gaps):
         repairs = analysis.get("column_repairs", [])
@@ -453,23 +426,27 @@ class UIObligationPropagator:
 
             # Validate data declarations
             for data_item in obligation.get("data", []):
-                if "var" not in data_item or "dtype" not in data_item:
+                if data_item["dtype"] not in ("string", "integer", "number", "boolean", "array", "object", "null"):
                     errors.append({
                         "element": elem_id,
-                        "error": "Data item missing 'var' or 'dtype'"
+                        "variable": data_item["var"],
+                        "error": "Use an explicit dtype when the associated contract has no single type"
                     })
 
             # Check API mappings reference valid APIs
             for var, api_field in obligation.get("api_mapping", {}).items():
-                if "." in api_field:
-                    api_id = api_field.split(".")[0]
-                    if api_id not in backend_apis:
-                        errors.append({
-                            "element": elem_id,
-                            "variable": var,
-                            "api_mapping": api_field,
-                            "error": f"API '{api_id}' not in available backend APIs"
-                        })
+                if not self._api_field_schemas(api_field, backend_apis):
+                    errors.append({
+                        "element": elem_id,
+                        "variable": var,
+                        "api_mapping": api_field,
+                        "error": "Select an actual request or response field from an available API"
+                    })
+            for var, db_field in obligation.get("db_mapping", {}).items():
+                entity, separator, field = db_field.partition(".")
+                if not separator or field not in self.schema.get("entities", {}).get(entity, {}).get("fields", {}):
+                    errors.append({"element": elem_id, "variable": var, "db_mapping": db_field,
+                                   "error": "Select an Entity.field from the database schema"})
 
         return errors
 

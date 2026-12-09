@@ -81,6 +81,13 @@ class RequirementTree:
             self.leaves.append(ready)
             pending.remove(ready)
 
+    def design_source(self, requirement_id: str) -> dict:
+        """Provide the source description and its references alongside the ordered scenarios."""
+        node = self.raw[requirement_id]
+        return {"requirement_id": requirement_id, "requirement_name": node.get("name", ""),
+                "requirement_description": node.get("description", ""),
+                "scenarios": self.concatenated_steps(requirement_id)}
+
     def concatenated_steps(self, requirement_id: str) -> str:
         """Render only this requirement's own steps, preserving scenario labels, Given/When/Then, and references."""
         lines = []

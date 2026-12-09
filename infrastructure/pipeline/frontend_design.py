@@ -81,14 +81,12 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                     f"Saved to: {arc_dir / 'ui_framework.json'}")
 
         validation = ui_framework.get("validation", {})
+        save_json(arc_dir / "ui_framework_validation.json", validation)
         if not validation.get("valid", False):
             console.show("Frontend Design | Phase 1 Validation WARNINGS",
                         f"Errors: {len(validation.get('errors', []))}")
             for error in validation.get("errors", [])[:5]:  # Show first 5 errors
                 console.show("Validation Error", "  - " + str(error))
-
-            # Save validation report
-            save_json(arc_dir / "ui_framework_validation.json", validation)
 
             # For now, continue even with errors (they might be minor)
             # Severe errors will cause Phase 2 to fail
@@ -183,11 +181,12 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                     f"UI actions: {stats['ui_actions']}")
 
         assigned_elements = {eid for rid in tree.leaves for eid in ui_primitives["requirements"].get(rid, [])}
-        usable_framework = validation.get("valid") and any(
+        has_requirement_route = any(
             page.get("route") and page.get("root") in assigned_elements
             and ui_primitives["elements"].get(page["root"], {}).get("type") == "page"
             for page in ui_primitives["pages"].values()
         )
+        usable_framework = validation.get("valid") and has_requirement_route
         passed = all((usable_framework, trigger_validation.get("valid"),
                       obligation_verification.get("all_satisfied"), trigger_verification.get("all_satisfied")))
         if passed:
@@ -199,7 +198,10 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                          "Published usable primitives and unresolved obligations for implementation")
         else:
             status = "COMPLETED_WITH_FAILURES"
-            console.show("Frontend Design | Failed", "No usable UI framework with a requirement-owned route")
+            reason = (f"UI framework validation found {len(validation.get('errors', []))} errors. "
+                      "See .arc/ui_framework_validation.json." if not validation.get("valid") else
+                      "No route root is assigned to a leaf requirement.")
+            console.show("Frontend Design | Failed", reason)
         summary = {
             "status": status,
             "statistics": stats,

@@ -17,243 +17,41 @@ from infrastructure.utils.files import save_json
 
 
 # Phase 1 Prompt: UI Framework Construction
-FRAMEWORK_ANALYSIS_PROMPT = """# Task: UI Framework Analysis
+FRAMEWORK_ANALYSIS_PROMPT = """Design the UI structure needed to carry out the requirement's scenarios.
+Give users an entry to each required page or dialog and include the controls and feedback
+states needed to complete actions and see their results. Use screenshots for the visual
+hierarchy, layout, navigation, labels and component choices. Use the requirement and API
+responses to decide which behavior and data-backed fields the UI exposes. Example values
+in screenshots are visual reference and belong outside static component props.
+Read requirement_description and the ordered Given/When/Then in scenarios. Include
+search/filter controls, pagination, form actions, status and error states when required.
 
-You are designing the UI framework for a web application. Your task is to analyze ONE requirement and determine what UI elements it needs, considering the existing UI framework.
+Inspect existing_pages, relevant_pages and dependency_ui before introducing a route or
+control. For related business pages that share navigation, plan a shared shell and reuse
+its menu, header or sidebar. If the scenario describes only business operations, use the
+reference navigation to recover the shell and the entry to each supported page. Give a
+home or workbench its source-backed links or shortcuts. Keep routes and navigation
+consistent with the source. Keep static labels and component
+props in prop, and leave data bindings and event behavior for later design phases.
 
-## CRITICAL: Infer Complete Application Structure
-
-**IMPORTANT**: Requirements typically focus on business functionality, NOT on overall application structure.
-You MUST infer and design the complete frontend framework, including:
-
-1. **Application Shell/Layout**:
-   - If multiple business pages exist (customers, orders, settings, etc.), you MUST design an application shell with navigation
-   - Create a master layout page (PAGE-APP-LAYOUT or similar) that wraps all business pages
-   - Include navigation menu (sidebar or top nav) listing all major pages
-   - DO NOT wait for requirements to explicitly mention "navigation" or "menu"
-
-2. **Navigation Menu**:
-   - Automatically design a navigation menu when you detect 3+ business pages
-   - Menu should include links to: home/dashboard, main business entities, settings, admin functions
-   - Consider the visual hierarchy: group related pages (e.g., customer list + detail)
-
-3. **Home/Dashboard Page**:
-   - If you create a "workbench", "home", or "dashboard" page, it should NOT be empty
-   - Include quick links or cards to main business modules
-   - Show summary information or shortcuts to common tasks
-   - Reference UI screenshots if available to understand the intended layout
-
-4. **Use UI Screenshots**:
-   - If UI reference images are provided, carefully analyze them to understand:
-     * Overall page layout and structure
-     * Navigation patterns (sidebar, top bar, breadcrumbs)
-     * Visual hierarchy and component organization
-   - Replicate the navigation structure you see in screenshots
-   - Infer missing pages based on what navigation menus show in screenshots
-
-## Key Concepts
-
-**UI Element Primitive**: A UI component with the following properties:
-- `id`: Unique identifier (format: UI-<FEATURE>-<TYPE>, e.g., UI-LOGIN-USERNAME-INPUT)
-- `type`: Element type (page, container, form, input, button, select, checkbox, table, list, text, heading, link, image, alert, dialog, tabs, card)
-- `parent`: Parent element ID (null for page roots)
-- `mode`: User interaction mode ([] for structural, ["user_read"] for display, ["user_write"] for input, ["user_read", "user_write"] for both)
-- `component`: {{library, name}} - Component specification (library: arco/html/custom)
-- `prop`: Static properties (label, placeholder, options, style - FIXED values, NOT dynamic data)
-- `data`: Dynamic data bindings (LEAVE EMPTY in this phase - filled in Phase 2)
-
-**Page**: A top-level route with:
-- `id`: PAGE-<NAME> (e.g., PAGE-LOGIN, PAGE-CUSTOMER-LIST)
-- `name`: Human-readable name
-- `route`: URL path (e.g., /login, /customers, /orders/:id)
-- `root`: Root element ID (must be a page-type element with parent=null)
-
-**UI Hierarchy**: Elements form a tree structure through parent-child relationships.
-
-## Current Requirement
-
-**Requirement ID**: {requirement_id}
-**Requirement Name**: {requirement_name}
-**Description**: {requirement_description}
-
-**Scenarios**:
-{scenarios}
-
-**Available API response contracts**:
-{api_responses}
-
-Use the scenario and requirements to decide which data-backed columns and controls belong
-to this page. Use API response fields to ground their data bindings. A reference image can
-guide layout and labels. Do not introduce extra persisted fields from examples or templates.
-
-{ui_reference_instructions}
-
-## Existing UI Framework
-
-**Existing Pages** (you can REUSE these):
-{existing_pages}
-
-**Relevant Pages Detail** (similar pages that might be reused):
-{relevant_pages}
-
-**Dependency UI** (UI elements from prerequisite requirements):
-{dependency_ui}
-
-## Your Task
-
-Analyze this requirement and determine:
-
-1. **Can you REUSE existing pages?**
-   - If a page already exists for this purpose, reuse it instead of creating a new one
-   - Add new elements to existing pages when appropriate
-
-2. **Do you need NEW pages?**
-   - Create a new page only if no suitable page exists
-   - Define page id, name, route, and root element
-
-3. **What UI ELEMENTS are needed?**
-   - Input fields for user input
-   - Buttons for actions
-   - Tables/lists for displaying collections
-   - Text/headings for labels
-   - Forms, containers for grouping
-   - Dialogs/modals for popups
-
-4. **Element HIERARCHY**?
-   - Define parent-child relationships
-   - New elements must mount to existing elements (via parent field) OR be roots of new pages
-
-5. **Element PROPERTIES**?
-   - Set `mode` appropriately: [] for structure, ["user_read"] for display, ["user_write"] for input
-   - Set `prop` for static labels, placeholders, options (FIXED TEXT ONLY)
-   - Leave `data` as empty array [] - this will be filled in Phase 2
-
-## Output Format (JSON)
-
-Return a JSON object with these EXACT keys:
-
-```json
-{{
-  "reuse_pages": ["PAGE-ID-1", "PAGE-ID-2"],
-  "new_pages": [
-    {{
-      "id": "PAGE-LOGIN",
-      "name": "Login Page",
-      "route": "/login",
-      "root": "UI-LOGIN-ROOT"
-    }}
-  ],
+Return a JSON object:
+{
+  "new_pages": [{"id":"PAGE-LOGIN","name":"Login","route":"/login","root":"UI-LOGIN-ROOT"}],
   "new_elements": [
-    {{
-      "id": "UI-LOGIN-ROOT",
-      "type": "page",
-      "parent": null,
-      "mode": [],
-      "component": {{"library": "html", "name": "div"}},
-      "prop": {{}},
-      "data": []
-    }},
-    {{
-      "id": "UI-LOGIN-FORM",
-      "type": "form",
-      "parent": "UI-LOGIN-ROOT",
-      "mode": [],
-      "component": {{"library": "arco", "name": "Form"}},
-      "prop": {{"layout": "vertical"}},
-      "data": []
-    }},
-    {{
-      "id": "UI-LOGIN-USERNAME-INPUT",
-      "type": "input",
-      "parent": "UI-LOGIN-FORM",
-      "mode": ["user_write"],
-      "component": {{"library": "arco", "name": "Input"}},
-      "prop": {{"label": "Username", "placeholder": "Enter your username"}},
-      "data": []
-    }},
-    {{
-      "id": "UI-LOGIN-PASSWORD-INPUT",
-      "type": "input",
-      "parent": "UI-LOGIN-FORM",
-      "mode": ["user_write"],
-      "component": {{"library": "arco", "name": "Input.Password"}},
-      "prop": {{"label": "Password", "placeholder": "Enter your password"}},
-      "data": []
-    }},
-    {{
-      "id": "UI-LOGIN-SUBMIT-BUTTON",
-      "type": "button",
-      "parent": "UI-LOGIN-FORM",
-      "mode": [],
-      "component": {{"library": "arco", "name": "Button"}},
-      "prop": {{"label": "Login", "type": "primary"}},
-      "data": []
-    }},
-    {{
-      "id": "UI-LOGIN-ERROR-MESSAGE",
-      "type": "alert",
-      "parent": "UI-LOGIN-ROOT",
-      "mode": ["user_read"],
-      "component": {{"library": "arco", "name": "Alert"}},
-      "prop": {{"type": "error"}},
-      "data": []
-    }}
+    {"id":"UI-LOGIN-ROOT","type":"page","component":{"library":"html","name":"main"}},
+    {"id":"UI-LOGIN-USERNAME","type":"input","parent":"UI-LOGIN-ROOT",
+     "component":{"library":"arco","name":"Input"},"prop":{"label":"Username"},"mode":["user_write"]}
   ],
-  "requirement_elements": [
-    "UI-LOGIN-ROOT",
-    "UI-LOGIN-FORM",
-    "UI-LOGIN-USERNAME-INPUT",
-    "UI-LOGIN-PASSWORD-INPUT",
-    "UI-LOGIN-SUBMIT-BUTTON",
-    "UI-LOGIN-ERROR-MESSAGE"
-  ]
-}}
-```
+  "reuse_pages": ["PAGE-HOME"],
+  "reuse_elements": ["UI-HEADER-SIGNOUT"]
+}
 
-## Important Rules
-
-1. **Element IDs**: Use format UI-<FEATURE>-<TYPE> (e.g., UI-LOGIN-USERNAME-INPUT, UI-CUSTOMER-LIST-TABLE)
-2. **Page roots**: Must have type="page" and parent=null
-3. **Parent references**: Must reference existing elements OR elements created in this same response
-4. **Mode array**: Use [] for structural elements (page, container, form), ["user_read"] for display-only, ["user_write"] for input fields, ["user_read", "user_write"] for editable displays
-5. **Prop vs Data**:
-   - `prop` = STATIC/FIXED values (label text, placeholder text, options list)
-   - `data` = DYNAMIC values (ALWAYS empty array [] in Phase 1)
-6. **Reuse when possible**: If a suitable page/element exists, reuse it via `reuse_pages`
-7. **requirement_elements**: List ALL element IDs that this requirement uses (both reused and newly created)
-
-## Common Patterns
-
-**Login Page**:
-- Page root (type=page)
-- Form container
-- Username input (mode=["user_write"])
-- Password input (mode=["user_write"])
-- Submit button
-- Error message display (mode=["user_read"])
-
-**List Page**:
-- Page root
-- Search bar (mode=["user_write"])
-- Filter controls
-- Table/List (mode=["user_read"])
-- Action buttons (create, export, etc.)
-- Pagination controls
-
-**Detail/Edit Page**:
-- Page root
-- Form container
-- Multiple input fields (mode=["user_write"])
-- Display-only fields (mode=["user_read"])
-- Save/Cancel buttons
-- Status indicators
-
-**Dialog/Modal**:
-- Dialog container (parent = page or container element)
-- Content elements inside dialog
-- Confirm/Cancel buttons
-
-Now analyze the requirement and generate the JSON output.
+Omit empty collections. Reuse lists contain only existing pages and individual elements
+used by this requirement. The compiler automatically associates new elements and the roots
+of new or reused pages with the requirement. A route starts with / and its root is a page
+element without a parent. Other elements use the ID of an existing or newly proposed parent.
+Use Arco components or HTML where they cover the control. Omit mode for structure, use
+user_read for displayed data and user_write for user input. Use both for an editable display.
 """
 
 
@@ -313,7 +111,7 @@ class UIFrameworkBuilder:
             context = self._retrieve_context(requirement, rid)
 
             # LLM analysis
-            ui_proposal = self._analyze_requirement(requirement, context, rid)
+            ui_proposal = self._analyze_requirement(context, rid)
 
             # Validate and merge
             self._merge_proposal(ui_proposal, rid)
@@ -383,76 +181,22 @@ class UIFrameworkBuilder:
             "dependency_ui": dependency_ui
         }
 
-    def _analyze_requirement(self, requirement, context, rid):
+    def _analyze_requirement(self, context, rid):
         """Use LLM to analyze requirement and generate UI proposal."""
 
         api_responses = {aid: {"signature": api.get("signature"), "response": api.get("response")}
                          for aid in self.backend.get("requirements", {}).get(rid, [])
                          if (api := self.backend.get("apis", {}).get(aid)) is not None}
 
-        # Format requirement description
-        description = requirement.get("description", "")
-        if isinstance(description, dict):
-            requirement_description = description.get("text", "")
-        else:
-            requirement_description = str(description) if description else ""
-
         # Prepare UI reference images if available
-        ui_reference_instructions = ""
-        image_attachments = []
-
-        if self.compressed_images:
-            # Get images for this requirement
-            req_images = requirement_image_records(self.tree, rid)
-            if req_images:
-                attachments = attach_images(self.compressed_images, req_images)
-                if attachments:
-                    image_attachments = attachments
-                    ui_reference_instructions = f"""
-## UI Reference Images
-
-This requirement includes {len(attachments)} UI reference screenshot(s).
-**IMPORTANT**: Analyze these screenshots carefully to understand:
-1. The overall page layout and structure
-2. What UI components are used (tables, forms, buttons, inputs, etc.)
-3. The visual hierarchy and component relationships
-4. Labels, placeholders, and static text
-5. Interactive elements and their purposes
-
-When designing the UI framework:
-- **Replicate the layout and components** you see in the screenshots
-- Use appropriate Arco Design components that match what you see
-- Maintain the same visual hierarchy and component structure
-- Extract labels and static text from the screenshots
-- Identify all interactive elements (buttons, inputs, etc.)
-
-The screenshots show the DESIRED UI that you should aim to create.
-"""
-
-        # Build prompt
-        prompt = FRAMEWORK_ANALYSIS_PROMPT.format(
-            requirement_id=rid,
-            requirement_name=requirement["name"],
-            requirement_description=requirement_description,
-            scenarios=self.tree.concatenated_steps(rid),
-            api_responses=json.dumps(api_responses, ensure_ascii=False),
-            ui_reference_instructions=ui_reference_instructions,
-            existing_pages=json.dumps(context["existing_pages"], ensure_ascii=False, indent=2),
-            relevant_pages=json.dumps(context["relevant_pages"], ensure_ascii=False, indent=2),
-            dependency_ui=json.dumps(context["dependency_ui"], ensure_ascii=False, indent=2)
-        )
+        attachments = attach_images(self.compressed_images, requirement_image_records(self.tree, rid)) if self.compressed_images else []
+        payload = {**self.tree.design_source(rid),
+                   "api_responses": api_responses, **context, "_images": attachments}
 
         # Call LLM with images if available
         try:
-            if image_attachments:
-                # Use image-aware model call
-                response = self.model.generate_json(prompt, {"_images": image_attachments})
-            else:
-                # Regular text-only call
-                response = self.model.generate_json(prompt, {})
-
-            response_text = json.dumps(response) if isinstance(response, dict) else response
-            proposal = response if isinstance(response, dict) else json.loads(response_text)
+            response = self.model.generate_json(FRAMEWORK_ANALYSIS_PROMPT, payload)
+            proposal = response if isinstance(response, dict) else json.loads(response)
 
             # Validate proposal structure
             self._validate_proposal(proposal)
@@ -462,41 +206,38 @@ The screenshots show the DESIRED UI that you should aim to create.
         except json.JSONDecodeError as e:
             if self.console:
                 self.console.show(f"Framework Builder | ERROR | {rid}",
-                                f"Failed to parse LLM response: {e}\nResponse: {response_text[:500]}")
+                                f"Failed to parse LLM response: {e}")
             # Return empty proposal
-            return {
-                "reuse_pages": [],
-                "new_pages": [],
-                "new_elements": [],
-                "requirement_elements": []
-            }
+            return {}
         except Exception as e:
             if self.console:
                 self.console.show(f"Framework Builder | ERROR | {rid}", f"Analysis failed: {e}")
-            return {
-                "reuse_pages": [],
-                "new_pages": [],
-                "new_elements": [],
-                "requirement_elements": []
-            }
+            return {}
 
     def _validate_proposal(self, proposal):
         """Validate LLM proposal structure."""
-        required_keys = ["reuse_pages", "new_pages", "new_elements", "requirement_elements"]
-        for key in required_keys:
-            if key not in proposal:
-                raise ValueError(f"Proposal missing required key: {key}")
+        if not isinstance(proposal, dict):
+            raise ValueError("UI proposal must be an object")
+        fields = {"reuse_pages", "new_pages", "new_elements", "reuse_elements", "requirement_elements"}
+        if unknown := proposal.keys() - fields:
+            raise ValueError(f"Unknown UI proposal fields: {sorted(unknown)}")
+        for key in fields:
+            if not isinstance(proposal.get(key, []), list):
+                raise ValueError(f"{key} must be an array")
+        for key in ("reuse_pages", "reuse_elements", "requirement_elements"):
+            if not all(isinstance(value, str) and value.strip() for value in proposal.get(key, [])):
+                raise ValueError(f"{key} must contain element or page IDs")
 
         # Validate new_pages structure
-        for page in proposal["new_pages"]:
+        for page in proposal.get("new_pages", []):
             required_page_fields = ["id", "name", "route", "root"]
             for field in required_page_fields:
                 if field not in page:
                     raise ValueError(f"Page missing required field: {field}")
 
         # Validate new_elements structure
-        for elem in proposal["new_elements"]:
-            required_elem_fields = ["id", "type", "parent", "mode"]
+        for elem in proposal.get("new_elements", []):
+            required_elem_fields = ["id", "type"] if elem.get("type") == "page" else ["id", "type", "parent"]
             for field in required_elem_fields:
                 if field not in elem:
                     raise ValueError(f"Element {elem.get('id', 'unknown')} missing required field: {field}")
@@ -539,24 +280,34 @@ The screenshots show the DESIRED UI that you should aim to create.
                 self.framework["elements"][elem_id] = {
                     "id": elem_id,
                     "type": elem["type"],
-                    "parent": elem["parent"],
-                    "mode": elem["mode"],
+                    "parent": elem.get("parent"),
+                    "mode": elem.get("mode", []),
                     "component": elem.get("component", {}),
                     "prop": elem.get("prop", {}),
-                    "data": elem.get("data", []),  # Should be empty in Phase 1
+                    "data": [],
                     "created_by": rid
                 }
                 if self.console:
                     self.console.show(f"Framework Builder | New Element | {elem_id}",
-                                    f"Type: {elem['type']}, Parent: {elem['parent']}, Mode: {elem['mode']}")
+                                    f"Type: {elem['type']}, Parent: {elem.get('parent')}, Mode: {elem.get('mode', [])}")
             else:
                 # Element exists - this shouldn't happen, but log it
                 if self.console:
                     self.console.show(f"Framework Builder | WARNING | {elem_id}",
                                     f"Element already exists, skipping")
 
-        # 4. Record requirement-element associations
-        self.framework["requirements"][rid] = proposal.get("requirement_elements", [])
+        # 4. Resolve references to known pages through their declared root elements.
+        elements = self.framework["elements"]
+        pages = self.framework["pages"]
+        assigned = [page["root"] for page in pages.values() if rid in page["requirements"]]
+        assigned.extend(element["id"] for element in proposal.get("new_elements", []))
+        for element_id in [*proposal.get("reuse_elements", []), *proposal.get("requirement_elements", [])]:
+            if element_id not in elements and element_id in pages:
+                root_id = pages[element_id]["root"]
+                if elements.get(root_id, {}).get("type") == "page":
+                    element_id = root_id
+            assigned.append(element_id)
+        self.framework["requirements"][rid] = list(dict.fromkeys(assigned))
 
     def _update_index(self, proposal):
         """Update search index with new pages."""
