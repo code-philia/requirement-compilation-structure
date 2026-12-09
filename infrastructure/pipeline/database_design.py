@@ -420,7 +420,6 @@ For each requirement:
 3. Identify table.field symbols WRITTEN (created/updated/deleted)
 4. Record authorization if applicable
 5. Record workflow if applicable
-6. Identify required startup data rows
 
 Use ONLY existing schema entities: {list(self.schema['entities'].keys())}
 
@@ -599,7 +598,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
 
     # Check cache
     signature = source_fingerprint({
-        "version": "schema_insert_ir_v12_predefined_login",
+        "version": "schema_insert_ir_v13_root_seed_only",
         "evidence": design_input,
         "requirements": nodes,
         "er": sources,
@@ -632,7 +631,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
         # === Phase 1: Build baseline schema ===
         console.show("Phase 1: Baseline Schema", "Converting ER and startup data into a schema")
         root_facts = [{**record, "properties": {key: value for key, value in record["properties"].items()
-                       if key != "password"}} for record in source_data_records(raw)
+                       if key != "password"}} for record in source_data_records(raw, root_only=True)
                       if record["lifecycle"] == "SEED" and record["entity"] != "test account"]
         schema = build_baseline_schema(sources, root_facts, arc_dir, authentication)
         inserts = InsertIR(arc_dir, schema, raw)

@@ -155,7 +155,7 @@ def publish(output, raw, *, enabled=True):
     accounts={}
     unresolved=[]
     conflicts=set()
-    for row in source_data_records(raw):
+    for row in source_data_records(raw, root_only=True):
         if row.get('lifecycle') != 'SEED':
             continue
         properties=row.get('properties',{})

@@ -21,18 +21,14 @@ assumptions. Reuse the same row ID to replace its complete definition; use remov
 only to consolidate or retract a row with a documented reason.
 Account secrets must stay in the dedicated authentication bootstrap, never in IR.
 Map every explicit root business SEED by its ID, including noncanonical labels.
-Then review each requirement's prose, Given/When/Then, ER refs and supplied spec.
-A spec selecting an existing business key before any setup is evidence of a Given
-prerequisite. Materialize the minimum coherent pre-existing records, including required
-parents/details. Partial evidence is expected: retain known identifiers, values and
-states, reuse existing compatible records, and infer only the minimum missing keys,
-required fields and relationships from the schema and business rules. Reconcile any
-necessary totals, quantities and related state. Document assumptions in the rationale
-and cite the evidence establishing the prerequisite rather than claiming inferred
-values were observed. Use defaults or NULL for unconstrained values when suitable.
-Never leave a known prerequisite as a warning instead of completing it. Do not seed
-records created by a When or by the test's own setup, copy DOM-only values such as a
-row ordinal into a field, or infer unrelated history.
+Only root data SEED records authorize startup rows. Cite one of their IDs for each
+startup row, including a parent or detail strictly required to materialize that seed.
+Map incomplete or prose root data to the canonical schema, keeping known values and
+inferring only necessary keys and relationships. Use defaults or NULL where suitable.
+Requirements and Given/When/Then describe scenario state and its producer. A Given
+may reference a root seed, an earlier requirement, or UI setup in the case. Do not
+turn a Given, test selector, scenario-created record or derived state into startup
+data. Record missing setup as a prerequisite gap when no source producer is known.
 """
 
 STRING = {"type": "string"}
@@ -44,7 +40,7 @@ ROW = {
         "entity": {**STRING, "description": "Canonical schema table name."},
         "values": {"type": "object", "description": "Canonical column keys to final persisted JSON values. Never SQL expressions or credentials."},
         "locator": {"type": "object", "description": "Non-null unique column values, exactly duplicated in values, for SQLite verification."},
-        "source_refs": {**STRINGS, "description": "Root SEED IDs and/or requirement, scenario and concrete source-test locations."},
+        "source_refs": {**STRINGS, "description": "At least one root SEED ID, optionally with requirement or scenario evidence."},
         "reason": {**STRING, "description": "Why this startup row is needed and how its values and relationships follow from evidence."},
     },
     "required": ["id", "entity", "values", "locator", "source_refs", "reason"],
@@ -73,7 +69,7 @@ class InsertIR:
         managed = {ref: account["id"] for account in contract(arc_dir.parent).get("bootstrap_accounts", [])
                    for ref in account.get("source_refs", [])}
         self.seed_sources = {}
-        for row in source_data_records(raw):
+        for row in source_data_records(raw, root_only=True):
             if row["lifecycle"] != "SEED" or row["entity"] == "test account":
                 continue
             if account_id := managed.get(row["id"]):
@@ -134,6 +130,9 @@ class InsertIR:
 
     def assertion(self, row):
         id, entity = row["id"], row["entity"]
+        if not (set(row["source_refs"]) & (self.source_ids - self.document.get("source_dispositions", {}).keys())):
+            raise ValueError(f"{id}: startup rows require a root data SEED reference. "
+                             "Use a prior UI action or report a prerequisite gap for scenario data.")
         table = self.schema["entities"].get(entity)
         if table is None:
             raise ValueError(f"{id}: unknown table {entity}")

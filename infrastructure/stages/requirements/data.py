@@ -27,7 +27,7 @@ but fixture business values must obey the same source-backed field contract.
 '''
 
 
-def source_data_records(raw):
+def source_data_records(raw, *, root_only=False):
     """Give structured and prose data evidence stable IDs without interpreting values."""
     records = []
     seen = set()
@@ -62,8 +62,9 @@ def source_data_records(raw):
                 owners = [owners] if isinstance(owners, str) else owners
                 record["requirements"] = list(dict.fromkeys([*owners, node["id"]]))
             records.append(record)
-        for child in node.get("children", []):
-            visit(child)
+        if not root_only:
+            for child in node.get("children", []):
+                visit(child)
 
     visit(raw)
     return records
