@@ -137,3 +137,22 @@ class BackendApiSources:
         else:
             status = "SOURCE_CANDIDATE" if relative_routes else "NOT_LOCATED"
         return {"status": status, "excerpts": excerpts}
+
+    def context(self, records, budget=16000):
+        """Keep all source locations while deduplicating and bounding inline code."""
+        primitives, excerpts = [], {}
+        for row in records:
+            primitive = row["primitive"]
+            if primitive.get("type") != "api":
+                continue
+            implementation = self.locate(primitive["id"], [row])
+            references = []
+            for excerpt in implementation["excerpts"]:
+                ref = f'{excerpt["path"]}:{excerpt["start_line"]}-{excerpt["end_line"]}'
+                references.append(ref)
+                if ref not in excerpts and len(excerpt["source"]) <= budget:
+                    excerpts[ref] = excerpt["source"]
+                    budget -= len(excerpt["source"])
+            primitives.append({"requirement_id": row["requirement_id"], "id": primitive["id"],
+                               "status": implementation["status"], "source_refs": references})
+        return {"primitives": primitives, "excerpts": excerpts}

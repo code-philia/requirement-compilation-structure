@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from infrastructure.stages.backend.primitive_links import PrimitiveLinks
+from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.backend.context import authorization_context, load_context
 from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
 from infrastructure.stages.backend.testing import BackendChecks
@@ -38,12 +40,13 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                  'Loading backend design and schema')
     tree, schema = load_context(arc_dir)
     design = load_backend_design(arc_dir)
+    links = PrimitiveLinks(design, tree, schema)
     authorization = tree.backend_evidence.get("authorization")
     if authorization and any(not (output / path).is_file() for path in MATRIX_FILES):
         publish_authorization_matrix(output, authorization)
 
     # Initialize module structure (no longer pre-generating module IDs)
-    order = tree.leaves
+    order = list(tree.leaves)
 
     # Install dependencies
     install_dependencies(output)
@@ -60,6 +63,10 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
         context = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
                 **{key: review[key] for key in ("obligation", "authorization", "workflow", "business_prerequisites")
                    if key in review}}
+        related = links.related(rid)
+        context["related_design"] = links.context(rid)
+        sources = BackendApiSources(output)
+        context["related_implementation"] = sources.context(related)
         if authorization:
             context["authorization_matrix"] = authorization_context(tree, rid)
         return context
@@ -70,7 +77,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
         'stage': STAGE,
         'status': 'IMPLEMENTING',
         'requirements': {},
-        'order': order,
+        'order': list(order),
         'summary': {
             'total': len(order),
             'completed': 0,
@@ -87,8 +94,11 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
 
     # Implement each requirement
     accepted = []
+    visits = {}
+    change_cursor = len(design.get("changes", []))
 
     for idx, rid in enumerate(order, 1):
+        visits[rid] = visits.get(rid, 0) + 1
         console.show(
             f'Backend Implementation | {rid} ({idx}/{len(order)})',
             f'Implementing from primitives'
@@ -134,6 +144,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             agent = BackendImplementationAgent(
                 requirement_id=rid,
                 check_types=check_types,
+                design_links=links,
                 source_context=source_context(rid),
                 primitives=primitives,
                 schema=schema,
@@ -309,6 +320,23 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                 str(error)
             )
 
+        # Contract corrections revisit previously implemented consumers within this stage.
+        changes = design.get("changes", [])[change_cursor:]
+        change_cursor += len(changes)
+        affected = {owner for change in changes for owner in change["affected_requirements"]}
+        for owner in sorted(affected - {rid}):
+            if not visits.get(owner) or owner in order[idx:]:
+                continue
+            if visits[owner] < 2:
+                order.append(owner)
+            else:
+                report["requirements"][owner]["status"] = "CONTRACT_UPDATE_PENDING"
+                report["requirements"][owner]["error"] = "Contract changed after the bounded consumer repair pass"
+        entry["implementation_passes"] = visits[rid]
+        if changes:
+            save_json(arc_dir / 'backend_design.json', design)
+        report['summary']['completed'] = sum(item.get('status') == 'COMPLETE' for item in report['requirements'].values())
+        report['summary']['failed'] = sum(item.get('status') != 'COMPLETE' for item in report['requirements'].values())
         # Save checkpoint after each requirement
         save_json(arc_dir / 'backend_implementation.json', report)
 
@@ -427,6 +455,8 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             console.show('Backend Implementation | Final fix exhausted',
                         'Build still failing after all fix attempts')
 
+    report['summary']['completed'] = sum(entry.get('status') == 'COMPLETE' for entry in report['requirements'].values())
+    report['summary']['failed'] = report['summary']['total'] - report['summary']['completed']
     # Determine final status based on implementation results and verification
     completed = report['summary']['completed']
     failed = report['summary']['failed']

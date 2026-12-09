@@ -6,9 +6,11 @@ and building up pages and UI elements with proper hierarchy.
 
 import json
 
+from infrastructure.stages.backend.primitive_links import fields
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.ui_primitives import (
     validate_ui_framework,
+    validate_ui_element,
     build_element_tree
 )
 from infrastructure.shared.models.text import TextModel
@@ -33,6 +35,10 @@ reference navigation to recover the shell and the entry to each supported page. 
 home or workbench its source-backed links or shortcuts. Keep routes and navigation
 consistent with the source. Keep static labels and component
 props in prop, and leave data bindings and event behavior for later design phases.
+
+Use related_requirements when extending existing UI. Preserve their controls and behavior.
+To incrementally change an existing element, include update_elements entries with id and
+only changed prop, component or mode fields. Keep its identity and hierarchy.
 
 Return a JSON object:
 {
@@ -167,9 +173,16 @@ class UIFrameworkBuilder:
                     "element_tree": build_element_tree(self.framework, page["root"])
                 }
 
-        # 3. Dependency UI: elements from prerequisite requirements
+        # Recall all data-related requirements in addition to explicit dependencies.
+        own_apis = set(self.backend.get("requirements", {}).get(rid, []))
+        symbols = set().union(*(fields(self.backend["apis"][aid]) for aid in own_apis if aid in self.backend["apis"]))
+        related = set(self.tree.leaf_dependencies.get(rid, []))
+        for owner, api_ids in self.backend.get("requirements", {}).items():
+            if owner != rid and (own_apis.intersection(api_ids) or any(
+                    symbols & fields(self.backend["apis"].get(aid, {})) for aid in api_ids)):
+                related.add(owner)
         dependency_ui = {}
-        for dep_rid in self.tree.leaf_dependencies.get(rid, []):
+        for dep_rid in sorted(related):
             if dep_rid in self.framework["requirements"]:
                 for elem_id in self.framework["requirements"][dep_rid]:
                     if elem_id in self.framework["elements"]:
@@ -178,7 +191,8 @@ class UIFrameworkBuilder:
         return {
             "existing_pages": existing_pages,
             "relevant_pages": relevant_pages,
-            "dependency_ui": dependency_ui
+            "dependency_ui": dependency_ui,
+            "related_requirements": {owner: self.tree.design_source(owner) for owner in sorted(related)}
         }
 
     def _analyze_requirement(self, context, rid):
@@ -218,7 +232,7 @@ class UIFrameworkBuilder:
         """Validate LLM proposal structure."""
         if not isinstance(proposal, dict):
             raise ValueError("UI proposal must be an object")
-        fields = {"reuse_pages", "new_pages", "new_elements", "reuse_elements", "requirement_elements"}
+        fields = {"reuse_pages", "new_pages", "new_elements", "reuse_elements", "requirement_elements", "update_elements"}
         if unknown := proposal.keys() - fields:
             raise ValueError(f"Unknown UI proposal fields: {sorted(unknown)}")
         for key in fields:
@@ -227,6 +241,16 @@ class UIFrameworkBuilder:
         for key in ("reuse_pages", "reuse_elements", "requirement_elements"):
             if not all(isinstance(value, str) and value.strip() for value in proposal.get(key, [])):
                 raise ValueError(f"{key} must contain element or page IDs")
+
+        for update in proposal.get("update_elements", []):
+            if not isinstance(update, dict) or update.get("id") not in self.framework["elements"]:
+                raise ValueError("update_elements must reference existing element IDs")
+            if update.keys() - {"id", "prop", "component", "mode"}:
+                raise ValueError("Element updates may change only prop, component and mode")
+            for key in ("prop", "component"):
+                if key in update and not isinstance(update[key], dict):
+                    raise ValueError(f"{key} must be an object")
+            validate_ui_element({**self.framework["elements"][update["id"]], **update})
 
         # Validate new_pages structure
         for page in proposal.get("new_pages", []):
@@ -244,6 +268,9 @@ class UIFrameworkBuilder:
 
     def _merge_proposal(self, proposal, rid):
         """Merge LLM proposal into the framework."""
+
+        for update in proposal.get("update_elements", []):
+            self.framework["elements"][update["id"]].update(update)
 
         # 1. Add new pages
         for page in proposal.get("new_pages", []):

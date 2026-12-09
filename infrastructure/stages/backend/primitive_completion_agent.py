@@ -2,6 +2,9 @@
 
 import inspect
 import json
+from copy import deepcopy
+from dataclasses import replace
+from .primitive_links import CONTRACT_FIELDS, LINK_INSTRUCTION
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -117,8 +120,9 @@ class PrimitiveCompletionAgent(BaseAgent):
 
     def __init__(self, requirement_id: str, requirement: dict, schema: dict,
                  declared_primitives: list, images: list = None,
-                 model: TextModel = None, **options):
+                 model: TextModel = None, links=None, **options):
         super().__init__(model=model, **options)
+        self.links = links
         self.requirement_id = requirement_id
         self.requirement = requirement
         self.schema = schema
@@ -129,7 +133,7 @@ class PrimitiveCompletionAgent(BaseAgent):
         self.finished = False
 
     def build_system_prompt(self) -> str:
-        return PRIMITIVE_COMPLETION_PROMPT
+        return PRIMITIVE_COMPLETION_PROMPT + LINK_INSTRUCTION
 
     def build_user_prompt(self, task: dict) -> dict:
         """Build Completion Stage task prompt."""
@@ -183,10 +187,14 @@ class PrimitiveCompletionAgent(BaseAgent):
             prompt["authorization_matrix"] = matrix
             prompt["instructions"].append(AUTHORIZATION_INSTRUCTION)
 
+        if self.links:
+            prompt["related_design"] = self.links.context(self.requirement_id, self.declared_primitives)
         return prompt
 
     def propose_completion(self, task):
         """Apply independently usable completion records with the native handlers."""
+        if self.links and self.links.related(self.requirement_id, self.declared_primitives):
+            return
         if not 1 <= len(self.declared_primitives) <= 12:
             return
         prompt = self.build_user_prompt(task)
@@ -285,6 +293,18 @@ class PrimitiveCompletionAgent(BaseAgent):
                 else:
                     raise ValueError("Use kind=matrix, or supply a source-backed reason for kind=public or kind=session")
 
+            if self.links:
+                for row in self.links.matching(completed):
+                    previous = row["primitive"]
+                    conflicts = [key for key in CONTRACT_FIELDS if key in previous and key in completed
+                                 and previous[key] != completed[key]]
+                    if conflicts:
+                        return {"status": "error", "message": "Existing contract differs. Preserve it or use "
+                                "update_related_primitive with a source-backed reason before completing.",
+                                "requirement_id": row["requirement_id"], "primitive_id": previous["id"],
+                                "conflicting_fields": sorted(conflicts)}
+                self.links.publish(completed)
+
             for index, entry in enumerate(self.completed_primitives):
                 if entry["id"] == primitive_id:
                     self.completed_primitives[index] = completed
@@ -340,6 +360,22 @@ class PrimitiveCompletionAgent(BaseAgent):
             handler=finish_handler
         ))
 
+        if self.links:
+            related_tools = self.links.tools(self.requirement_id)
+            update_tool = related_tools[-1]
+            update_handler = update_tool.handler
+
+            def update_and_refresh(**arguments):
+                result = update_handler(**arguments)
+                for primitive in self.completed_primitives:
+                    matches = sorted(self.links.matching(primitive),
+                                     key=lambda row: row["requirement_id"] != self.requirement_id)
+                    if matches:
+                        primitive.update(deepcopy(matches[0]["primitive"]))
+                return result
+
+            related_tools[-1] = replace(update_tool, handler=update_and_refresh)
+            tools.extend(related_tools)
         return tools
 
     def get_completed_primitives(self) -> list:

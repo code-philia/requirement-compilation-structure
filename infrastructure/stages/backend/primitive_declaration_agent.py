@@ -1,6 +1,8 @@
 """Declaration Stage Agent: Declare primitives with signatures and obligations."""
 
 import json
+from copy import deepcopy
+from .primitive_links import LINK_INSTRUCTION
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
 
@@ -41,7 +43,7 @@ Each DB Access primitive must have:
 ## Rules
 
 1. **Obligation Conservation**:
-   - REQ.obligation = ∪ (API.obligation) for all APIs
+   - REQ.obligation must be covered by the APIs. Preserve source-backed effects required by other consumers of a reused API.
    - API.obligation = ∪ (DBAccess.obligation) for all callees
 
 2. **Naming**:
@@ -68,8 +70,9 @@ class PrimitiveDeclarationAgent(BaseAgent):
     """Agent for Declaration Stage: Declare primitives with signatures and obligations."""
 
     def __init__(self, requirement_id: str, requirement: dict, schema: dict,
-                 images: list = None, model: TextModel = None, **options):
+                 images: list = None, model: TextModel = None, links=None, **options):
         super().__init__(model=model, **options)
+        self.links = links
         self.requirement_id = requirement_id
         self.requirement = requirement
         self.schema = schema
@@ -81,16 +84,15 @@ class PrimitiveDeclarationAgent(BaseAgent):
         self.repairing = False
 
     def _declare(self, primitives, primitive):
-        if self.repairing:
-            for index, previous in enumerate(primitives):
-                if previous["id"] == primitive["id"]:
-                    primitives[index] = primitive
-                    return {"status": "updated", "primitive_id": primitive["id"]}
+        for index, previous in enumerate(primitives):
+            if previous["id"] == primitive["id"]:
+                primitives[index] = primitive
+                return {"status": "updated", "primitive_id": primitive["id"]}
         primitives.append(primitive)
         return {"status": "declared", "primitive_id": primitive["id"]}
 
     def build_system_prompt(self) -> str:
-        return PRIMITIVE_DECLARATION_PROMPT
+        return PRIMITIVE_DECLARATION_PROMPT + LINK_INSTRUCTION
 
     def build_user_prompt(self, task: dict) -> str:
         """Build Declaration Stage task prompt."""
@@ -155,6 +157,8 @@ class PrimitiveDeclarationAgent(BaseAgent):
             ]
         }
 
+        if self.links:
+            prompt["related_design"] = self.links.context(self.requirement_id, self.get_primitives())
         return json.dumps(prompt, ensure_ascii=False, indent=2)
 
     def build_tools(self) -> list[AgentTool]:
@@ -271,6 +275,31 @@ class PrimitiveDeclarationAgent(BaseAgent):
             handler=finish_handler
         ))
 
+        if self.links:
+            tools.extend(self.links.tools(self.requirement_id))
+
+            def reuse(requirement_id, primitive_id):
+                available = {p["id"]: p for p in self.links.design["requirements"].get(requirement_id, {}).get("primitives", [])}
+                if primitive_id not in available:
+                    raise ValueError("Unknown primitive to reuse")
+                pending, imported = [primitive_id], set()
+                while pending:
+                    pid = pending.pop()
+                    if pid in imported:
+                        continue
+                    if pid not in available:
+                        raise ValueError(f"Missing callee {pid} in source requirement")
+                    imported.add(pid)
+                    pending.extend(available[pid].get("callees", []))
+                for pid in sorted(imported):
+                    primitive = deepcopy(available[pid])
+                    collection = self.api_primitives if primitive["type"] == "api" else self.db_primitives
+                    self._declare(collection, primitive)
+                return {"status": "reused", "primitive_ids": sorted(imported)}
+
+            tools.append(AgentTool("reuse_backend_primitive", "Copy an existing primitive and its callees into this requirement without redesigning it.",
+                {"type": "object", "properties": {"requirement_id": {"type": "string"}, "primitive_id": {"type": "string"}},
+                 "required": ["requirement_id", "primitive_id"], "additionalProperties": False}, reuse))
         return tools
 
     def get_primitives(self) -> list:

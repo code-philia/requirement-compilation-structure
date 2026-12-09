@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 
+from infrastructure.stages.frontend.primitive_links import frontend_consumers, refresh_ui_flows
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -25,7 +26,8 @@ Use local variables for genuinely local state or UI-derived values, such as a ro
 computed from list order. A derived value based on persisted data still needs its source
 API binding. Report a missing API field as unresolved with the affected control or column.
 Omit elements whose accepted bindings already support this requirement. For a changed
-element, return its complete binding list including any bindings that still apply.
+element, return its complete binding list including bindings needed by related_consumers.
+Preserve their required fields and semantics when extending a shared element.
 
 Return a JSON object with only nonempty element records:
 {
@@ -105,6 +107,7 @@ class UIObligationPropagator:
             if arc_dir and idx % 10 == 0:
                 save_json(arc_dir / "ui_primitives_intermediate.json", self.ui_primitives)
 
+        refresh_ui_flows(self.ui_primitives, self.backend)
         self.ui_primitives["obligation_verification"] = self._verify_obligations()
         self.ui_primitives["analysis_issues"] = [
             {"requirement": rid, "type": "obligation_analysis_failed", "diagnostics": analysis["diagnostics"]}
@@ -128,7 +131,9 @@ class UIObligationPropagator:
         backend_apis = self._get_related_apis(rid)
         db_schema = self._get_relevant_schema(requirement, backend_apis)
         payload = {**self.tree.design_source(rid), "ui_elements": ui_elements,
-                   "backend_apis": backend_apis, "database_schema": db_schema}
+                   "backend_apis": backend_apis, "database_schema": db_schema,
+                   "related_consumers": frontend_consumers(self.tree, self.ui_primitives, {}, rid),
+                   "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
         feedback = {}
         for attempt in range(1, max_retries + 1):
             try:
@@ -288,12 +293,11 @@ class UIObligationPropagator:
 
     def _get_related_apis(self, rid):
         """Get related backend APIs."""
-        api_dict = {}
-        if rid in self.backend.get("requirements", {}):
-            for api_id in self.backend["requirements"][rid]:
-                if api_id in self.backend["apis"]:
-                    api_dict[api_id] = self.backend["apis"][api_id]
-        return api_dict
+        api_ids = set(self.backend.get("requirements", {}).get(rid, []))
+        for eid in self.ui_primitives["requirements"].get(rid, []):
+            element = self.ui_primitives["elements"].get(eid, {})
+            api_ids.update(mapping.split(".", 1)[0] for mapping in element.get("api_mapping", {}).values())
+        return {aid: self.backend["apis"][aid] for aid in sorted(api_ids) if aid in self.backend["apis"]}
 
     def _get_relevant_schema(self, requirement, backend_apis):
         """Get relevant database schema."""

@@ -84,8 +84,7 @@ def verify_requirement_obligation(
     extra_read = api_read_union - req_read
     extra_write = api_write_union - req_write
 
-    passed = (not missing_read and not missing_write and
-              not extra_read and not extra_write)
+    passed = not missing_read and not missing_write
 
     return {
         "passed": passed,
@@ -171,7 +170,7 @@ def format_verification_report(verification: Dict) -> str:
     req_check = verification["requirement_check"]
     if not req_check["passed"]:
         lines.append("## Requirement Obligation Check")
-        lines.append("Expected: REQ.obligation = ∪(API.obligation)\n")
+        lines.append("Expected: REQ.obligation is covered by API obligations\n")
 
         missing = req_check["missing_in_apis"]
         if missing["read"] or missing["write"]:
@@ -183,7 +182,7 @@ def format_verification_report(verification: Dict) -> str:
 
         extra = req_check["extra_in_apis"]
         if extra["read"] or extra["write"]:
-            lines.append("Extra in APIs (not in REQ, should remove or verify REQ):")
+            lines.append("Additional API effects (preserve effects justified by other consumers):")
             if extra["read"]:
                 lines.append(f"  Read: {', '.join(extra['read'])}")
             if extra["write"]:

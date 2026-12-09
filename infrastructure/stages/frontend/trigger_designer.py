@@ -2,6 +2,7 @@
 
 import json
 
+from infrastructure.stages.frontend.primitive_links import frontend_consumers
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
     is_id_list,
@@ -53,7 +54,9 @@ Only those fields set the destination. Omit guard, read or write when
 empty. List reused triggers in reuse_triggers only if they
 are not already referenced by a step. The compiler assigns trigger IDs from the trigger
 keys, collects requirement and step associations, and extracts API control-flow obligations.
-On retry return the complete corrected proposal. Existing triggers are read-only.
+On retry return the complete corrected proposal. Existing triggers may be updated by including
+their ID in triggers. Preserve their source/event and every related consumer's behavior.
+Use reuse_triggers for unchanged definitions. Changing one definition updates all its references.
 """
 
 
@@ -123,6 +126,12 @@ class TriggerDesigner:
                  for pid, page in self.ui_primitives.get("pages", {}).items()}
         required_apis = self.backend.get("requirements", {}).get(rid, [])
         backend_apis = {aid: self.backend["apis"][aid] for aid in required_apis if aid in self.backend["apis"]}
+        existing = self._get_existing_triggers(rid, ui_elements)
+        for trigger in existing.values():
+            for action in trigger.get("action", []):
+                aid = action.get("api")
+                if aid in self.backend["apis"]:
+                    backend_apis[aid] = self.backend["apis"][aid]
         api_contracts = {
             aid: {key: api[key] for key in ("signature", "request", "response", "precondition", "postcondition")
                   if key in api}
@@ -132,10 +141,16 @@ class TriggerDesigner:
                                  if key not in {"created_by", "db_mapping", "component"}}
                            for eid, element in ui_elements.items()}
         existing = self._get_existing_triggers(rid, ui_elements)
+        consumers = frontend_consumers(self.tree, self.ui_primitives, self.trigger_framework, rid)
+        for owner, ids in self.trigger_framework["requirements"].items():
+            if owner != rid and existing.keys() & set(ids):
+                consumers["requirements"][owner] = self.tree.design_source(owner)
         prompt = TRIGGER_DESIGN_PROMPT_BASE
         payload = {**self.tree.design_source(rid),
                    "ui_elements": element_context, "pages": pages, "backend_apis": api_contracts,
-                   "required_apis": required_apis, "existing_triggers": existing}
+                   "required_apis": required_apis, "existing_triggers": existing,
+                   "related_consumers": consumers,
+                   "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
         feedback = {}
         errors = []
         fallback = None
@@ -165,7 +180,7 @@ class TriggerDesigner:
                     fallback_errors = errors
             feedback = {"repair": {"attempt": attempt, "errors": errors,
                                     "instruction": "Return a complete proposal addressing these errors. "
-                                                   "Existing triggers can only be reused by ID."}}
+                                                   "Preserve existing trigger consumers when updating a definition by ID."}}
             if response is not None and len(json.dumps(response, ensure_ascii=False)) <= 24000:
                 feedback["repair"]["rejected_proposal"] = response
             if self.console:
@@ -246,16 +261,10 @@ class TriggerDesigner:
         triggers = dict(accepted["triggers"])
         new_ids = proposed.keys() - triggers.keys()
         for trigger_id, trigger in proposed.items():
-            if trigger_id in triggers:
-                old = triggers[trigger_id]
-                metadata = {"created_by", "control_flow_obligations"}
-                if trigger_id in existing and isinstance(trigger, dict) and (
-                    {key: value for key, value in trigger.items() if key not in metadata}
-                    == {key: value for key, value in old.items() if key not in metadata}
-                ):
-                    continue
-                errors.append(f"Trigger {trigger_id} already belongs to {old['created_by']}; "
-                              "reference the accepted trigger by ID or use a fresh ID")
+            old = triggers.get(trigger_id)
+            if old and (trigger_id not in existing or not isinstance(trigger, dict)
+                        or trigger.get("source") != old["source"] or trigger.get("event") != old["event"]):
+                errors.append(f"Trigger {trigger_id}: updates must preserve the existing source and event")
                 continue
             try:
                 validate_trigger(trigger, self.ui_primitives["elements"], backend_apis,
@@ -263,10 +272,10 @@ class TriggerDesigner:
             except ValueError as error:
                 errors.append(f"{trigger_id}: {error}")
                 continue
-            if trigger["source"] not in ui_elements:
+            if not old and trigger["source"] not in ui_elements:
                 errors.append(f"Trigger {trigger_id} source {trigger['source']} is outside requirement {rid}")
                 continue
-            triggers[trigger_id] = {**trigger, "created_by": rid,
+            triggers[trigger_id] = {**trigger, "created_by": old["created_by"] if old else rid,
                                     "control_flow_obligations": extract_control_flow_obligations(trigger)}
 
         linked = set(trigger_ids)

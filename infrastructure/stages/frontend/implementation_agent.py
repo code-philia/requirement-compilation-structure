@@ -5,8 +5,9 @@ Provides comprehensive error analysis, global search, and batch fix capabilities
 
 import subprocess
 from pathlib import Path
+from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
 from infrastructure.shared.agent import BaseAgent, AgentTool
-from infrastructure.shared.agent.context import implementation_sources
+from infrastructure.shared.agent.context import implementation_sources, related_files
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
@@ -60,6 +61,9 @@ the existing app shell, navigation and shared components.
 - End the turn by calling finish_implementation as soon as the current batch of edits is
   ready. Skip a final review, repeated reads, and self-initiated builds or test runs. The
   host builds the app and runs the supplied E2E checks after submission.
+- If implementation reveals an incorrect UI binding or trigger contract, use
+  update_frontend_primitive to record the correction and update its related call sites.
+  Preserve all related_consumers when editing shared components or API clients.
 - In a repair batch, address the host's reported failure and submit the edits immediately
   for the next check. For a shared name or export mismatch, update the affected call sites
   together. Use analyze_build_errors only if the host's build feedback lacks the diagnostic
@@ -76,7 +80,7 @@ class FrontendImplementationAgent(BaseAgent):
                  pages: dict, output_dir: Path, arc_dir: Path = None,
                  requirement: dict = None, *, max_turns: int = 50, scenario_steps=None,
                  api_contracts=None, api_implementations=None, design_warnings=None, image_records=None,
-                 acceptance_specs=None, **options):
+                 acceptance_specs=None, related_consumers=None, design_links=None, **options):
         """Initialize frontend implementation agent.
 
         Args:
@@ -91,6 +95,8 @@ class FrontendImplementationAgent(BaseAgent):
             **options: Additional options
         """
         super().__init__(**options)
+        self.related_consumers = related_consumers or {}
+        self.design_links = design_links
         self.requirement_id = requirement_id
         self.ui_elements = ui_elements
         self.triggers = triggers
@@ -181,6 +187,10 @@ class FrontendImplementationAgent(BaseAgent):
                 "are presentation only. Handle a forbidden response as a permission denial while preserving "
                 "the authenticated session."
             )
+        prompt["related_consumers"] = self.related_consumers
+        if self.design_links:
+            prompt["design_changes"] = [change for change in self.design_links.changes
+                                        if self.requirement_id in change["affected_requirements"]]
         if task:
             prompt["repair_feedback"] = task
         return prompt
@@ -210,7 +220,7 @@ class FrontendImplementationAgent(BaseAgent):
         brief = []
         for item in contracts:
             primitive = item["primitive"]
-            contract = {key: primitive[key] for key in ("signature", "request", "response", "authorization")
+            contract = {key: primitive[key] for key in ("signature", "request", "response", "authorization", "precondition", "postcondition")
                         if key in primitive}
             if len(contracts) > 1:
                 contract["requirement"] = item["requirement_id"]
@@ -244,6 +254,8 @@ class FrontendImplementationAgent(BaseAgent):
             stage='frontend_implementation',
             discovery=True
         )
+
+        self.file_tools.related_files.update(related_files(self.output_dir, self.related_consumers.get("requirements", {})))
 
         from infrastructure.shared.tools import create_file_tools_for_agent
         self.tool_adapter = create_file_tools_for_agent(self.file_tools)
@@ -373,7 +385,10 @@ class FrontendImplementationAgent(BaseAgent):
                 return {"status": "UNAVAILABLE", "api_id": api_id,
                         "implementation": implementation,
                         "message": "No completed API design matches this trigger. Do not infer a replacement route."}
-            status = "AMBIGUOUS" if any(item["primitive"] != contracts[0]["primitive"] for item in contracts) else "FOUND"
+            contract_fields = CONTRACT_FIELDS | {"signature"}
+            baseline = {key: contracts[0]["primitive"].get(key) for key in contract_fields}
+            variants = [{key: item["primitive"].get(key) for key in contract_fields} for item in contracts]
+            status = "AMBIGUOUS" if any(variant != baseline for variant in variants) else "FOUND"
             return {"status": status, "api_id": api_id, "contracts": contracts, "implementation": implementation}
 
         api_tool = AgentTool("inspect_api_contract",
@@ -383,6 +398,8 @@ class FrontendImplementationAgent(BaseAgent):
         dependency_tool = npm_dependency_tool(self.output_dir, "frontend",
                                               lambda: setattr(self, "dependencies_installed", True))
         tools = self.tool_adapter.get_agent_tools() + [api_tool, dependency_tool, finish_tool]
+        if self.design_links:
+            tools.extend(self.design_links.tools(self.requirement_id))
         if self.build_repair:
             tools.append(analyze_tool)
         return tools

@@ -9,6 +9,7 @@ import subprocess
 import traceback
 from pathlib import Path
 
+from infrastructure.stages.frontend.primitive_links import FrontendLinks, frontend_consumers
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.frontend.implementation_agent import FrontendImplementationAgent
 from infrastructure.stages.frontend.implementation_tests import FrontendImplementationWithTests
@@ -137,6 +138,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     if design_has_warnings:
         for issue in [
             *ui_primitives.get("analysis_issues", []),
+            *design.get("analysis_issues", []),
             *ui_primitives.get("obligation_verification", {}).get("issues", []),
             *trigger_primitives.get("validation", {}).get("errors", []),
             *design.get("trigger_verification", {}).get("issues", []),
@@ -237,8 +239,13 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
 
     backend_sources = BackendApiSources(output_dir)
     recheck_after_repair = set()
-    for idx, rid in enumerate(tree.leaves, 1):
-        previous = previous_requirements.get(rid, {})
+    links = FrontendLinks(tree, ui_primitives, trigger_primitives,
+                          {aid: variants[0]["primitive"] for aid, variants in api_contracts.items() if variants}, arc_dir)
+    order, visits, invalidated = list(tree.leaves), {}, set()
+    change_cursor = 0
+    for idx, rid in enumerate(order, 1):
+        visits[rid] = visits.get(rid, 0) + 1
+        previous = previous_requirements.get(rid, {}) if rid not in invalidated else {}
         if previous.get("status") in {"COMPLETE", "SKIPPED"}:
             report["requirements"][rid] = dict(previous)
             if previous["status"] == "COMPLETE":
@@ -325,6 +332,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 output_dir=output_dir,
                 arc_dir=arc_dir,
                 requirement=requirement,
+                related_consumers=frontend_consumers(tree, ui_primitives, trigger_primitives, rid),
+                design_links=links,
                 scenario_steps=scenario_steps,
                 api_contracts=contracts,
                 api_implementations={api_id: backend_sources.locate(api_id, variants)
@@ -545,12 +554,25 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         
         report["requirements"][rid] = entry
         
+        changes = links.changes[change_cursor:]
+        change_cursor += len(changes)
+        affected = {owner for change in changes for owner in change["affected_requirements"]}
+        invalidated.update(affected - {rid})
+        for owner in sorted(affected - {rid}):
+            if not visits.get(owner) or owner in order[idx:]:
+                continue
+            if visits[owner] < 2:
+                order.append(owner)
+            else:
+                report["requirements"][owner]["status"] = "DESIGN_UPDATE_PENDING"
+                report["requirements"][owner]["error"] = "Design changed after the bounded consumer repair pass"
+        entry["implementation_passes"] = visits[rid]
         # Save checkpoint
         save_json(arc_dir / 'frontend_implementation.json', report)
     
     recheck = [rid for rid in report["requirements"]
-               if rid in reused or (rid in recheck_after_repair and report["requirements"][rid]["status"] in
-                                    {"COMPLETE", "TESTS_FAILED", "TESTS_PREREQUISITE_FAILED", "TEST_EXECUTION_FAILED"})]
+               if (rid in reused or rid in recheck_after_repair) and report["requirements"][rid]["status"] in
+                                    {"COMPLETE", "TESTS_FAILED", "TESTS_PREREQUISITE_FAILED", "TEST_EXECUTION_FAILED"}]
     if recheck:
         build = verify_frontend_build(output_dir / "frontend", console)
         for rid in recheck:
@@ -585,6 +607,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         console.show("Frontend Implementation | Workspace build",
                      build.get("stderr") or build.get("error") or "Frontend and backend built successfully")
 
+    report["summary"]["completed"] = sum(item.get("status") == "COMPLETE" for item in report["requirements"].values())
+    report["summary"]["skipped"] = sum(item.get("status") == "SKIPPED" for item in report["requirements"].values())
+    report["summary"]["failed"] = report["summary"]["total"] - report["summary"]["completed"] - report["summary"]["skipped"]
     if report["summary"]["failed"] or workspace_build_failed:
         report["status"] = "COMPLETED_WITH_FAILURES"
     else:

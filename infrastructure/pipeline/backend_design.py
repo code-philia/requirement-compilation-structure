@@ -12,6 +12,8 @@ Result: API and DB Access primitives with complete data-flow and control-flow ob
 
 from pathlib import Path
 
+from infrastructure.stages.backend.primitive_links import PrimitiveLinks
+
 from infrastructure.stages.backend.context import load_context, requirement_context
 from infrastructure.shared.models.text import TextModel
 from infrastructure.utils.files import read_artifact, save_json
@@ -63,6 +65,8 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
         }
     }
 
+    links = PrimitiveLinks(report, tree, schema)
+
     # PHASE 1: Declare primitives for all requirements
     console.show('Backend Design | Stage 1 - Declaration',
                  'Declaring primitives with signatures and obligations')
@@ -90,7 +94,7 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
         # Stage 1 - Declaration: Declare primitives
         try:
             declaration_result = declare_primitives(
-                rid, req_context, schema, req_images, console
+                rid, req_context, schema, req_images, console, links=links
             )
 
             report['requirements'][rid] = declaration_result
@@ -119,11 +123,15 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
     console.show('Backend Design | Stage 2 - Completion',
                  'Completing primitives with Request/Response/Pre/Post conditions')
 
-    for idx, rid in enumerate(tree.leaves, 1):
+    completion_order = list(tree.leaves)
+    visits = {}
+    change_cursor = len(report.get("changes", []))
+    for idx, rid in enumerate(completion_order, 1):
+        visits[rid] = visits.get(rid, 0) + 1
         req_entry = report['requirements'].get(rid, {})
 
         # Skip if Stage 1 - Declaration didn't complete
-        if req_entry.get('status') != 'PRIMITIVES_DECLARED':
+        if req_entry.get('status') not in {'PRIMITIVES_DECLARED', 'COMPLETE'}:
             console.show(
                 f'Backend Design | Stage 2 - Completion | {rid} ({idx}/{len(tree.leaves)}) - SKIPPED',
                 'Stage 1 - Declaration not completed'
@@ -144,11 +152,15 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
             completion_result = complete_primitives(
                 rid, req_context, schema, req_images,
                 req_entry['primitives'],
-                console
+                console, links=links
             )
 
             # Merge Stage 2 - Completion results
-            req_entry.update(completion_result)
+            if req_entry.get('status') == 'COMPLETE' and completion_result.get('status') != 'COMPLETE':
+                report.setdefault('propagation_warnings', []).append({"requirement": rid,
+                    "error": completion_result.get('error', 'Consumer review incomplete; retained accepted design')})
+            else:
+                req_entry.update(completion_result)
 
             if completion_result['status'] == 'COMPLETE':
                 report['summary']['primitives_completed'] += 1
@@ -170,11 +182,35 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
             report['summary']['failed'] += 1
             console.show(f'Backend Design | Stage 2 - Completion | {rid} - ERROR', str(error))
 
+        changes = report.get("changes", [])[change_cursor:]
+        change_cursor += len(changes)
+        affected = {owner for change in changes for owner in change["affected_requirements"]}
+        for owner in sorted(affected - {rid}):
+            if not visits.get(owner) or owner in completion_order[idx:]:
+                continue
+            if visits[owner] < 2:
+                completion_order.append(owner)
+            else:
+                report.setdefault("propagation_warnings", []).append({"requirement": owner,
+                    "error": "Design changed after the bounded consumer review pass"})
         # Save checkpoint
         save_json(arc_dir / 'backend_design.json', report)
 
+    # Recompute checks after incremental edits to earlier declarations and contracts.
+    from infrastructure.stages.backend.primitive_obligation_verifier import verify_primitive_obligations
+    for rid, entry in report['requirements'].items():
+        if entry.get('status') == 'COMPLETE':
+            entry['obligation_verification'] = verify_primitive_obligations(
+                tree.db_obligations['requirements'].get(rid, {}), entry['primitives'])
+            if not entry['obligation_verification']['passed']:
+                report.setdefault('propagation_warnings', []).append({"requirement": rid,
+                    "error": "Incremental design has unresolved obligation differences",
+                    "verification": entry['obligation_verification']})
+    report['summary']['primitives_completed'] = sum(entry.get('status') == 'COMPLETE'
+                                                    for entry in report['requirements'].values())
+    report['summary']['failed'] = len(tree.leaves) - report['summary']['primitives_completed']
     # Finalize
-    report['status'] = 'COMPLETE' if report['summary']['failed'] == 0 else 'PARTIAL'
+    report['status'] = 'COMPLETE' if report['summary']['failed'] == 0 and not report.get('propagation_warnings') else 'PARTIAL'
     report['usable_artifacts'] = {'backend_primitives': report['summary']['primitives_completed'] > 0}
     save_json(arc_dir / 'backend_design.json', report)
 
@@ -191,7 +227,8 @@ def declare_primitives(
     requirement: dict,
     schema: dict,
     images: list,
-    console: DemoConsole
+    console: DemoConsole,
+    *, links=None,
 ) -> dict:
     """Stage 1 - Declaration: Declare primitives with signatures and obligations.
 
@@ -211,6 +248,7 @@ def declare_primitives(
         requirement=requirement,
         schema=schema,
         images=images,
+        links=links,
         model=TextModel(json_mode=False)
     )
 
@@ -281,7 +319,7 @@ The existing declarations are still active. Redeclare only the primitives that n
 changes, using their existing IDs to update them, or add an ID for a missing primitive.
 If a primitive is genuinely extraneous, include its ID in finish_declaration's
 remove_primitive_ids and update any affected caller/callee references.
-Keep REQ.obligation = ∪(API.obligation) and each API.obligation = ∪(DBAccess.obligation)
+Cover REQ.obligation with the APIs and keep each API.obligation = ∪(DBAccess.obligation)
 for its callees. Call finish_declaration to revalidate the combined declarations.
 """
         })
@@ -342,7 +380,8 @@ def complete_primitives(
     schema: dict,
     images: list,
     declared_primitives: list,
-    console: DemoConsole
+    console: DemoConsole,
+    *, links=None,
 ) -> dict:
     """Stage 2 - Completion: Complete primitives with Request/Response/Pre/Post conditions.
 
@@ -364,6 +403,7 @@ def complete_primitives(
         schema=schema,
         declared_primitives=declared_primitives,
         images=images,
+        links=links,
         model=TextModel(json_mode=False)
     )
 

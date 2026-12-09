@@ -6,8 +6,9 @@ from infrastructure.shared.agent.files import editable_application_path, source_
 from infrastructure.stages.backend.context import authorization_context, load_context
 from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
 from infrastructure.stages.backend.testing import BackendChecks
+from infrastructure.stages.backend.primitive_links import PrimitiveLinks
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
-from infrastructure.utils.files import read_source
+from infrastructure.utils.files import read_source, read_artifact
 
 
 def _matches(signature, request):
@@ -129,6 +130,9 @@ def repair_backend(output, arc_dir, rid, contracts, chain, feedback, *, max_turn
         checks = BackendChecks(output)
         tree, schema = load_context(arc_dir)
         source = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]]}
+        links = PrimitiveLinks(read_artifact(arc_dir, "backend_design.json"), tree, schema)
+        source["related_design"] = links.context(rid, apis)
+        source["related_implementation"] = BackendApiSources(output).context(links.related(rid, apis))
         if authorization := authorization_context(tree, rid):
             source["authorization_matrix"] = authorization
         agent = BackendImplementationAgent(rid, apis, schema, output, source_context=source,

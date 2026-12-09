@@ -7,6 +7,9 @@ data-flow obligations before any code generation.
 
 from pathlib import Path
 
+from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
+from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
+
 from infrastructure.stages.frontend.framework_builder import UIFrameworkBuilder
 from infrastructure.stages.frontend.obligation_propagator import UIObligationPropagator
 from infrastructure.shared.models.text import TextModel
@@ -55,13 +58,20 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                 for primitive in primitives:
                     prim_id = primitive.get("id")
                     if prim_id and primitive.get("type") == "api":
-                        backend["apis"][prim_id] = primitive
+                        previous = backend["apis"].get(prim_id)
+                        if previous and any(previous.get(key) != primitive.get(key) for key in CONTRACT_FIELDS):
+                            backend["diagnostics"].append({"type": "api_contract_conflict", "requirement": rid,
+                                "api_id": prim_id, "error": "Conflicting requirement-owned API contracts; inspect backend implementation."})
+                        backend["apis"].setdefault(prim_id, primitive)
                         api_ids.append(prim_id)
                 backend["requirements"][rid] = api_ids
 
         console.show("Frontend Design | Backend APIs loaded",
                     f"Loaded {len(backend['apis'])} API primitives from backend design")
 
+        sources = BackendApiSources(arc_dir.parent)
+        backend["implementations"] = {aid: sources.locate(aid, [{"primitive": primitive}])
+                                      for aid, primitive in backend["apis"].items()}
         tree = RequirementTree(requirements)
         console.show("Frontend Design | Inputs loaded",
                     f"Requirements: {len(tree.leaves)} leaves, "
@@ -100,7 +110,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         # Save Phase 2 output (final primitives)
         save_json(arc_dir / "ui_primitives.json", ui_primitives)
         obligation_verification = ui_primitives["obligation_verification"]
-        analysis_issues = ui_primitives["analysis_issues"]
+        analysis_issues = [*ui_primitives["analysis_issues"], *backend["diagnostics"]]
         console.show("Frontend Design | Phase 2 Complete" if not analysis_issues
                      else "Frontend Design | Phase 2 Warnings", f"Saved to: {arc_dir / 'ui_primitives.json'}")
         console.show("Frontend Design | Obligation Verification",
