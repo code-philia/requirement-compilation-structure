@@ -4,15 +4,13 @@ from pathlib import Path
 
 from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.stages.frontend.source_tests import SourceTests, SourceE2EChecks, prepare_source_e2e
-from infrastructure.stages.frontend.ui.testing import require_green
-from infrastructure.shared.agent.feedback import CheckFailure
 
 
 class FrontendImplementationWithTests:
-    def __init__(self, input_dir: Path, output_dir: Path, arc_dir: Path, requirements):
+    def __init__(self, input_dir: Path, output_dir: Path, arc_dir: Path, tree):
         self.output_dir = output_dir
         self.arc_dir = arc_dir
-        self.test_catalog = SourceTests(input_dir, output_dir, requirements)
+        self.test_catalog = SourceTests(input_dir, output_dir, tree.leaves, tree.leaf_dependencies)
         self.test_checks = None
 
     def prepare_tests(self):
@@ -44,20 +42,27 @@ class FrontendImplementationWithTests:
             raise RuntimeError("Prepare the E2E environment before running supplied specs")
 
         result = self.test_checks.tests(paths)
-        counts = {key: result.get(key, 0) for key in ("passed", "failed", "skipped", "flaky")}
+        cases = self.test_catalog.cases_for(result, paths)
+        counts = {key: sum(case["status"] == outcome for case in cases) for key, outcome in
+                  (("passed", "expected"), ("failed", "unexpected"), ("skipped", "skipped"), ("flaky", "flaky"))}
+        failed_dependencies = [case for case in result.get("cases", []) if case not in cases
+                               and case["status"] in {"unexpected", "skipped", "flaky"}]
         coverage = self.test_catalog.coverage(result, paths)
         missing = coverage["unexecuted_test_files"]
-        execution_failed = result.get("errors") or (result["returncode"] and not counts["failed"])
         details = result.get("failures", [])
-        if execution_failed:
+        if result.get("errors"):
             status = "EXECUTION_FAILED"
             details = [*result.get("errors", []), *details]
+        elif failed_dependencies and missing:
+            status = "PREREQUISITE_FAILED"
+            details = [*details, "Prerequisite cases did not pass: " +
+                       ", ".join(dict.fromkeys(case["file"] for case in failed_dependencies))]
+        elif (counts["failed"] or counts["flaky"]) and not missing:
+            status = "FAILED"
+        elif counts["passed"] and not missing and not counts["skipped"] and not result["returncode"] and not result.get("expected_failures"):
+            status = "PASSED"
         else:
-            try:
-                require_green(result)
-                status = "PASSED" if not missing else "EXECUTION_FAILED"
-            except CheckFailure:
-                status = "FAILED" if counts["failed"] and not missing else "EXECUTION_FAILED"
+            status = "EXECUTION_FAILED"
         if missing:
             details = [*details, "No cases ran in: " + ", ".join(missing)]
         return {

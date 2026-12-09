@@ -210,7 +210,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
 
     console.show('Frontend Implementation | Preparing tests', 'Setting up E2E test environment')
     try:
-        test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir, tree.leaves)
+        test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir, tree)
         report["test_preparation"] = test_manager.prepare_tests()
     except Exception as error:
         report.update(status="FAILED", error=f"E2E preparation failed: {error}")
@@ -437,7 +437,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         report["summary"]["completed"] += 1
                     else:
                         if entry["status"] != "BUILD_FAILED":
-                            entry["status"] = "TESTS_FAILED" if status == "FAILED" else "TEST_EXECUTION_FAILED"
+                            entry["status"] = {"FAILED": "TESTS_FAILED",
+                                               "PREREQUISITE_FAILED": "TESTS_PREREQUISITE_FAILED"}.get(
+                                                   status, "TEST_EXECUTION_FAILED")
                         report["summary"]["failed"] += 1
                     console.show(f'Frontend Implementation | {rid} - {entry["status"]}',
                                  f"E2E: {status}")
@@ -487,11 +489,16 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 except (ValueError, RuntimeError, OSError) as error:
                     result = {"status": "EXECUTION_FAILED", "details": [str(error)]}
                 entry["test_result"] = result
-                if result["status"] not in ("PASSED", "NO_TESTS"):
-                    entry["status"] = "TESTS_FAILED" if result["status"] == "FAILED" else "TEST_EXECUTION_FAILED"
-            if entry["status"] != "COMPLETE":
-                report["summary"]["completed"] -= 1
-                report["summary"]["failed"] += 1
+                if result["status"] in ("PASSED", "NO_TESTS"):
+                    entry["status"] = "COMPLETE"
+                else:
+                    entry["status"] = {"FAILED": "TESTS_FAILED", "PREREQUISITE_FAILED": "TESTS_PREREQUISITE_FAILED"}.get(
+                        result["status"], "TEST_EXECUTION_FAILED")
+            if rid in recheck_after_repair:
+                entry["rechecked_after_backend_repair"] = True
+            is_complete = entry["status"] == "COMPLETE"
+            report["summary"]["completed"] += int(is_complete) - int(was_complete)
+            report["summary"]["failed"] += int(was_complete) - int(is_complete)
 
     workspace_build_failed = False
     if design_has_warnings:

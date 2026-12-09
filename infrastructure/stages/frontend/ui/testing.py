@@ -39,7 +39,9 @@ def parse_playwright_result(result: dict, include_files: bool = False, output: P
             filename = spec.get("file", suite.get("file", ""))
             files[filename] = files.get(filename, 0) + len(spec.get("tests", []))
             for test in spec.get("tests", []):
-                cases.append({"title":" ".join((*titles,spec.get("title",""))),"file":filename,"status":test.get("status")})
+                cases.append({"title":" ".join((*titles,spec.get("title",""))),"file":filename,
+                              "status":test.get("status"),
+                              "ran":any(run.get("status") != "skipped" for run in test.get("results", []))})
                 if test.get('status')=='expected' and test.get('expectedStatus','passed')=='passed':
                     for annotation in test.get('annotations',[]):
                         if annotation.get('type')=='arc-navigation':

@@ -1,8 +1,9 @@
 """Frontend acceptance infrastructure: real application servers and isolated SQLite data.
 
 Compiler-owned Playwright, Vite, Node-runner, and fixture source strings are written
-by prepare_e2e(). Each browser run owns temporary database files; test cases reset
-their data. Business handlers and scenario assertions are generated separately."""
+by prepare_e2e(). Each browser run owns temporary database files. Supplied requirement
+suites preserve writes across their dependency chain. Business handlers and scenario
+assertions are generated separately."""
 
 import json
 
@@ -101,14 +102,16 @@ export const test = base.extend<{ database: Database.Database; applicationErrors
       throw new Error("E2E fixtures require the runner-owned temporary database");
     const connection = createDatabaseClient(path);
     try {
-      initializeDatabase(connection);
-      connection.pragma("foreign_keys = OFF");
-      connection.transaction(() => {
-        const tables = connection.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[];
-        for (const table of tables) connection.exec(`DELETE FROM "${table.name.replaceAll('"', '""')}"`);
-      })();
-      connection.pragma("foreign_keys = ON");
-      initializeDatabase(connection);
+      if (process.env.ARC_E2E_CHAIN !== "1") {
+        initializeDatabase(connection);
+        connection.pragma("foreign_keys = OFF");
+        connection.transaction(() => {
+          const tables = connection.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[];
+          for (const table of tables) connection.exec(`DELETE FROM "${table.name.replaceAll('"', '""')}"`);
+        })();
+        connection.pragma("foreign_keys = ON");
+        initializeDatabase(connection);
+      }
       await use(connection);
     } finally { connection.close(); }
   }, { auto: true }],
