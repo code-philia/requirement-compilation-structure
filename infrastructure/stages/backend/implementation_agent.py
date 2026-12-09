@@ -52,7 +52,8 @@ class BackendImplementationAgent(BaseAgent):
     compact_history = True
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
-                 output_dir: Path, *, max_turns: int = 40, check_types=None, source_context=None, **options):
+                 output_dir: Path, *, max_turns: int = 40, check_types=None,
+                 source_context=None, repair_files=None, **options):
         """Initialize implementation agent.
 
         Args:
@@ -69,6 +70,7 @@ class BackendImplementationAgent(BaseAgent):
         self.output_dir = output_dir
         self.max_turns = max_turns
         self.check_types = check_types
+        self.repair_files = repair_files
         self.source_context = source_context or {}
 
         self.implementation_complete = False
@@ -145,6 +147,7 @@ class BackendImplementationAgent(BaseAgent):
             files={"package.json", "package-lock.json"},
             requirements=[self.requirement_id],
             stage='backend_implementation',
+            writable=self.repair_files,
             discovery=True
         )
         self.file_tools = file_tools
@@ -178,6 +181,7 @@ class BackendImplementationAgent(BaseAgent):
                 )
 
             self.verification = verification
+            self.submission_summary = summary
             self.implementation_complete = True
             return {
                 "status": "complete",
@@ -214,7 +218,8 @@ class BackendImplementationAgent(BaseAgent):
 
         # Get all tools (file tools + finish tool)
         tools = self.tool_adapter.get_agent_tools()
-        tools.append(npm_dependency_tool(self.output_dir, "backend"))
+        if self.repair_files is None:
+            tools.append(npm_dependency_tool(self.output_dir, "backend"))
 
         def inspect_db_entity(entity: str):
             if entity not in self.schema["entities"]:
@@ -290,6 +295,8 @@ class BackendImplementationAgent(BaseAgent):
             "requirement_id": self.requirement_id,
             "primitives_implemented": len(self.primitives),
             "code_files": list(self.code_files.keys()),
+            "changed_files": sorted(self.file_tools.changed_paths),
+            "summary": self.submission_summary,
             "verification": self.verification,
         }
 

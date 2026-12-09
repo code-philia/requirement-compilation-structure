@@ -12,6 +12,9 @@ from pathlib import Path
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.frontend.implementation_agent import FrontendImplementationAgent
 from infrastructure.stages.frontend.implementation_tests import FrontendImplementationWithTests
+from infrastructure.stages.frontend.integration_repair import (
+    confirmed_backend_failure, inspect_chain, repair_backend, report_chain,
+)
 from infrastructure.stages.requirements.images import requirement_image_records
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.utils.files import read_artifact, save_json
@@ -29,6 +32,16 @@ def _has_submission(result: dict) -> bool:
     return result["status"] == "COMPLETE" or (
         result["status"] in {"INCOMPLETE", "EXHAUSTED"} and _has_changes(result)
     )
+
+
+def _build_feedback(result, iteration):
+    return {
+        "type": "build_error",
+        "iteration": iteration,
+        "error": result.get("error", "Build failed"),
+        "stderr": result.get("stderr", ""),
+        "instruction": "Fix the reported TypeScript, import or syntax errors and preserve the accepted behavior.",
+    }
 
 
 def verify_frontend_build(project_dir: Path, console: DemoConsole) -> dict:
@@ -207,6 +220,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     }
     previous_requirements = previous_requirements or {}
     reused = []
+    repair_turns = max(1, max_turns // 2)
 
     console.show('Frontend Implementation | Preparing tests', 'Setting up E2E test environment')
     try:
@@ -221,6 +235,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                  f"{report['test_preparation']['test_count']} bound E2E spec files")
 
     backend_sources = BackendApiSources(output_dir)
+    recheck_after_repair = set()
     for idx, rid in enumerate(tree.leaves, 1):
         previous = previous_requirements.get(rid, {})
         if previous.get("status") in {"COMPLETE", "SKIPPED"}:
@@ -276,8 +291,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                    if action.get("kind") == "api" and action.get("api")}
         api_ids.update(api_id for trigger in triggers.values()
                        for api_id in trigger.get("control_flow_obligations", []))
-        if warnings:
-            api_ids.update(apis_by_requirement.get(rid, set()))
+        api_ids.update(apis_by_requirement.get(rid, set()))
         scenario_steps = [{**tree.steps[sid], "triggers": trigger_primitives.get("steps", {}).get(sid, [])}
                           for sid in tree.own_steps[rid]]
         
@@ -365,21 +379,10 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                     f'Iteration {build_iteration}: Analyzing build errors')
 
                         # Prepare feedback for agent
-                        build_feedback = {
-                            "type": "build_error",
-                            "iteration": build_iteration,
-                            "error": build_result.get("error", "Build failed"),
-                            "stderr": build_result.get("stderr", ""),
-                            "instruction": (
-                                "The build failed with the errors shown above. "
-                                "Please analyze the errors and fix the issues. "
-                                "Focus on TypeScript errors, import issues, and syntax problems."
-                            )
-                        }
-
                         # Re-run agent with build feedback
                         try:
-                            fix_result = agent.run(build_feedback, console=console, max_turns=max_turns // 2)
+                            fix_result = agent.run(_build_feedback(build_result, build_iteration),
+                                                   console=console, max_turns=repair_turns)
                             if not _has_changes(fix_result):
                                 console.show(f'Frontend Implementation | {rid} - Fix attempt failed',
                                             fix_result.get("error", "No files changed; keeping the current build diagnostics"))
@@ -404,28 +407,97 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     test_result = test_manager.run_requirement_tests(rid)
                     entry["test_result"] = test_result
                     test_iteration = 0
+                    changed_paths = set(result.get("changed_paths", []))
+                    session_exhausted = False
+                    backend_blocked = False
+                    diagnosed_result = None
 
                     while test_result["status"] == "FAILED" and test_iteration < max_test_iterations:
                         test_iteration += 1
                         entry["test_iterations"] = test_iteration
                         console.show(f'Frontend Implementation | {rid} - Test iteration {test_iteration}',
                                      f"Failed: {test_result['failed']}/{test_result['total']}")
+                        chain = inspect_chain(output_dir, contracts, test_result, changed_paths)
+                        diagnosed_result = test_result
+                        entry["integration_diagnostics"] = report_chain(chain)
                         fix_result = agent.run({
                             "type": "test_failure",
                             "iteration": test_iteration,
                             "feedback": test_manager.get_test_feedback(test_result),
-                            "instruction": "Fix the implementation for the reported E2E failures.",
-                        }, console=console, max_turns=max_turns // 2)
+                            "integration_chain": chain,
+                            "instruction": "Trace the failing step through the UI, actual HTTP request, primitive "
+                                           "signature, backend implementation and response. Fix a defect in the frontend "
+                                           "when supported by the evidence. Use the observed HTTP responses to locate backend "
+                                           "failures and keep the frontend request aligned with the declared API.",
+                        }, console=console, max_turns=repair_turns)
+                        session_exhausted = fix_result["status"] == "EXHAUSTED"
+                        changed_paths.update(fix_result.get("changed_paths", []))
                         if not _has_changes(fix_result):
+                            backend_blocked = confirmed_backend_failure(chain)
                             console.show(f'Frontend Implementation | {rid} - No test fix applied',
                                          fix_result.get("error", "No files changed; keeping the current E2E result"))
                             break
                         entry["build"] = verify_frontend_build(output_dir / "frontend", console)
                         if entry["build"]["status"] == "FAILED":
-                            entry["status"] = "BUILD_FAILED"
-                            break
+                            console.show(f'Frontend Implementation | {rid} - Repairing build after test fix',
+                                         entry["build"].get("stderr") or entry["build"].get("error", "Build failed"))
+                            build_fix = agent.run(_build_feedback(entry["build"], test_iteration),
+                                                  console=console, max_turns=repair_turns)
+                            changed_paths.update(build_fix.get("changed_paths", []))
+                            if _has_changes(build_fix):
+                                entry["build"] = verify_frontend_build(output_dir / "frontend", console)
+                            if entry["build"]["status"] == "FAILED":
+                                entry["status"] = "BUILD_FAILED"
+                                break
                         test_result = test_manager.run_requirement_tests(rid)
                         entry["test_result"] = test_result
+                        if session_exhausted and test_result["status"] == "FAILED":
+                            chain = inspect_chain(output_dir, contracts, test_result, changed_paths)
+                            diagnosed_result = test_result
+                            entry["integration_diagnostics"] = report_chain(chain)
+                            if confirmed_backend_failure(chain):
+                                break
+
+                    if test_result["status"] in {"FAILED", "EXECUTION_FAILED"} and entry["status"] != "BUILD_FAILED":
+                        if diagnosed_result is not test_result:
+                            chain = inspect_chain(output_dir, contracts, test_result, changed_paths)
+                            entry["integration_diagnostics"] = report_chain(chain)
+                        reached_limit = test_iteration >= max_test_iterations or session_exhausted
+                        if test_result["status"] == "FAILED" and (reached_limit or backend_blocked):
+                            if session_exhausted:
+                                reason = "MODEL_TURN_LIMIT"
+                            elif reached_limit:
+                                reason = "E2E_ITERATION_LIMIT"
+                            else:
+                                reason = "CONFIRMED_BACKEND_FAILURE"
+                            entry["backend_handoff_reason"] = reason
+                            recovery = repair_backend(output_dir, arc_dir, rid, contracts, chain,
+                                                      test_manager.get_test_feedback(test_result),
+                                                      max_turns=repair_turns, console=console)
+                            recovery["initial_failure"] = {"failed": test_result["failed"],
+                                                           "chain": entry["integration_diagnostics"]}
+                            entry["backend_repair"] = recovery
+                            console.show(f'Frontend Implementation | {rid} - Backend repair',
+                                         f'{reason} → {recovery["status"]}'
+                                         + (f'\n{recovery["finding"]}' if recovery.get("finding") else ""))
+                            if recovery["status"] == "BACKEND_REPAIRED":
+                                backend_sources = BackendApiSources(output_dir)
+                                signatures = set(recovery["signatures"])
+                                shared = any(path.startswith("backend/src/auth") or path in {
+                                    "backend/src/app.ts", "backend/src/api/register.ts"}
+                                    for path in recovery["changed_files"])
+                                for earlier in report["requirements"]:
+                                    earlier_signatures = {contract["primitive"].get("signature")
+                                                          for api_id in apis_by_requirement.get(earlier, ())
+                                                          for contract in api_contracts[api_id]}
+                                    if shared or signatures & earlier_signatures:
+                                        recheck_after_repair.add(earlier)
+                                test_result = test_manager.run_requirement_tests(rid)
+                                entry["test_result"] = test_result
+                                recovery["e2e_status"] = test_result["status"]
+                                if test_result["status"] == "FAILED":
+                                    remaining = inspect_chain(output_dir, contracts, test_result, changed_paths)
+                                    entry["integration_diagnostics"] = report_chain(remaining)
 
                     entry["test_iterations"] = test_iteration
                     status = test_result["status"]
@@ -475,10 +547,14 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         # Save checkpoint
         save_json(arc_dir / 'frontend_implementation.json', report)
     
-    if reused:
+    recheck = [rid for rid in report["requirements"]
+               if rid in reused or (rid in recheck_after_repair and report["requirements"][rid]["status"] in
+                                    {"COMPLETE", "TESTS_FAILED", "TESTS_PREREQUISITE_FAILED", "TEST_EXECUTION_FAILED"})]
+    if recheck:
         build = verify_frontend_build(output_dir / "frontend", console)
-        for rid in reused:
+        for rid in recheck:
             entry = report["requirements"][rid]
+            was_complete = entry["status"] == "COMPLETE"
             entry["build"] = build
             if build["status"] == "FAILED":
                 entry["status"] = "BUILD_FAILED"

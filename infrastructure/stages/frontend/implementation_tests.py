@@ -69,6 +69,8 @@ class FrontendImplementationWithTests:
             "status": status, **counts, "total": sum(counts.values()), "details": details,
             "returncode": result["returncode"], "test_paths": paths,
             "stderr": result.get("stderr", "")[-1000:],
+            "failure_network": result.get("failure_network", []),
+            "failure_contexts": result.get("failure_contexts", []),
         }
 
     def prompt_specs(self, requirement_id: str) -> list[dict]:
@@ -90,4 +92,6 @@ class FrontendImplementationWithTests:
     def get_test_feedback(self, test_result: dict) -> str:
         """Format reporter failures for a frontend implementation repair."""
         headline = f"Tests failed: {test_result['failed']}/{test_result['total']}"
-        return "\n\n".join([headline, *(str(detail) for detail in test_result["details"][:5])])
+        snapshots = [f'Page snapshot ({item["path"]}):\n{item["content"][-2500:]}'
+                     for item in test_result.get("failure_contexts", [])[:2]]
+        return "\n\n".join([headline, *(str(detail) for detail in test_result["details"][:5]), *snapshots])

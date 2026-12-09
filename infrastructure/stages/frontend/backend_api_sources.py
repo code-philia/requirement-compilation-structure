@@ -114,16 +114,26 @@ class BackendApiSources:
 
     def locate(self, api_id, contracts):
         routes = list(self.registrations.get(api_id, []))
+        relative_routes = []
         for contract in contracts:
             pieces = contract["primitive"].get("signature", "").split(maxsplit=1)
             if len(pieces) == 2:
                 for excerpt in self.routes.get(_route_key(*pieces), []):
                     if excerpt not in routes:
                         routes.append(excerpt)
+                method, path = pieces
+                # Try the local router path as a source lookup. The mount may supply the prefix.
+                if path.startswith("/api/"):
+                    for excerpt in self.routes.get(_route_key(method, path.removeprefix("/api")), []):
+                        if excerpt not in relative_routes:
+                            relative_routes.append(excerpt)
         excerpts = []
-        for route in routes[:3]:
+        for route in (routes or relative_routes)[:3]:
             for excerpt in (route, *self._helpers(route)):
                 if excerpt not in excerpts:
                     excerpts.append(excerpt)
-        status = "NOT_LOCATED" if not routes else "LOCATED" if len(routes) == 1 else "MULTIPLE_MATCHES"
+        if routes:
+            status = "LOCATED" if len(routes) == 1 else "MULTIPLE_MATCHES"
+        else:
+            status = "SOURCE_CANDIDATE" if relative_routes else "NOT_LOCATED"
         return {"status": status, "excerpts": excerpts}

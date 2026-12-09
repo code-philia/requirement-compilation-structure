@@ -2,6 +2,7 @@
 
 from infrastructure.shared.agent.feedback import CheckFailure
 from infrastructure.stages.frontend.browser import CHROMIUM_RESOLVER, publish_chromium_resolver
+from infrastructure.stages.frontend.triggers.trace import failed_case_requests
 
 import json
 import os
@@ -30,6 +31,7 @@ def parse_playwright_result(result: dict, include_files: bool = False, output: P
     cases = []
     expected_failures = []
     contexts = []
+    network = []
     navigation = []
 
     def visit(suite, parents=()):
@@ -58,13 +60,17 @@ def parse_playwright_result(result: dict, include_files: bool = False, output: P
                     if run.get("status") not in {"passed", "skipped"}:
                         failures.append("\n".join(item.get("message", "") for item in run.get("errors", [])) + "\nTest file: " + filename)
                         for attachment in run.get("attachments",[]):
-                            if output is None or len(contexts)>=3 or not attachment.get("path"):continue
+                            if output is None or not attachment.get("path"):continue
                             path=Path(attachment["path"])
                             if not path.is_absolute():path=output/path
-                            if path.suffix.lower() not in {".md",".txt"} or path.is_symlink():continue
+                            if path.is_symlink():continue
                             resolved=path.resolve()
                             if not any(resolved.is_relative_to(root.resolve()) for root in (output/"frontend/test-results",output/"test-results")):continue
-                            if resolved.is_file():
+                            if path.name == "trace.zip" and len(network) < 4:
+                                requests = failed_case_requests(resolved)
+                                if requests:
+                                    network.append({"file": filename, "case": spec.get("title", ""), "requests": requests})
+                            elif path.suffix.lower() in {".md", ".txt"} and len(contexts) < 3 and resolved.is_file():
                                 with resolved.open(encoding="utf-8",errors="replace") as stream:content=stream.read(6000)
                                 contexts.append({"path":resolved.relative_to(output.resolve()).as_posix(),"content":content})
         for child in suite.get("suites", []):
@@ -85,6 +91,8 @@ def parse_playwright_result(result: dict, include_files: bool = False, output: P
         result["cases"] = cases
     if contexts:
         result["failure_contexts"] = contexts
+    if network:
+        result["failure_network"] = network
     if navigation:
         result['navigation'] = navigation
     result["output"] = json.dumps({key: value for key, value in result.items() if key != "output"}, ensure_ascii=False, indent=2)[-24000:]
