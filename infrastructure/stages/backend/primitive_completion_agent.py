@@ -1,8 +1,10 @@
 """Completion Stage Agent: Complete primitives with Request/Response/Precondition/Postcondition."""
 
+import inspect
 import json
 from infrastructure.shared.agent import BaseAgent, AgentTool
-from infrastructure.shared.models.text import TextModel
+from infrastructure.shared.models.streaming import IncompleteModelStreamError
+from infrastructure.shared.models.text import ModelRequestError, TextModel
 
 
 PRIMITIVE_COMPLETION_PROMPT = """
@@ -90,6 +92,25 @@ Use `complete_primitive` for each primitive.
 Call `finish_completion` when all primitives are completed.
 """
 
+COMPLETION_PROPOSAL = """Complete the declared backend primitives for the supplied requirement.
+Return {"completions":[{"primitive_id":"id from declaration","request_schema":{},
+"response_schema":{},"precondition":"condition before execution","postcondition":"successful outcome"}]}.
+Use JSON Schema for request/response, or input/output for DB-access primitives, using the
+same request_schema and response_schema keys. Capture the full wire contract and its
+source-backed constraints. Preconditions and postconditions must cover the required
+state, effects, errors and business rules that belong to the primitive. Preserve the
+declaration's signature, callees and read/write obligations. Emit only the new fields.
+Use one entry per supplied ID. Do not repeat the schema
+inventory, declaration, plan, or compiler validation in your output.
+"""
+
+AUTHORIZATION_INSTRUCTION = (
+    "For each API (not DB helpers), supply authorization. Use kind=matrix plus canonical resource "
+    "and action when the API accesses a protected resource. Domain-specific actions come from the "
+    "catalog, not just the HTTP verb. Use kind=public or kind=session only with a source-backed "
+    "reason, for example a login entry point or the current session query."
+)
+
 
 class PrimitiveCompletionAgent(BaseAgent):
     """Agent for Completion Stage: Complete primitives with details."""
@@ -110,7 +131,7 @@ class PrimitiveCompletionAgent(BaseAgent):
     def build_system_prompt(self) -> str:
         return PRIMITIVE_COMPLETION_PROMPT
 
-    def build_user_prompt(self, task: dict) -> str:
+    def build_user_prompt(self, task: dict) -> dict:
         """Build Completion Stage task prompt."""
         # Extract step details
         steps_detail = []
@@ -120,7 +141,8 @@ class PrimitiveCompletionAgent(BaseAgent):
                 "scenario": step.get("scenario", {}).get("name", ""),
                 "Given": step.get("Given", ""),
                 "When": step.get("When", ""),
-                "Then": step.get("Then", "")
+                "Then": step.get("Then", ""),
+                **({"references": step["references"]} if step.get("references") else {}),
             })
 
         # Build schema inventory
@@ -142,6 +164,7 @@ class PrimitiveCompletionAgent(BaseAgent):
             "requirement": {
                 "id": self.requirement_id,
                 "name": self.requirement.get("name", ""),
+                "description": self.requirement.get("source_description", self.requirement.get("description", "")),
                 "steps": steps_detail
             },
             "database_schema": schema_inventory,
@@ -158,14 +181,57 @@ class PrimitiveCompletionAgent(BaseAgent):
         }
         if matrix := self.requirement.get("authorization_matrix"):
             prompt["authorization_matrix"] = matrix
-            prompt["instructions"].append(
-                "For each API (not DB helpers), supply authorization. Use kind=matrix plus canonical resource "
-                "and action when the API accesses a protected resource. Domain-specific actions come from the "
-                "catalog, not just the HTTP verb. Use kind=public or kind=session only with a source-backed "
-                "reason, for example a login entry point or the current session query."
-            )
+            prompt["instructions"].append(AUTHORIZATION_INSTRUCTION)
 
-        return json.dumps(prompt, ensure_ascii=False, indent=2)
+        return prompt
+
+    def propose_completion(self, task):
+        """Apply independently usable completion records with the native handlers."""
+        if not 1 <= len(self.declared_primitives) <= 12:
+            return
+        prompt = self.build_user_prompt(task)
+        prompt.pop("instructions")
+        instructions = COMPLETION_PROPOSAL
+        if "authorization_matrix" in prompt:
+            instructions += "\n" + AUTHORIZATION_INSTRUCTION
+        try:
+            proposal = self.model.generate_json(instructions, prompt)
+        except ModelRequestError as error:
+            if not error.retryable:
+                raise
+            return
+        except (ValueError, IncompleteModelStreamError):
+            return
+        rows = proposal.get("completions") if isinstance(proposal, dict) else None
+        if not isinstance(rows, list):
+            return
+        complete = self.tools["complete_primitive"].handler
+        issues, accepted = [], set()
+        for row in rows:
+            try:
+                if not isinstance(row, dict):
+                    raise ValueError("Each completion must be an object")
+                inspect.signature(complete).bind(**row)
+                primitive_id = row["primitive_id"]
+                if not isinstance(primitive_id, str) or primitive_id in accepted:
+                    raise ValueError("Supply one completion per declared primitive ID")
+                result = complete(**row)
+                if result["status"] != "completed":
+                    raise ValueError(result["message"])
+                accepted.add(primitive_id)
+            except (TypeError, ValueError) as error:
+                issues.append({"primitive_id": row.get("primitive_id") if isinstance(row, dict) else None,
+                               "error": str(error)})
+        pending = sorted({primitive["id"] for primitive in self.declared_primitives}
+                         - {primitive["id"] for primitive in self.completed_primitives})
+        if not pending and not issues:
+            self.tools["finish_completion"].handler()
+        else:
+            self.messages.append({"role": "user", "content": json.dumps({
+                "accepted_completion_ids": [primitive["id"] for primitive in self.completed_primitives],
+                "remaining_ids": pending, "diagnostics": issues,
+                "instruction": "Keep accepted records. Use complete_primitive for pending records, then finish_completion.",
+            }, ensure_ascii=False)})
 
     def build_tools(self) -> list[AgentTool]:
         """Build tools for completing primitives."""
@@ -184,6 +250,10 @@ class PrimitiveCompletionAgent(BaseAgent):
             authorization: dict | None = None,
         ):
             """Complete a primitive with Request/Response and conditions."""
+            if not isinstance(request_schema, dict) or not isinstance(response_schema, dict):
+                raise ValueError("Supply JSON objects for request_schema and response_schema")
+            if not all(isinstance(condition, str) and condition.strip() for condition in (precondition, postcondition)):
+                raise ValueError("Supply nonempty precondition and postcondition strings")
             # Find the Declaration Stage primitive
             phase1_prim = next(
                 (p for p in self.declared_primitives if p["id"] == primitive_id),

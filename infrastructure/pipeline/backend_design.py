@@ -368,7 +368,9 @@ def complete_primitives(
     )
 
     try:
-        agent.start({"requirement_id": requirement_id})
+        task = {"requirement_id": requirement_id}
+        agent.start(task)
+        agent.propose_completion(task)
 
         for turn in range(30):
             if agent.finished:

@@ -58,6 +58,7 @@ def database_design(schema, requirement_ids):
 def requirement_context(tree, rid: str) -> dict:
     """Return one requirement with its own structured steps and their concatenated teaching/model context."""
     return {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
+        "source_description": tree.raw[rid].get("description", ""),
         "db_obligation": getattr(tree, "db_obligations", {}).get("requirements", {}).get(rid, {}),
         "step_db_obligations": {sid: getattr(tree, "db_obligations", {}).get("steps", {}).get(sid, {})
             for sid in tree.own_steps[rid]},
