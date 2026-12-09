@@ -184,7 +184,7 @@ class TextModel:
         attachments = payload.get("_images")
         if "_images" in payload:
             payload = {key: value for key, value in payload.items() if key != "_images"}
-        serialized = json.dumps(payload, ensure_ascii=False)
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         user_content = image_content(serialized, attachments) if attachments else serialized
         mode = getattr(self, "reasoning", "low")
         try:

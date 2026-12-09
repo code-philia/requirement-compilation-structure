@@ -74,7 +74,8 @@ class BaseAgent:
         attachments = []
         if isinstance(prompt, dict):
             attachments = prompt.get("_images", [])
-            prompt = json.dumps({key: value for key, value in prompt.items() if key != "_images"}, ensure_ascii=False)
+            prompt = json.dumps({key: value for key, value in prompt.items() if key != "_images"},
+                                ensure_ascii=False, separators=(",", ":"))
         self.messages = [{"role": "system", "content": self.build_system_prompt()},
             {"role": "user", "content": image_content(prompt, attachments) if attachments else prompt}]
         self.pending_images, self.sent_images = [], set()
