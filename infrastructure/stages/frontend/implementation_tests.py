@@ -16,14 +16,15 @@ class FrontendImplementationWithTests:
         self.test_checks = None
 
     def prepare_tests(self):
-        """Publish the bundle once, then install the runtime for bound specs."""
+        """Install the frontend workspace once, with test dependencies when needed."""
         self.test_catalog.publish(self.arc_dir)
         matched = [paths for paths in self.test_catalog.bindings.values() if paths]
         count = sum(map(len, matched))
         if count:
             self.test_catalog.merge_dependencies()
             prepare_source_e2e(self.output_dir)
-            install_dependencies(self.output_dir)
+        install_dependencies(self.output_dir)
+        if count:
             checks = SourceE2EChecks(self.output_dir, self.test_catalog)
             checks.install_browser()
             self.test_checks = checks

@@ -1,7 +1,9 @@
 """Install npm dependencies in the generated workspace."""
 
 from collections import deque
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,13 +16,57 @@ from infrastructure.utils.files import save_bytes, save_json
 PACKAGE_NAME = re.compile(r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*")
 REGISTRY_VERSION = re.compile(r"[a-zA-Z0-9^~<>=*|.+ -]+")
 DEPENDENCY_FIELDS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+_verified_installs = {}
 
 
-def install_dependencies(output_dir: Path) -> None:
-    """Run npm install in the generated workspace, stream its output, and fail on timeout or nonzero exit."""
+def _install_state(output_dir, command):
+    """Fingerprint the generated workspace's npm inputs and installed package inventory."""
+    try:
+        manifests = ("package.json", "backend/package.json", "frontend/package.json")
+        root = json.loads((output_dir / manifests[0]).read_bytes())
+        if root.get("workspaces") != ["backend", "frontend"]:
+            return None
+        lock = output_dir / "node_modules/.package-lock.json"
+        packages = json.loads(lock.read_bytes())["packages"]
+        if not packages or not (output_dir / "node_modules/.bin").is_dir():
+            return None
+        lockfiles = ("package-lock.json", "npm-shrinkwrap.json")
+        if not any((output_dir / name).is_file() for name in lockfiles):
+            return None
+        inputs = (*manifests, *lockfiles, ".npmrc", "node_modules/.package-lock.json")
+        state = tuple(hashlib.sha256((output_dir / name).read_bytes()).digest()
+                      if (output_dir / name).is_file() else None for name in inputs)
+        paths = [output_dir / name / "package.json" for name in packages if name]
+        # Recording package manifests also detects removed workspaces or modified
+        # packages after an unsuccessful install. Include the native SQLite binding.
+        sqlite = _installed_manifest(output_dir, "backend", "better-sqlite3")
+        if sqlite is not None:
+            binding = sqlite.parent / "build/Release/better_sqlite3.node"
+            if not binding.is_file():
+                return None
+            paths.append(binding)
+        installed = tuple((stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                          for stat in (path.stat() for path in paths))
+        npm_environment = tuple(sorted((key, value) for key, value in os.environ.items()
+                                       if key.lower().startswith(("npm_config_", "node_"))
+                                       or key in {"PATH", "NODE_ENV"}))
+        return tuple(command), state, installed, npm_environment
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def install_dependencies(output_dir: Path, *, force=False) -> None:
+    """Install from the workspace root, reusing an unchanged successful install in this process."""
+    output_dir = Path(output_dir).resolve()
     if not (output_dir / "package.json").is_file():
         raise ValueError("Run main.py --stage project_initialization before installing project dependencies")
     command = npm_command()
+    if not force and output_dir in _verified_installs:
+        before = _install_state(output_dir, command)
+        if before is not None and before == _verified_installs[output_dir]:
+            print(f"Reusing verified npm install in {output_dir}", flush=True)
+            return
+    _verified_installs.pop(output_dir, None)
     print(f"Installing dependencies in {output_dir}: npm install --include=dev --no-audit --no-fund", flush=True)
     tail = deque(maxlen=15)
     with start_process(
@@ -49,6 +95,9 @@ def install_dependencies(output_dir: Path) -> None:
             reader.join()
         if process.returncode:
             raise RuntimeError(f"npm install failed with exit code {process.returncode}\n{''.join(tail)[-3000:]}")
+    state = _install_state(output_dir, command)
+    if state is not None:
+        _verified_installs[output_dir] = state
 
 
 def _installed_manifest(output_dir, workspace, name):
@@ -102,7 +151,7 @@ def add_workspace_dependencies(output_dir: Path, workspace: str, packages: list[
     try:
         if added:
             save_json(manifest, package)
-        install_dependencies(output_dir)
+        install_dependencies(output_dir, force=True)
         installed = {name: _installed_manifest(output_dir, workspace, name) for name in requested}
         missing = [name for name, path in installed.items() if path is None]
         if missing:
