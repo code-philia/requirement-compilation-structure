@@ -171,7 +171,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                             'Running build'
                         )
 
-                        build_result = checks.build()
+                        build_result = cached.build()
 
                         if build_result['returncode'] == 0:
                             # Both typecheck and build passed
@@ -318,7 +318,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
 
     final_checks = {
         'typecheck': check_types(),
-        'build': checks.build()
+        'build': cached.build()
     }
 
     all_passed = all(check['returncode'] == 0 for check in final_checks.values())
@@ -393,7 +393,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
 
                 final_checks = {
                     'typecheck': check_types(),
-                    'build': checks.build()
+                    'build': cached.build()
                 }
 
                 all_passed = all(check['returncode'] == 0 for check in final_checks.values())

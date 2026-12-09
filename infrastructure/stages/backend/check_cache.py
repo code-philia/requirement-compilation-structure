@@ -14,13 +14,18 @@ class BackendCheckCache:
         self.results = {}
         self.stats = {'executed': 0, 'reused': 0}
 
-    def fingerprint(self):
+    def fingerprint(self, *, include_handoff=False):
         digest = hashlib.sha256()
         paths = set(source_paths(self.output, 'backend'))
         # Compiler-owned frontend handoff, never executable backend input. Publishing
         # accepted documentation must not invalidate identical cumulative checks.
-        paths.discard('backend/src/api/endpoints.json')
+        if not include_handoff:
+            paths.discard('backend/src/api/endpoints.json')
         paths.update({'package.json', 'package-lock.json', 'npm-shrinkwrap.json'})
+        if include_handoff:
+            paths.update({".npmrc", "node_modules/.package-lock.json",
+                          "node_modules/typescript/bin/tsc", "node_modules/typescript/lib/tsc.js",
+                          "node_modules/typescript/lib/_tsc.js"})
         for relative in sorted(paths):
             path = self.output / relative
             if path.is_file() and not path.is_symlink():
@@ -29,6 +34,29 @@ class BackendCheckCache:
                 digest.update(b'\0')
                 digest.update(hashlib.sha256(data).digest())
         return digest.hexdigest()
+
+    def build(self):
+        """Reuse the latest successful build only when its inputs and emitted files match."""
+        inputs = self.fingerprint(include_handoff=True)
+        dist = self.output / "backend/dist"
+
+        def emitted():
+            if not dist.is_dir():
+                return None
+            files = sorted(path for path in dist.rglob("*") if path.is_file())
+            return tuple((path, hashlib.sha256(path.read_bytes()).digest()) for path in files) or None
+
+        previous = self.results.get("build")
+        if previous is not None and inputs == previous[0] and emitted() == previous[1]:
+            self.stats["reused"] += 1
+            return {**previous[2], "reused_unchanged_sources": True}
+        self.results.pop("build", None)
+        self.stats["executed"] += 1
+        result = self.checks.build()
+        outputs = emitted() if result["returncode"] == 0 else None
+        if outputs and inputs == self.fingerprint(include_handoff=True):
+            self.results["build"] = (inputs, outputs, dict(result))
+        return result
 
     def database_fingerprint(self):
         """Only persistence/bootstrap inputs invalidate successful startup checks."""
