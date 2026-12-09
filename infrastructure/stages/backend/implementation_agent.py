@@ -26,6 +26,11 @@ reads and writes aligned with each primitive's obligations and wire its declared
 - For each API primitive, wire its actual HTTP entry point to the declared DB-access
   primitives. Implement preconditions before mutations and return the required results
   or errors. Preserve the transaction boundary when several writes must succeed together.
+- Register the complete method and URL from primitive.signature. For example, a primitive
+  with GET /api/items requires /api/items when passing the Express app to createProtectedApi.
+  The helper and app.use('/api', requireSession(...)) do not add a prefix to other routes.
+  When using an Express router mounted under a prefix, the mount and child path must
+  together produce the primitive's full public URL. Use Express syntax :id for parameters.
 - For each DB-access primitive, trace the query projection, predicates and mutations to
   its declared fields. Reuse the same helper for shared callees when their contracts match.
   Check scoped authorization before data access; preserve membership and ownership predicates
