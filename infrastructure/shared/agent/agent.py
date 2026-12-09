@@ -115,13 +115,18 @@ class BaseAgent:
         Successful operations are retained, so stages own any rollback semantics.
         """
         results = []
-        for call in message.tool_calls or []:
+        calls = message.tool_calls or []
+        failed_writes = []
+        for index, call in enumerate(calls):
             try:
                 if call.type != "function":
                     raise ValueError("Only native function tools are supported")
                 name = call.function.name
                 if name not in self.tools:
                     raise ValueError(f"Unknown tool: {name}")
+                if name == "finish_implementation" and (failed_writes or index != len(calls) - 1):
+                    raise ValueError("Keep successful edits. Resolve rejected writes and put finish_implementation last."
+                                     + (f" Rejected tools: {', '.join(failed_writes)}." if failed_writes else ""))
 
                 # Parse JSON arguments with enhanced error reporting
                 raw_args = call.function.arguments
@@ -145,6 +150,9 @@ class BaseAgent:
                 result = {"ok": True, "result": value}
             except Exception as error:
                 result = {"ok": False, "error": self.tool_error_feedback(call, error)}
+                name = getattr(getattr(call, "function", None), "name", None)
+                if name in {"edit_file", "write_sql", "install_dependencies"}:
+                    failed_writes.append(name)
             record = {"role": "tool", "tool_call_id": call.id,
                 "content": json.dumps(result, ensure_ascii=False, default=str)}
             self.messages.append(record)

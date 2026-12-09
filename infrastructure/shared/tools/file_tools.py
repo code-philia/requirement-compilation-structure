@@ -371,9 +371,14 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
     )
 
     # edit_file tool
-    def edit_file_handler(path: str, operation: str, new_content: str,
+    def edit_file_handler(path: str, new_content: str, operation: Optional[str] = None,
                          old_content: Optional[str] = None) -> Dict[str, Any]:
         """Create or edit a file."""
+        if operation is None:
+            # The two forms have the same existing guards as explicit operations.
+            # A create on an existing file still fails, and replacement still
+            # requires a unique, exact, suitably local old_content.
+            operation = "replace" if old_content else "create"
         call = {
             "tool": "edit_file",
             "path": path,
@@ -404,8 +409,8 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="operation",
                 type="string",
-                description="Operation type: 'create' (new file), 'replace' (replace text), 'append' (add to end), 'prepend' (add to beginning)",
-                required=True,
+                description="Omit for a new file or an exact replacement with old_content. Specify append or prepend for boundary insertion.",
+                required=False,
                 enum=["create", "replace", "append", "prepend"],
                 aliases=["op", "action"]
             ),
