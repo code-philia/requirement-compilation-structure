@@ -136,6 +136,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     design_warnings = {}
     if design_has_warnings:
         for issue in [
+            *ui_primitives.get("analysis_issues", []),
             *ui_primitives.get("obligation_verification", {}).get("issues", []),
             *trigger_primitives.get("validation", {}).get("errors", []),
             *design.get("trigger_verification", {}).get("issues", []),

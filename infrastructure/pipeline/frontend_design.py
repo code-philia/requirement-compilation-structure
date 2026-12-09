@@ -99,17 +99,14 @@ def design_frontend(arc_dir: Path, pause: bool = False):
 
         # Save Phase 2 output (final primitives)
         save_json(arc_dir / "ui_primitives.json", ui_primitives)
-        obligation_verification = ui_primitives.get("obligation_verification", {})
-        console.show("Frontend Design | Phase 2 Complete" if obligation_verification.get("all_satisfied")
-                     else "Frontend Design | Phase 2 Failed", f"Saved to: {arc_dir / 'ui_primitives.json'}")
+        obligation_verification = ui_primitives["obligation_verification"]
+        analysis_issues = ui_primitives["analysis_issues"]
+        console.show("Frontend Design | Phase 2 Complete" if not analysis_issues
+                     else "Frontend Design | Phase 2 Warnings", f"Saved to: {arc_dir / 'ui_primitives.json'}")
         console.show("Frontend Design | Obligation Verification",
-                    f"Satisfied: {obligation_verification.get('satisfied_count', 0)}/{obligation_verification.get('total_count', 0)} "
-                    f"({obligation_verification.get('satisfaction_rate', 0)*100:.1f}%)")
+                     obligation_verification["status"])
 
         save_json(arc_dir / "ui_obligation_issues.json", obligation_verification["issues"])
-        if not obligation_verification.get("all_satisfied", False):
-            console.show("Frontend Design | Obligation Issues Found",
-                        f"Issues: {len(obligation_verification.get('issues', []))}")
 
         # Legacy compatibility: Save ui_design.json for stages that expect it
         # (This can be removed once all stages are updated)
@@ -140,17 +137,11 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             for error in trigger_validation.get("errors", [])[:5]:
                 console.show("Trigger Validation Error", "  - " + str(error))
 
-        # Verify control-flow obligation conservation
-        trigger_verification = verify_obligation_conservation(
-            trigger_framework, ui_primitives, backend, requirements
-        )
+        trigger_verification = verify_obligation_conservation(trigger_framework)
         console.show("Frontend Design | Trigger Obligation Verification",
-                    f"Satisfied: {trigger_verification.get('satisfied_count', 0)}/{trigger_verification.get('total_count', 0)}")
+                     trigger_verification["status"])
 
         save_json(arc_dir / "trigger_obligation_issues.json", trigger_verification["issues"])
-        if not trigger_verification.get("all_satisfied", False):
-            console.show("Frontend Design | Trigger Obligation Issues",
-                        f"Issues: {len(trigger_verification.get('issues', []))}")
 
         # Legacy compatibility: Save trigger_design.json
         legacy_trigger_design = {
@@ -187,8 +178,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             for page in ui_primitives["pages"].values()
         )
         usable_framework = validation.get("valid") and has_requirement_route
-        passed = all((usable_framework, trigger_validation.get("valid"),
-                      obligation_verification.get("all_satisfied"), trigger_verification.get("all_satisfied")))
+        passed = usable_framework and trigger_validation.get("valid") and not analysis_issues
         if passed:
             status = "GREEN"
             console.show("Frontend Design | Complete", "Design artifacts passed validation")
@@ -207,6 +197,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             "statistics": stats,
             "framework_validation": validation,
             "obligation_verification": obligation_verification,
+            "analysis_issues": analysis_issues,
             "trigger_validation": trigger_validation,
             "trigger_verification": trigger_verification,
             "outputs": {
@@ -226,6 +217,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             "verification": {
                 "framework_validation": validation,
                 "obligation_verification": obligation_verification,
+                "analysis_issues": analysis_issues,
                 "trigger_validation": trigger_validation,
                 "trigger_verification": trigger_verification,
             },

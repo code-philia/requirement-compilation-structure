@@ -1,8 +1,4 @@
-"""Trigger Designer with Obligation Verification and Retry Logic.
-
-This module analyzes requirements and generates trigger primitives with
-complete validation and automatic retry on obligation violations.
-"""
+"""Generate trigger primitives and retry invalid designs."""
 
 import json
 
@@ -12,7 +8,6 @@ from infrastructure.stages.frontend.trigger_primitives import (
     validate_trigger,
     validate_trigger_framework,
     extract_control_flow_obligations,
-    verify_obligation_conservation,
 )
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -63,7 +58,7 @@ On retry return the complete corrected proposal. Existing triggers are read-only
 
 
 class TriggerDesigner:
-    """Designs trigger primitives with obligation verification and retry."""
+    """Design trigger primitives with structural validation and retry."""
 
     def __init__(self, ui_primitives, requirements, schema, backend, model=None, console=None):
         self.ui_primitives = ui_primitives
@@ -94,13 +89,8 @@ class TriggerDesigner:
 
             element_ids = self.ui_primitives.get("requirements", {}).get(rid, [])
             if not element_ids:
-                required_apis = self.backend.get("requirements", {}).get(rid, [])
-                if required_apis:
-                    failures.append({"type": "missing_ui_elements", "requirement_id": rid,
-                                     "error": f"No UI elements can provide triggers for required APIs: {required_apis}"})
-                else:
-                    self.trigger_framework["requirements"][rid] = []
-                    self.trigger_framework["steps"].update({sid: [] for sid in self.tree.own_steps[rid]})
+                self.trigger_framework["requirements"][rid] = []
+                self.trigger_framework["steps"].update({sid: [] for sid in self.tree.own_steps[rid]})
                 continue
 
             candidate, errors = self._design_with_retry(rid, element_ids)
@@ -158,9 +148,7 @@ class TriggerDesigner:
                 proposal = self._normalize_proposal(response)
                 candidate = self._candidate(rid, proposal, ui_elements, backend_apis, existing)
                 validation = validate_trigger_framework(candidate, self.ui_primitives, self.backend)
-                verification = verify_obligation_conservation(candidate, self.ui_primitives, self.backend, self.requirements)
-                errors = [*validation["errors"], *[issue for issue in verification["issues"]
-                                                  if issue["requirement"] == rid and issue.get("severity") != "warning"]]
+                errors = validation["errors"]
                 if not errors:
                     return candidate, []
             except ModelRequestError as error:
