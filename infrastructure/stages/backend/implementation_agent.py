@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
 from infrastructure.shared.agent.context import implementation_sources, related_files
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
@@ -58,7 +59,7 @@ class BackendImplementationAgent(BaseAgent):
     compact_history = True
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
-                 output_dir: Path, *, max_turns: int = 40, check_types=None,
+                 output_dir: Path, *, max_turns: int | None = None, check_types=None,
                  source_context=None, repair_files=None, design_links=None, defer_checks=False, **options):
         """Initialize implementation agent.
 
@@ -74,7 +75,7 @@ class BackendImplementationAgent(BaseAgent):
         self.primitives = primitives
         self.schema = schema
         self.output_dir = output_dir
-        self.max_turns = max_turns
+        self.max_turns = load_compiler_config().agent_max_turns if max_turns is None else max_turns
         self.check_types = check_types
         self.repair_files = repair_files
         self.source_context = source_context or {}
@@ -317,9 +318,10 @@ class BackendImplementationAgent(BaseAgent):
 
         return result
 
-    def run_loop(self, input: dict, *, max_turns: int = 20, tool_choice: str | dict = "auto",
+    def run_loop(self, input: dict, *, max_turns: int | None = None, tool_choice: str | dict = "auto",
                  resume: bool = False):
         """Execute implementation loop until finish_implementation is called."""
+        max_turns = self.max_turns if max_turns is None else max_turns
         if resume:
             if not self.messages:
                 raise RuntimeError("Start backend implementation before resuming it")

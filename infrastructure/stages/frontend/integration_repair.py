@@ -137,7 +137,7 @@ def repair_backend(output, arc_dir, rid, contracts, chain, feedback, *, max_turn
             source["authorization_matrix"] = authorization
         agent = BackendImplementationAgent(rid, apis, schema, output, source_context=source,
                                            check_types=lambda: checks.typecheck([]),
-                                           repair_files=files)
+                                           repair_files=files, max_turns=max_turns)
         result = agent.run({"type": "e2e_backend_repair", "failure": feedback, "chain": chain,
                             "instruction": "Find the broken link using frontend requests, backend registrations and "
                                            "the primitive contracts. Fix only a confirmed backend implementation defect. "

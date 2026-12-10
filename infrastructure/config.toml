@@ -1,0 +1,22 @@
+# Configuration for the plusplus requirement compiler.
+
+[implementation]
+# Frontend and backend use the same limits. Each requirement counts each gate
+# separately for an implementation pass. Initial validation consumes no repair
+# rounds. Set a repair budget to 0 to validate without automatic repairs.
+
+# TypeScript and build repairs, including failures introduced by another gate's repair.
+# Backend final build recovery uses the selected requirement's remaining build budget.
+build_repair_iterations = 10
+
+# Repairs for source-code obligation failures. The current TODO gates pass by default.
+obligation_repair_iterations = 10
+
+# Repairs after backend HTTP or frontend E2E failures. Confirmed defects in generated
+# backend tests consume an independent test-authoring counter with this same limit.
+test_repair_iterations = 10
+
+# Model/tool rounds per agent invocation for initial implementation, repairs, backend
+# test authoring and integration recovery. One model response can batch multiple tools.
+# This limit applies anew to each invocation, including when a conversation resumes.
+agent_max_turns = 40

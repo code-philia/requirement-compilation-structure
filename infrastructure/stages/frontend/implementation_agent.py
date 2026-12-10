@@ -3,9 +3,11 @@
 Provides comprehensive error analysis, global search, and batch fix capabilities.
 """
 
+import json
 import subprocess
 from pathlib import Path
 from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
+from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.agent.context import implementation_sources, related_files
 from infrastructure.shared.agent.files import editable_application_path
@@ -82,7 +84,7 @@ class FrontendImplementationAgent(BaseAgent):
 
     def __init__(self, requirement_id: str, ui_elements: dict, triggers: dict,
                  pages: dict, output_dir: Path, arc_dir: Path = None,
-                 requirement: dict = None, *, max_turns: int = 50, scenario_steps=None,
+                 requirement: dict = None, *, max_turns: int | None = None, scenario_steps=None,
                  api_contracts=None, api_implementations=None, design_warnings=None, image_records=None,
                  acceptance_specs=None, related_consumers=None, design_links=None, shared_layout=None, **options):
         """Initialize frontend implementation agent.
@@ -114,7 +116,7 @@ class FrontendImplementationAgent(BaseAgent):
         self.api_implementations = api_implementations or {}
         self.design_warnings = design_warnings or []
         self.acceptance_specs = acceptance_specs or []
-        self.max_turns = max_turns
+        self.max_turns = load_compiler_config().agent_max_turns if max_turns is None else max_turns
 
         self.frontend_dir = output_dir / "frontend"
         self.src_dir = self.frontend_dir / "src"
@@ -262,6 +264,8 @@ class FrontendImplementationAgent(BaseAgent):
     def build_tools(self) -> list:
         """Build tools including global analysis tools."""
         def can_write(path):
+            if path.startswith("frontend/tests/"):
+                return False
             if self.shared_layout and path.startswith(SHELL_COMPONENT.removesuffix(".tsx") + "."):
                 return self.shared_layout["editable"]
             return editable_application_path(self.output_dir, path)
@@ -442,8 +446,8 @@ class FrontendImplementationAgent(BaseAgent):
 
         return code_files
 
-    def run(self, task: dict, console=None, max_turns: int = None) -> dict:
-        """Run the implementation loop."""
+    def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False) -> dict:
+        """Run implementation or append validation feedback to its current session."""
         max_turns = self.max_turns if max_turns is None else max_turns
         self.implementation_complete = False
         self.code_files = {}
@@ -453,7 +457,16 @@ class FrontendImplementationAgent(BaseAgent):
         try:
             status = "EXHAUSTED"
             error_message = f"Reached maximum turns ({max_turns})"
-            self.start(task)
+            if resume:
+                if not self.messages:
+                    raise RuntimeError("Start frontend implementation before resuming it")
+                self.file_tools.changed_paths.clear()
+                self.messages.append({"role": "user", "content": (
+                    "Latest host validation failure. Continue the current implementation, preserve the supplied "
+                    "tests, and submit edits for validation.\n\n" + json.dumps(task, ensure_ascii=False)
+                )})
+            else:
+                self.start(task)
             for _ in range(max_turns):
                 message = self.step()
                 if not message.tool_calls:

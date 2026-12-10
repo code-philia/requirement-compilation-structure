@@ -6,6 +6,7 @@ import traceback
 from infrastructure.pipeline.project_initialization import project_initialization
 from infrastructure.pipeline.database_build import build_database
 from infrastructure.pipeline.backend_design import design_backend
+from infrastructure.config import load_compiler_config
 from infrastructure.pipeline.backend_implementation import implement_backend
 from infrastructure.pipeline.frontend_design import design_frontend
 from infrastructure.pipeline.frontend_implementation import implement_frontend
@@ -190,6 +191,7 @@ class Compiler:
             print(f"[DEBUG SESSION WARNING] Could not initialize debugging: {error}", flush=True)
             self.debug_session = None
         try:
+            compiler_config = None
             for name, function, _ in passes:
                 missing = self._missing_prerequisites(name)
                 if missing:
@@ -198,10 +200,14 @@ class Compiler:
                 if function is project_initialization:
                     result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause,
                                        predefined_login=self.predefined_login)
-                elif function in (design_backend, implement_backend, design_frontend):
+                elif function in (implement_backend, implement_frontend):
+                    if compiler_config is None:
+                        compiler_config = load_compiler_config()
+                    arguments = (self.input_dir, self.arc_dir) if function is implement_frontend else (self.arc_dir,)
+                    result = self._run(name, function, *arguments, pause=self.pause,
+                                       compiler_config=compiler_config)
+                elif function in (design_backend, design_frontend):
                     result = self._run(name, function, self.arc_dir, pause=self.pause)
-                elif function is implement_frontend:
-                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 else:
                     result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 if function is not implement_frontend or not isinstance(result, dict):
@@ -211,7 +217,7 @@ class Compiler:
                     show_panel('Incremental recovery | ' + name,
                         'Retry unresolved requirements once against the current application.')
                     self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause,
-                              previous_requirements=result['requirements'])
+                              previous_requirements=result['requirements'], compiler_config=compiler_config)
             self.current_stage = None
             incomplete = [name for name, result in self.report["stages"].items()
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED"}]

@@ -14,6 +14,7 @@ from infrastructure.stages.backend.obligation_verifier import verify_all_obligat
 from infrastructure.stages.backend.check_cache import BackendCheckCache
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.agent.feedback import CheckFailure
+from infrastructure.config import CompilerConfig, load_compiler_config
 from infrastructure.shared.project.authentication import LOCAL_CREDENTIALS
 from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.stages.requirements.data import source_data_records
@@ -42,10 +43,12 @@ def _test_accounts(output, raw):
     return {"bootstrap": bootstrap, "source": source}
 
 
-def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iterations=10, *,
+def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterations=None, *,
                       batch_size=1, max_test_generation_attempts=3, max_obligation_fix_iterations=None,
-                      max_test_fix_iterations=None):
+                      max_test_fix_iterations=None, compiler_config: CompilerConfig | None = None):
     """Generate the HTTP suite before implementation and apply a separate repair budget per gate."""
+    settings = compiler_config or load_compiler_config()
+    max_turns = settings.agent_max_turns if max_turns is None else max_turns
     output = arc_dir.parent.resolve()
     console = DemoConsole(pause)
 
@@ -85,11 +88,14 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             context["authorization_matrix"] = authorization_context(tree, rid)
         return context
 
-    budgets = {
-        "build": max_fix_iterations,
-        "obligation": max_fix_iterations if max_obligation_fix_iterations is None else max_obligation_fix_iterations,
-        "test": max_fix_iterations if max_test_fix_iterations is None else max_test_fix_iterations,
-    }
+    budgets = settings.repair_budgets()
+    # Preserve overrides for callers invoking this stage directly.
+    if max_fix_iterations is not None:
+        budgets = dict.fromkeys(budgets, max_fix_iterations)
+    if max_obligation_fix_iterations is not None:
+        budgets["obligation"] = max_obligation_fix_iterations
+    if max_test_fix_iterations is not None:
+        budgets["test"] = max_test_fix_iterations
     budgets["test_authoring"] = budgets["test"]
     accounts = _test_accounts(output, read_artifact(arc_dir, "requirements.json"))
     test_agents = {}
@@ -177,6 +183,8 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
     report = {
         'version': 'v2_http_verified_implementation',
         'stage': STAGE,
+        'repair_budgets': budgets,
+        'agent_max_turns': max_turns,
         'status': 'IMPLEMENTING',
         'requirements': {},
         'order': list(order),
@@ -280,7 +288,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                             suite = {"http_tests": entry["test_generation"]["files"]}
                             continue
                         result = agent.run({**suite, **feedback, "iteration": entry["repair_iterations"][layer]},
-                                           console=console, max_turns=max(1, max_turns // 2), resume=True)
+                                           console=console, max_turns=max_turns, resume=True)
                         entry["changed_files"] = sorted(set(entry.get("changed_files", []))
                                                         | set(result.get("changed_files", [])))
                         if result["status"] == "COMPLETE":
@@ -328,14 +336,16 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                          if report["requirements"].get(rid, {}).get("changed_files")), accepted[-1])
         entry = report["requirements"][last_rid]
         primitives = get_requirement_primitives(design, last_rid)
-        agent = make_agent(last_rid, primitives, max_turns=20, correct_contracts=False)
-        for attempt in range(1, 4):
+        repairs = entry.setdefault("repair_iterations", dict.fromkeys(budgets, 0))
+        agent = make_agent(last_rid, primitives, max_turns=max_turns, correct_contracts=False)
+        for attempt in range(1, budgets["build"] - repairs["build"] + 1):
+            repairs["build"] += 1
             report["final_fix_attempts"] = attempt
             try:
                 agent.run({"type": "final_build_error", "iteration": attempt,
                            "failed_checks": {name: check["output"] for name, check in report["final_checks"].items()
                                              if not check["passed"]},
-                           "http_tests": entry["test_generation"]["files"]}, console=console, max_turns=20)
+                           "http_tests": entry["test_generation"]["files"]}, console=console, max_turns=max_turns)
                 all_passed = final_build()
             except Exception as error:
                 report["final_fix_error"] = str(error)
