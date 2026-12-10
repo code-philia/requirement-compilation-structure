@@ -57,7 +57,6 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                  'Loading backend design and schema')
     tree, schema = load_context(arc_dir)
     design = load_backend_design(arc_dir)
-    links = PrimitiveLinks(design, tree, schema)
     authorization = tree.backend_evidence.get("authorization")
     if authorization and any(not (output / path).is_file() for path in MATRIX_FILES):
         publish_authorization_matrix(output, authorization)
@@ -75,14 +74,13 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     def check_types():
         return cached.run('typecheck', [])
 
-    def source_context(rid):
+    def source_context(rid, links, sources):
         review = tree.database_designs.get(rid, {})
         context = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
                 **{key: review[key] for key in ("obligation", "authorization", "workflow", "business_prerequisites")
                    if key in review}}
         related = links.related(rid)
-        context["related_design"] = links.context(rid)
-        sources = BackendApiSources(output)
+        context["related_design"] = links.context(rid, related=related)
         context["related_implementation"] = sources.context(related)
         if authorization:
             context["authorization_matrix"] = authorization_context(tree, rid)
@@ -173,9 +171,11 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         return None
 
     def make_agent(rid, primitives, *, max_turns, correct_contracts=True):
+        sources = BackendApiSources(output)
+        links = PrimitiveLinks(design, tree, schema, source_lookup=sources.locate_primitive)
         return BackendImplementationAgent(
-            requirement_id=rid, check_types=check_types, design_links=links if correct_contracts else None,
-            source_context=source_context(rid), primitives=primitives, schema=schema, output_dir=output,
+            requirement_id=rid, check_types=check_types, design_links=links, correct_contracts=correct_contracts,
+            source_context=source_context(rid, links, sources), primitives=primitives, schema=schema, output_dir=output,
             max_turns=max_turns, model=TextModel(json_mode=False), defer_checks=True,
         )
 

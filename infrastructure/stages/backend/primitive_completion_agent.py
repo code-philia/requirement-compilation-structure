@@ -90,7 +90,15 @@ For each primitive from Declaration Stage, add:
 
 ## Tools
 
-Use `complete_primitive` for each primitive.
+For a new contract, call `complete_primitive` with top-level arguments like
+{"primitive_id":"db-example","request_schema":{},"response_schema":{},
+ "precondition":"Input is valid.","postcondition":"Returns the matching record."}.
+Each schema must be closed before the next top-level argument. If a schema is complex,
+send `primitive_id` and one contract field at a time. The tool saves a draft and returns
+the missing fields until the contract is complete. Keep tool arguments as a JSON object.
+For an unchanged existing contract, call `reuse_primitive_contract` with the local declaration
+ID. It copies the stored fields exactly. For an intentional change, update the existing
+contract with source evidence using `update_related_primitive`.
 
 Call `finish_completion` when all primitives are completed.
 """
@@ -123,6 +131,7 @@ class PrimitiveCompletionAgent(BaseAgent):
                  model: TextModel = None, links=None, **options):
         super().__init__(model=model, **options)
         self.links = links
+        self.primitive_references = links.references(requirement_id) if links else []
         self.requirement_id = requirement_id
         self.requirement = requirement
         self.schema = schema
@@ -134,6 +143,17 @@ class PrimitiveCompletionAgent(BaseAgent):
 
     def build_system_prompt(self) -> str:
         return PRIMITIVE_COMPLETION_PROMPT + LINK_INSTRUCTION
+
+    def tool_error_feedback(self, call, error):
+        result = super().tool_error_feedback(call, error)
+        if call.function.name == "complete_primitive" and isinstance(error, (json.JSONDecodeError, TypeError)):
+            result["instruction"] = (
+                'Retry as a native object with primitive_id and one top-level contract field at a time. '
+                'For example, {"primitive_id":"the declared ID","response_schema":{}}. '
+                'Close the schema object and then the arguments object. Put precondition and postcondition '
+                'in separate calls if needed. Use the schema for this operation and preserve earlier successful calls.'
+            )
+        return result
 
     def build_user_prompt(self, task: dict) -> dict:
         """Build Completion Stage task prompt."""
@@ -193,7 +213,8 @@ class PrimitiveCompletionAgent(BaseAgent):
 
     def propose_completion(self, task):
         """Apply independently usable completion records with the native handlers."""
-        if self.links and self.links.related(self.requirement_id, self.declared_primitives):
+        if self.links:
+            # The completion pass can see declarations from requirements designed later.
             return
         if not 1 <= len(self.declared_primitives) <= 12:
             return
@@ -248,21 +269,18 @@ class PrimitiveCompletionAgent(BaseAgent):
         matrix = self.requirement.get("authorization_matrix", {})
         resources = {entry["id"] for entry in matrix.get("resources", [])}
         actions = {entry["id"] for entry in matrix.get("actions", [])}
+        drafts = {}
 
         # complete_primitive
         def complete_handler(
             primitive_id: str,
-            request_schema: dict,
-            response_schema: dict,
-            precondition: str,
-            postcondition: str,
+            request_schema: dict | None = None,
+            response_schema: dict | None = None,
+            precondition: str | None = None,
+            postcondition: str | None = None,
             authorization: dict | None = None,
         ):
             """Complete a primitive with Request/Response and conditions."""
-            if not isinstance(request_schema, dict) or not isinstance(response_schema, dict):
-                raise ValueError("Supply JSON objects for request_schema and response_schema")
-            if not all(isinstance(condition, str) and condition.strip() for condition in (precondition, postcondition)):
-                raise ValueError("Supply nonempty precondition and postcondition strings")
             # Find the Declaration Stage primitive
             phase1_prim = next(
                 (p for p in self.declared_primitives if p["id"] == primitive_id),
@@ -272,17 +290,37 @@ class PrimitiveCompletionAgent(BaseAgent):
             if not phase1_prim:
                 return {"status": "error", "message": f"Primitive {primitive_id} not found in Declaration Stage"}
 
+            required = ["request_schema", "response_schema", "precondition", "postcondition"]
+            if matrix and phase1_prim["type"] == "api":
+                required.append("authorization")
+            submitted = {"request_schema": request_schema, "response_schema": response_schema,
+                         "precondition": precondition, "postcondition": postcondition, "authorization": authorization}
+            submitted = {key: value for key, value in submitted.items() if value is not None}
+            if not submitted:
+                raise ValueError("Include at least one top-level contract field in addition to primitive_id.")
+            for key, value in submitted.items():
+                if key in {"precondition", "postcondition"}:
+                    if not isinstance(value, str) or not value.strip():
+                        raise ValueError(f"Supply a nonempty string for {key}.")
+                elif not isinstance(value, dict):
+                    raise ValueError(f"Supply a JSON object for {key}.")
+                elif key.endswith("_schema") and {"precondition", "postcondition"} & value.keys():
+                    raise ValueError(f"Close {key} before supplying precondition or postcondition as tool arguments.")
+            draft = {**drafts.get(primitive_id, {}), **submitted}
+            if missing := [key for key in required if key not in draft]:
+                drafts[primitive_id] = draft
+                return {"status": "draft", "primitive_id": primitive_id, "missing_fields": missing}
+
             # Create completed primitive
             completed = {
                 **phase1_prim,
-                "request" if phase1_prim["type"] == "api" else "input": request_schema,
-                "response" if phase1_prim["type"] == "api" else "output": response_schema,
-                "precondition": precondition,
-                "postcondition": postcondition
+                "request" if phase1_prim["type"] == "api" else "input": draft["request_schema"],
+                "response" if phase1_prim["type"] == "api" else "output": draft["response_schema"],
+                "precondition": draft["precondition"],
+                "postcondition": draft["postcondition"],
             }
             if matrix and phase1_prim["type"] == "api":
-                if not isinstance(authorization, dict):
-                    raise ValueError("Supply authorization for this API")
+                authorization = draft["authorization"]
                 kind = authorization.get("kind")
                 if kind == "matrix":
                     resource, action = authorization.get("resource"), authorization.get("action")
@@ -301,7 +339,8 @@ class PrimitiveCompletionAgent(BaseAgent):
                                  and previous[key] != completed[key]]
                     if conflicts:
                         return {"status": "error", "message": "Existing contract differs. Preserve it or use "
-                                "update_related_primitive with a source-backed reason before completing.",
+                                "update_related_primitive with a source-backed reason before completing. "
+                                "For unchanged behavior call reuse_primitive_contract with the local primitive ID.",
                                 "requirement_id": row["requirement_id"], "primitive_id": previous["id"],
                                 "conflicting_fields": sorted(conflicts)}
                 self.links.publish(completed)
@@ -312,11 +351,13 @@ class PrimitiveCompletionAgent(BaseAgent):
                     break
             else:
                 self.completed_primitives.append(completed)
+            drafts.pop(primitive_id, None)
             return {"status": "completed", "primitive_id": primitive_id}
 
         tools.append(AgentTool(
             name="complete_primitive",
-            description="Complete a primitive with Request/Response schemas and Pre/Post conditions",
+            description="Submit one or more top-level contract fields for a local declaration. Returns draft and "
+                        "missing_fields until all required fields are present, then returns completed on success.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -331,16 +372,42 @@ class PrimitiveCompletionAgent(BaseAgent):
                                                          "reason": {"type": "string"}},
                                           "required": ["kind"], "additionalProperties": False}} if matrix else {})
                 },
-                "required": ["primitive_id", "request_schema", "response_schema", "precondition", "postcondition"],
+                "required": ["primitive_id"],
                 "additionalProperties": False
             },
             handler=complete_handler
         ))
 
+        if self.links:
+            def reuse_contract(primitive_id):
+                declaration = next((p for p in self.declared_primitives if p["id"] == primitive_id), None)
+                if declaration is None:
+                    raise ValueError(f"Use a local declaration ID. Unknown primitive {primitive_id!r}.")
+                is_api = declaration["type"] == "api"
+                request_key, response_key = ("request", "response") if is_api else ("input", "output")
+                fields = {request_key, response_key, "precondition", "postcondition"}
+                if matrix and is_api:
+                    fields.add("authorization")
+                for row in self.links.matching(declaration):
+                    primitive = row["primitive"]
+                    if fields <= primitive.keys():
+                        return complete_handler(primitive_id, deepcopy(primitive[request_key]),
+                                                deepcopy(primitive[response_key]), primitive["precondition"],
+                                                primitive["postcondition"], deepcopy(primitive.get("authorization")))
+                raise ValueError(f"No complete stored contract for {primitive_id!r}. Use complete_primitive.")
+
+            tools.append(AgentTool(
+                "reuse_primitive_contract", "Copy the complete stored contract for a local declaration with the same "
+                "primitive identity. Returns completed if it passes validation.",
+                {"type": "object", "properties": {"primitive_id": {"type": "string", "description": "Local declaration ID."}},
+                 "required": ["primitive_id"], "additionalProperties": False}, reuse_contract,
+            ))
+
         # finish_completion
         def finish_handler():
             """Signal Completion Stage completion."""
             missing = {p["id"] for p in self.declared_primitives} - {p["id"] for p in self.completed_primitives}
+            missing.update(drafts)
             if missing:
                 raise ValueError(f"Complete these primitives before finishing: {', '.join(sorted(missing))}")
             self.finished = True
@@ -362,7 +429,7 @@ class PrimitiveCompletionAgent(BaseAgent):
         ))
 
         if self.links:
-            related_tools = self.links.tools(self.requirement_id)
+            related_tools = self.links.tools(self.requirement_id, references=self.primitive_references)
             update_tool = related_tools[-1]
             update_handler = update_tool.handler
 

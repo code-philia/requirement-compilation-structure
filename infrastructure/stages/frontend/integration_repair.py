@@ -130,14 +130,18 @@ def repair_backend(output, arc_dir, rid, contracts, chain, feedback, *, max_turn
         checks = BackendChecks(output)
         tree, schema = load_context(arc_dir)
         source = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]]}
-        links = PrimitiveLinks(read_artifact(arc_dir, "backend_design.json"), tree, schema)
-        source["related_design"] = links.context(rid, apis)
-        source["related_implementation"] = BackendApiSources(output).context(links.related(rid, apis))
+        sources = BackendApiSources(output)
+        links = PrimitiveLinks(read_artifact(arc_dir, "backend_design.json"), tree, schema,
+                               source_lookup=sources.locate_primitive)
+        related = links.related(rid, apis)
+        source["related_design"] = links.context(rid, related=related)
+        source["related_implementation"] = sources.context(related)
         if authorization := authorization_context(tree, rid):
             source["authorization_matrix"] = authorization
         agent = BackendImplementationAgent(rid, apis, schema, output, source_context=source,
                                            check_types=lambda: checks.typecheck([]),
-                                           repair_files=files, max_turns=max_turns)
+                                           repair_files=files, max_turns=max_turns,
+                                           design_links=links, correct_contracts=False)
         result = agent.run({"type": "e2e_backend_repair", "failure": feedback, "chain": chain,
                             "instruction": "Find the broken link using frontend requests, backend registrations and "
                                            "the primitive contracts. Fix only a confirmed backend implementation defect. "

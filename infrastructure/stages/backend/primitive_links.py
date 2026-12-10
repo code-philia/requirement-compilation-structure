@@ -1,6 +1,7 @@
 """Rebuildable links over requirement-owned primitives and their consumers."""
 
 from copy import deepcopy
+import re
 
 from infrastructure.shared.agent import AgentTool
 from infrastructure.stages.database.obligations.records import check_symbols
@@ -8,20 +9,52 @@ from infrastructure.stages.database.obligations.records import check_symbols
 
 CONTRACT_FIELDS = {"request", "response", "input", "output", "precondition", "postcondition", "authorization"}
 EDITABLE_FIELDS = CONTRACT_FIELDS | {"data_obligation", "callees", "callers"}
-LINK_INSTRUCTION = """Related primitives are existing designs with other consumers. Reuse their IDs,
-contracts and implementation where applicable. Field overlap is a retrieval hint; compare
-purpose, scope and pre/postconditions before reuse. Preserve all supplied consumers' behavior.
-Use inspect_related_primitive for full details and update_related_primitive for a source-backed
-incremental correction to an earlier design. This also updates matching API contracts.
-Put cross-requirement business rules in the responsible primitive's obligations and pre/postconditions.
-For example, a record required after registration must be created by registration, even
-when that rule is described by a later list requirement. Keep failure/cancel effects explicit.
+RECALL_LIMIT = 16  # Per primitive type, in both search results and injected context.
+REFERENCE_USES = ("reuse", "preserve_invariant", "extend")
+POLICY_TABLES = {"user_session", "user_role", "role_permission"}
+LINK_INSTRUCTION = """Required entries identify an existing API ID, route or direct reference.
+Confirmed entries identify contracts accepted by an earlier design step. Check these contracts
+before redeclaring a route or changing behavior.
+During design, identify the critical obligation fields whose existing readers or writers can
+constrain the new behavior. search_backend_primitives returns the existing primitive records
+directly, including all currently declared contract fields. For a login that reads a password
+hash, search for existing writers with write=["user.password_hash"]. A single call searches APIs
+and DB Access records, ranked separately, unless kind restricts the search. Use
+include_implementation=true when existing source evidence is needed. For any follow-up action,
+copy the returned target object as arguments. target.requirement_id names the owner of the
+result. Only external results need confirm_backend_reference to record a real dependency.
+If the requirement adds effects to an existing action, search separately by action or exact route,
+even when the new fields have no overlap. For example, extend the existing registration contract
+and its DB effects if registration must create a passenger. Preserve the route and existing
+consumers. Use update_related_primitive for a source-backed correction where available, then
+reuse the updated API in the declaration if it delivers the current requirement's effects.
+Keep each API's data obligation aligned with its DB Access primitives.
+Search hits are candidates. Preserve failure and cancellation behavior.
 """
 
 
-def fields(primitive):
+def effects(primitive):
     obligation = primitive.get("data_obligation", primitive.get("obligation", primitive))
-    return set(obligation.get("read", [])) | set(obligation.get("write", []))
+    return set(obligation.get("read", [])), set(obligation.get("write", []))
+
+
+def fields(primitive):
+    read, write = effects(primitive)
+    return read | write
+
+
+def identity(primitive):
+    return {key: primitive[key] for key in ("id", "type", "signature") if key in primitive}
+
+
+def route(primitive):
+    if primitive.get("type") == "api":
+        parts = primitive.get("signature", "").split(maxsplit=1)
+        if len(parts) == 2:
+            method, path = parts
+            path = re.sub(r"(?<=/)(?::\w+|\{\w+\})(?=/|$)", "{}", path.rstrip("/") or "/")
+            return f"{method.upper()} {path}"
+    return ""
 
 
 def same_primitive(left, right):
@@ -30,70 +63,125 @@ def same_primitive(left, right):
     if left.get("id") == right.get("id"):
         return True
     return (left.get("type") == "api" and bool(left.get("signature"))
-            and " ".join(left["signature"].split()) == " ".join(right.get("signature", "").split()))
+            and left["signature"].split() == right.get("signature", "").split())
 
 
 class PrimitiveLinks:
     """Keep source records authoritative; never create a separate global primitive."""
 
-    def __init__(self, design, tree, schema):
+    def __init__(self, design, tree, schema, *, source_lookup=None):
         self.design = design
         self.tree = tree
+        self.source_lookup = source_lookup
         self.schema = schema
-        self.dependencies = {}
-        for owner in tree.leaves:
-            direct = set(tree.leaf_dependencies.get(owner, []))
-            self.dependencies[owner] = direct | set().union(*(self.dependencies.get(dep, set()) for dep in direct))
+        session_fields = set(schema.get("request_session_read", []))
+        policy_tables = POLICY_TABLES | {field.split(".", 1)[0] for field in session_fields}
+        self.shared_reads = session_fields | {
+            f"{table}.{field}" for table, entity in schema.get("entities", {}).items()
+            if table in policy_tables for field in entity["fields"]
+        }
 
     def records(self):
         return [{"requirement_id": rid, "primitive": primitive}
                 for rid, entry in self.design.get("requirements", {}).items()
                 for primitive in entry.get("primitives", [])]
 
-    def related(self, rid, primitives=()):
-        own = list(primitives) or [row["primitive"] for row in self.records() if row["requirement_id"] == rid]
-        symbols = set().union(*(fields(p) for p in own)) if own else set()
-        symbols |= fields(self.schema.get("requirement_support", {}).get(rid, {}))
-        tables = {symbol.split(".")[0] for symbol in symbols}
-        references = {target for p in own for key in ("callers", "callees") for target in p.get(key, [])}
-        related = []
-        for row in self.records():
-            if row["requirement_id"] == rid:
-                continue
-            primitive = row["primitive"]
-            overlap = symbols & fields(primitive)
-            direct = primitive["id"] in references or any(same_primitive(p, primitive) for p in own)
-            same_table = tables & {symbol.split(".")[0] for symbol in fields(primitive)}
-            dependency = (row["requirement_id"] in self.dependencies.get(rid, set())
-                          or rid in self.dependencies.get(row["requirement_id"], set()))
-            if direct or overlap or same_table or dependency:
-                related.append({**row, "overlap": sorted(overlap), "direct": direct})
-        return sorted(related, key=lambda row: (not row["direct"], -len(row["overlap"]),
-                                                row["requirement_id"], row["primitive"]["id"]))
+    def recall_records(self):
+        requirements = self.design.get("requirements", {})
+        return [row for row in self.records()
+                if requirements[row["requirement_id"]].get("status") in {None, "PRIMITIVES_DECLARED", "COMPLETE"}]
 
-    def context(self, rid, primitives=()):
-        related = self.related(rid, primitives)
-        symbols = fields(self.schema.get("requirement_support", {}).get(rid, {}))
-        tables = {symbol.split(".")[0] for symbol in symbols}
-        owners = {row["requirement_id"] for row in related}
-        # Include later requirements before their primitives exist, including module dependencies.
-        dependencies = self.dependencies.get(rid, set())
-        for other in self.tree.leaves:
-            obligation = self.schema.get("requirement_support", {}).get(other, {})
-            same_table = tables & {symbol.split(".")[0] for symbol in fields(obligation)}
-            if same_table or other in dependencies or rid in self.dependencies.get(other, set()):
-                owners.add(other)
-        owners.discard(rid)
-        return {
-            "instruction": LINK_INSTRUCTION,
-            "primitives": [{"requirement_id": row["requirement_id"], "overlap": row["overlap"],
-                            **{key: row["primitive"][key] for key in
-                               ("id", "type", "signature", "data_obligation", "precondition", "postcondition")
-                               if key in row["primitive"]}} for row in related],
-            "requirements": {owner: self.tree.design_source(owner) for owner in sorted(owners)},
-            "changes": [change for change in self.design.get("changes", [])
-                        if rid in change["affected_requirements"]],
-        }
+    def _business_effects(self, primitive):
+        read, write = effects(primitive)
+        # Keep policy reads on the tables the operation is actually changing.
+        written_tables = {field.split(".", 1)[0] for field in write}
+        return {field for field in read if field not in self.shared_reads
+                or field.split(".", 1)[0] in written_tables}, write
+
+    def references(self, rid):
+        return deepcopy(self.design.get("requirements", {}).get(rid, {}).get("primitive_references", []))
+
+    def confirm(self, references, rid, requirement_id, primitive_id, usage, reason):
+        primitive = self.locate(requirement_id, primitive_id)
+        if usage not in REFERENCE_USES:
+            raise ValueError(f"Unsupported usage {usage!r}. Choose {', '.join(REFERENCE_USES)}.")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Supply a nonempty reason linking the reference to the source requirement.")
+        if requirement_id == rid:
+            return None
+        reference = {"requirement_id": requirement_id, "primitive_id": primitive_id,
+                     "type": primitive["type"], "usage": usage, "reason": reason.strip()}
+        for index, previous in enumerate(references):
+            if (previous["requirement_id"], previous["primitive_id"]) == (requirement_id, primitive_id):
+                if previous["usage"] == "extend" and usage == "reuse":
+                    return previous
+                references[index] = reference
+                return reference
+        if sum(ref["type"] == primitive["type"] for ref in references) >= RECALL_LIMIT:
+            raise ValueError(f"At most {RECALL_LIMIT} confirmed {primitive['type']} references are allowed")
+        references.append(reference)
+        return reference
+
+    def related(self, rid, primitives=()):
+        records = self.recall_records()
+        own = list(primitives) or [row["primitive"] for row in records if row["requirement_id"] == rid]
+        own_ids = {p["id"] for p in own}
+        own_api_ids = {p["id"] for p in own if p["type"] == "api"}
+        own_routes = {route(p) for p in own} - {""}
+        direct = {target for p in own for key in ("callers", "callees")
+                  for target in p.get(key, [])} - own_ids
+        confirmed = {(ref["requirement_id"], ref["primitive_id"]): ref for ref in self.references(rid)}
+        ranked = []
+        for row in records:
+            owner, primitive = row["requirement_id"], row["primitive"]
+            if owner == rid:
+                continue
+            pid = primitive["id"]
+            reference = confirmed.get((owner, pid))
+            if reference:
+                reason = reference["reason"]
+            elif pid in direct:
+                reason = "direct_reference"
+            elif primitive["type"] != "api":
+                continue
+            elif pid in own_api_ids:
+                reason = "same_api_id"
+            elif route(primitive) in own_routes:
+                reason = "same_route"
+            else:
+                continue
+            priority = (reference is None, pid not in direct, "response" not in primitive, owner, pid)
+            ranked.append((priority, {**row, "reason": reason, "usage": reference["usage"] if reference else None}))
+
+        selected, seen = [], set()
+        counts = dict.fromkeys(("api", "db_access"), 0)
+        for _, row in sorted(ranked, key=lambda item: item[0]):
+            primitive = row["primitive"]
+            kind = primitive["type"]
+            key = (kind, primitive["id"], route(primitive) or primitive["signature"])
+            if key in seen or counts[kind] >= RECALL_LIMIT:
+                continue
+            seen.add(key)
+            counts[kind] += 1
+            selected.append(row)
+        return selected
+
+    def context(self, rid, primitives=(), *, related=None):
+        related = self.related(rid, primitives) if related is None else related
+        context = {"instruction": LINK_INSTRUCTION, "required": [], "confirmed": []}
+        for row in related:
+            primitive = row["primitive"]
+            entry = {"requirement_id": row["requirement_id"], **identity(primitive), "reason": row["reason"],
+                     "contract": {key: value for key, value in primitive.items() if key in EDITABLE_FIELDS}}
+            if row["usage"]:
+                context["confirmed"].append({**entry, "usage": row["usage"]})
+            else:
+                context["required"].append(entry)
+        context["changes"] = [
+            {key: change[key] for key in ("requirement_id", "primitive_id", "fields")}
+            for change in self.design.get("changes", []) if rid in change["affected_requirements"]
+        ][-RECALL_LIMIT:]
+        return context
 
     def matching(self, primitive):
         return [row for row in self.records() if same_primitive(row["primitive"], primitive)]
@@ -117,23 +205,96 @@ class PrimitiveLinks:
         for row in self.matching(primitive):
             row["primitive"].update(deepcopy(contract))
 
-    def tools(self, rid):
-        def locate(requirement_id, primitive_id):
-            for row in self.records():
-                if row["requirement_id"] == requirement_id and row["primitive"]["id"] == primitive_id:
+    def locate(self, requirement_id, primitive_id):
+        owners = []
+        for row in self.recall_records():
+            if row["primitive"]["id"] == primitive_id:
+                if row["requirement_id"] == requirement_id:
                     return row["primitive"]
-            raise ValueError(f"Unknown primitive {requirement_id}/{primitive_id}")
+                owners.append(row["requirement_id"])
+        hint = f" Existing owners: {', '.join(sorted(set(owners))[:8])}." if owners else ""
+        raise ValueError(f"Unknown primitive {requirement_id}/{primitive_id}.{hint} Use search_backend_primitives.")
 
-        def inspect(requirement_id, primitive_id):
-            primitive = locate(requirement_id, primitive_id)
-            return {"primitive": deepcopy(primitive), "consumers": [
-                {"requirement_id": row["requirement_id"], "primitive_id": row["primitive"]["id"]}
-                for row in self.matching(primitive)], "requirement": self.tree.design_source(requirement_id)}
+    def tools(self, rid, *, allow_updates=True, references=None):
+        def search(query="", obligation_fields=(), read=(), write=(), kind=None, offset=0,
+                   requirement_id=None, include_implementation=False):
+            query = " ".join(query.split())
+            exact_route = ""
+            if kind != "db_access" and re.fullmatch(r"[A-Za-z]+ /\S*", query):
+                exact_route = route({"type": "api", "signature": query})
+            query = query.casefold()
+            read, write, symbols = set(read), set(write), set(obligation_fields)
+            if not query and not (read or write or symbols):
+                raise ValueError("Supply an action, method/path, primitive ID or exact obligation fields")
+            if offset < 0:
+                raise ValueError("offset must be nonnegative")
+            if read or write or symbols:
+                check_symbols([{"read": sorted(read | symbols), "write": sorted(write)}], self.schema)
+            terms = re.findall(r"[^\W_]+", query)
+            dependencies = set(self.tree.leaf_dependencies.get(rid, []))
+            hits = []
+            for row in self.recall_records():
+                primitive = row["primitive"]
+                if kind is not None and primitive["type"] != kind:
+                    continue
+                if requirement_id is not None and row["requirement_id"] != requirement_id:
+                    continue
+                names = [primitive[key].casefold() for key in ("id", "signature")]
+                exact = exact_route == route(primitive) if exact_route else query in names
+                if exact_route and not exact:
+                    continue
+                candidate_read, candidate_write = self._business_effects(primitive)
+                matched_read, matched_write = read & candidate_read, write & candidate_write
+                matched_fields = symbols & (candidate_read | candidate_write)
+                matches = matched_read | matched_write | matched_fields
+                names_text = " ".join(names)
+                contract_text = " ".join(str(primitive.get(key, "")) for key in ("precondition", "postcondition")).casefold()
+                name_match = bool(terms) and all(term in names_text for term in terms)
+                action_match = bool(terms) and all(term in names_text or term in contract_text for term in terms)
+                # Use at least one substantive field or a matching action to qualify.
+                if not (exact or action_match or matches):
+                    continue
+                coverage = len(matches) / max(1, len(candidate_read | candidate_write))
+                score = (exact, name_match, len(matched_read) + len(matched_write), len(matches),
+                         action_match, coverage, row["requirement_id"] != rid,
+                         row["requirement_id"] in dependencies, "response" in primitive)
+                hit = {"requirement_id": row["requirement_id"], **identity(primitive),
+                       "matched_read": sorted(matched_read), "matched_write": sorted(matched_write),
+                       "matched_fields": sorted(matched_fields)}
+                hits.append((score, hit, primitive))
+            hits.sort(key=lambda item: (item[1]["requirement_id"], item[1]["id"]))
+            hits.sort(key=lambda item: item[0], reverse=True)
+            grouped = {"api": {}, "db_access": {}}
+            for _, hit, primitive in hits:
+                grouped[hit["type"]].setdefault((hit["id"], route(hit) or hit["signature"]), (hit, primitive))
+            page_end = offset + RECALL_LIMIT
+            page = [item for group in grouped.values() for item in list(group.values())[offset:page_end]]
+            results = []
+            for hit, primitive in page:
+                owner = hit["requirement_id"]
+                hit.update(target={"requirement_id": owner, "primitive_id": primitive["id"]},
+                           scope="local" if owner == rid else "external",
+                           primitive=deepcopy(primitive))
+                if include_implementation:
+                    hit["implementation"] = (self.source_lookup(primitive) if self.source_lookup
+                                             else {"status": "NOT_LOCATED", "excerpts": []})
+                results.append(hit)
+            return {"primitives": results,
+                    "next_offset": page_end if any(len(group) > page_end for group in grouped.values()) else None}
+
+        def confirm(requirement_id, primitive_id, usage, reason):
+            reference = self.confirm(references, rid, requirement_id, primitive_id, usage, reason)
+            if reference is None:
+                return {"status": "local", "message": "This primitive belongs to the current requirement. "
+                        "Its declaration is already available, so no external reference was recorded."}
+            return {"status": "confirmed", "reference": reference}
 
         def update(requirement_id, primitive_id, changes, reason):
-            if not reason.strip() or not changes or changes.keys() - EDITABLE_FIELDS:
+            if unsupported := changes.keys() - EDITABLE_FIELDS:
+                raise ValueError(f"Fields cannot be updated: {', '.join(sorted(unsupported))}")
+            if not reason.strip() or not changes:
                 raise ValueError("Supply a source-backed reason and only contract, obligation or caller/callee changes")
-            primitive = locate(requirement_id, primitive_id)
+            primitive = self.locate(requirement_id, primitive_id)
             candidate = {**primitive, **deepcopy(changes)}
             check_symbols([candidate["data_obligation"]], self.schema)
             for key in changes.keys() & CONTRACT_FIELDS:
@@ -147,6 +308,8 @@ class PrimitiveLinks:
                     raise ValueError(f"{key} must reference primitives declared in {requirement_id}")
             if candidate == primitive:
                 return {"status": "unchanged"}
+            if references is not None and requirement_id != rid:
+                self.confirm(references, rid, requirement_id, primitive_id, "extend", reason)
             affected = self.affected(primitive)
             primitive.update(candidate)
             self.publish(primitive)
@@ -159,12 +322,36 @@ class PrimitiveLinks:
             return {"status": "updated", "primitive": deepcopy(primitive), "affected_requirements": affected,
                     "instruction": "Inspect affected callers and update their contracts if this change alters their behavior."}
 
-        identity = {"requirement_id": {"type": "string"}, "primitive_id": {"type": "string"}}
-        return [AgentTool("inspect_related_primitive", "Read an existing primitive and all matching consumers.",
-                          {"type": "object", "properties": identity, "required": list(identity),
-                           "additionalProperties": False}, inspect),
-                AgentTool("update_related_primitive", "Apply a justified partial update and propagate its contract to matching primitives.",
-                          {"type": "object", "properties": {**identity, "changes": {"type": "object"},
+        identity_params = {
+            "requirement_id": {"type": "string", "description": "Owner from the result's target.requirement_id."},
+            "primitive_id": {"type": "string", "description": "ID from the result's target.primitive_id."},
+        }
+        tools = [AgentTool("search_backend_primitives",
+                          "Find and read existing API and DB Access records in one call. Returns up to 16 ranked "
+                          "matches per type with their primitive record, matching fields, target owner and ID, "
+                          "and scope (local or external). next_offset advances each type's page and is null "
+                          "when there are no further results.",
+                          {"type": "object", "properties": {
+                              "query": {"type": "string", "description": "Action keywords, primitive ID, or exact HTTP method and path."},
+                              **{key: {"type": "array", "items": {"type": "string"}, "description": description}
+                                 for key, description in (
+                                     ("obligation_fields", "Qualified table.field names matched in either direction."),
+                                     ("read", "Qualified table.field names the existing candidate reads."),
+                                     ("write", "Qualified table.field names the existing candidate writes."))},
+                              "kind": {"type": "string", "enum": ["api", "db_access"], "description": "Optional type filter. Omit to search both."},
+                              "offset": {"type": "integer", "minimum": 0, "description": "next_offset from a previous search."},
+                              "requirement_id": {"type": "string", "description": "Optional exact owner filter."},
+                              "include_implementation": {"type": "boolean", "description": "Also return located source excerpts, if available."},
+                          }, "additionalProperties": False}, search)]
+        if references is not None:
+            tools.append(AgentTool("confirm_backend_reference", "Record an external dependency using the returned target fields. "
+                          "Returns the confirmed reference. Local hits already belong to this requirement.",
+                          {"type": "object", "properties": {**identity_params,
+                           "usage": {"type": "string", "enum": list(REFERENCE_USES)}, "reason": {"type": "string"}},
+                           "required": [*identity_params, "usage", "reason"], "additionalProperties": False}, confirm))
+        if allow_updates:
+            tools.append(AgentTool("update_related_primitive", "Apply a justified partial update and propagate its contract to matching primitives.",
+                          {"type": "object", "properties": {**identity_params, "changes": {"type": "object"},
                                                              "reason": {"type": "string"}},
-                           "required": [*identity, "changes", "reason"], "additionalProperties": False}, update)]
-
+                           "required": [*identity_params, "changes", "reason"], "additionalProperties": False}, update))
+        return tools

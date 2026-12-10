@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
-from infrastructure.shared.agent.context import implementation_sources, related_files
+from infrastructure.shared.agent.context import implementation_sources
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
@@ -25,6 +25,8 @@ reads and writes aligned with each primitive's obligations and wire its declared
 - Read related_design and related_implementation before changing existing functions. Reuse existing
   implementations and preserve all related consumers' contracts and pre/postconditions. Apply
   incremental edits and update affected call sites in the same batch.
+- Follow each confirmed reference according to its usage. Preserve shared read and write conventions,
+  and apply an extension at the existing operation's entry point with its original route and identity.
 - Trace the existing route registration, handlers and database client first. Extend the
   business module that owns the behavior. If a new module is needed, name it by its role.
 - For each API primitive, wire its actual HTTP entry point to the declared DB-access
@@ -60,7 +62,8 @@ class BackendImplementationAgent(BaseAgent):
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
                  output_dir: Path, *, max_turns: int | None = None, check_types=None,
-                 source_context=None, repair_files=None, design_links=None, defer_checks=False, **options):
+                 source_context=None, repair_files=None, design_links=None, correct_contracts=True,
+                 defer_checks=False, **options):
         """Initialize implementation agent.
 
         Args:
@@ -80,6 +83,7 @@ class BackendImplementationAgent(BaseAgent):
         self.repair_files = repair_files
         self.source_context = source_context or {}
         self.design_links = design_links
+        self.correct_contracts = correct_contracts
         self.defer_checks = defer_checks
 
         self.implementation_complete = False
@@ -159,8 +163,6 @@ class BackendImplementationAgent(BaseAgent):
             writable=self.repair_files,
             discovery=True
         )
-        file_tools.related_files.update(related_files(self.output_dir,
-            self.source_context.get("related_design", {}).get("requirements", {})))
         self.file_tools = file_tools
 
         # Use unified tool system
@@ -246,7 +248,7 @@ class BackendImplementationAgent(BaseAgent):
                 "Run the workspace backend TypeScript check and return diagnostics without submitting the requirement.",
                 {"type": "object", "properties": {}, "additionalProperties": False}, check_backend_types))
         if self.design_links:
-            tools.extend(self.design_links.tools(self.requirement_id))
+            tools.extend(self.design_links.tools(self.requirement_id, allow_updates=self.correct_contracts))
         return tools
 
     def collect_code_files(self) -> dict:

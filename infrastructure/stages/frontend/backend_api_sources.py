@@ -1,4 +1,4 @@
-"""Locate backend source evidence for declared APIs without scanning it with a model."""
+"""Locate backend source evidence for declared routes and data-access functions."""
 
 from collections import defaultdict
 from pathlib import Path
@@ -34,6 +34,7 @@ class BackendApiSources:
         self.sources = {}
         self.routes = defaultdict(list)
         self.registrations = defaultdict(list)
+        self.definitions = defaultdict(list)
         for relative in source_paths(self.output, "backend/src"):
             if not relative.endswith((".ts", ".js")) or relative.endswith(".d.ts"):
                 continue
@@ -42,6 +43,8 @@ class BackendApiSources:
             except (OSError, UnicodeError):
                 continue
             self.sources[relative] = source
+            for match in DEFINITION.finditer(source):
+                self.definitions[match[1]].append((relative, source.count("\n", 0, match.start())))
             matches = sorted([*ROUTE.finditer(source), *REGISTRY.finditer(source)], key=lambda match: match.start())
             for index, match in enumerate(matches):
                 start = source.count("\n", 0, match.start())
@@ -64,7 +67,7 @@ class BackendApiSources:
                 end = index + 1
                 break
         return {"path": path, "start_line": start + 1, "end_line": end,
-                "source": "\n".join(lines[start:end])[:3500]}
+                "source": "\n".join(lines[start:end])}
 
     def _helpers(self, route):
         path, body = route["path"], route["source"]
@@ -101,7 +104,7 @@ class BackendApiSources:
         result = []
         for low_priority, helper_path, start in sorted(helpers)[:4]:
             source = self.sources[helper_path]
-            if not low_priority and helper_path != path and len(source) <= 5500 and source.count("\n") <= 125:
+            if not low_priority and helper_path != path and source.count("\n") <= 125:
                 # Small validator modules contain constants shared by several routes.
                 excerpt = {"path": helper_path, "start_line": 1, "end_line": len(source.splitlines()),
                            "source": source}
@@ -138,21 +141,29 @@ class BackendApiSources:
             status = "SOURCE_CANDIDATE" if relative_routes else "NOT_LOCATED"
         return {"status": status, "excerpts": excerpts}
 
-    def context(self, records, budget=16000):
-        """Keep all source locations while deduplicating and bounding inline code."""
+    def locate_primitive(self, primitive):
+        if primitive["type"] == "api":
+            return self.locate(primitive["id"], [{"primitive": primitive}])
+        name = re.search(r"\b(\w+)\s*\(", primitive.get("signature", ""))
+        definitions = self.definitions.get(name[1], []) if name else []
+        excerpts = [{"kind": "db_access", **self._snippet(path, line)} for path, line in definitions[:3]]
+        if not excerpts:
+            status = "NOT_LOCATED"
+        else:
+            status = "SOURCE_CANDIDATE" if len(definitions) == 1 else "MULTIPLE_MATCHES"
+        return {"status": status, "excerpts": excerpts}
+
+    def context(self, records):
+        """Include source excerpts for selected primitives and deduplicate locations."""
         primitives, excerpts = [], {}
         for row in records:
             primitive = row["primitive"]
-            if primitive.get("type") != "api":
-                continue
-            implementation = self.locate(primitive["id"], [row])
+            implementation = self.locate_primitive(primitive)
             references = []
             for excerpt in implementation["excerpts"]:
                 ref = f'{excerpt["path"]}:{excerpt["start_line"]}-{excerpt["end_line"]}'
                 references.append(ref)
-                if ref not in excerpts and len(excerpt["source"]) <= budget:
-                    excerpts[ref] = excerpt["source"]
-                    budget -= len(excerpt["source"])
+                excerpts.setdefault(ref, excerpt["source"])
             primitives.append({"requirement_id": row["requirement_id"], "id": primitive["id"],
                                "status": implementation["status"], "source_refs": references})
         return {"primitives": primitives, "excerpts": excerpts}

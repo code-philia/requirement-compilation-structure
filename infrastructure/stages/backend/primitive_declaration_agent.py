@@ -63,6 +63,9 @@ Each DB Access primitive must have:
 ## Tools
 
 Use `declare_api_primitive` and `declare_db_access_primitive` to create primitives.
+Before declaring a route that may already exist, look it up by method and path using
+`search_backend_primitives` when available. If the contract already serves the same
+behavior, use `reuse_backend_primitive` with the returned owner and ID.
 
 Call `finish_declaration` when all primitives are declared.
 """
@@ -75,6 +78,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
                  images: list = None, model: TextModel = None, links=None, **options):
         super().__init__(model=model, **options)
         self.links = links
+        self.primitive_references = []
         self.requirement_id = requirement_id
         self.requirement = requirement
         self.schema = schema
@@ -289,12 +293,13 @@ class PrimitiveDeclarationAgent(BaseAgent):
         ))
 
         if self.links:
-            tools.extend(self.links.tools(self.requirement_id))
+            tools.extend(self.links.tools(self.requirement_id, references=self.primitive_references))
 
             def reuse(requirement_id, primitive_id):
+                if requirement_id == self.requirement_id:
+                    raise ValueError("The primitive already belongs to the current requirement. Use its local ID.")
+                self.links.locate(requirement_id, primitive_id)
                 available = {p["id"]: p for p in self.links.design["requirements"].get(requirement_id, {}).get("primitives", [])}
-                if primitive_id not in available:
-                    raise ValueError("Unknown primitive to reuse")
                 pending, imported = [primitive_id], set()
                 while pending:
                     pid = pending.pop()
@@ -304,14 +309,19 @@ class PrimitiveDeclarationAgent(BaseAgent):
                         raise ValueError(f"Missing callee {pid} in source requirement")
                     imported.add(pid)
                     pending.extend(available[pid].get("callees", []))
+                self.links.confirm(self.primitive_references, self.requirement_id, requirement_id,
+                                   primitive_id, "reuse", "Reuse the existing primitive in this requirement.")
                 for pid in sorted(imported):
                     primitive = deepcopy(available[pid])
                     collection = self.api_primitives if primitive["type"] == "api" else self.db_primitives
                     self._declare(collection, primitive)
                 return {"status": "reused", "primitive_ids": sorted(imported)}
 
-            tools.append(AgentTool("reuse_backend_primitive", "Copy an existing primitive and its callees into this requirement without redesigning it.",
-                {"type": "object", "properties": {"requirement_id": {"type": "string"}, "primitive_id": {"type": "string"}},
+            tools.append(AgentTool("reuse_backend_primitive", "Use the external result's target fields. Copies the "
+                "primitive and its callees into the current declaration and returns the imported IDs.",
+                {"type": "object", "properties": {
+                    "requirement_id": {"type": "string", "description": "Owner from target.requirement_id."},
+                    "primitive_id": {"type": "string", "description": "ID from target.primitive_id."}},
                  "required": ["requirement_id", "primitive_id"], "additionalProperties": False}, reuse))
         return tools
 

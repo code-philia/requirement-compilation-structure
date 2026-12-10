@@ -12,7 +12,8 @@ Result: API and DB Access primitives with complete data-flow and control-flow ob
 
 from pathlib import Path
 
-from infrastructure.stages.backend.primitive_links import PrimitiveLinks
+from infrastructure.stages.backend.primitive_links import PrimitiveLinks, route
+from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
 from infrastructure.stages.backend.context import load_context, requirement_context
 from infrastructure.shared.agent.design_repairs import DesignRepairExhausted, run_design_tools
@@ -65,7 +66,8 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
         }
     }
 
-    links = PrimitiveLinks(report, tree, schema)
+    sources = BackendApiSources(arc_dir.parent)
+    links = PrimitiveLinks(report, tree, schema, source_lookup=sources.locate_primitive)
 
     # PHASE 1: Declare primitives for all requirements
     console.show('Backend Design | Stage 1 - Declaration',
@@ -261,11 +263,33 @@ def declare_primitives(
         ids = [primitive["id"] for primitive in primitives]
         if len(ids) != len(set(ids)):
             return [{"error": "Each API and DB Access primitive must have a distinct ID"}]
+        api_routes = [route(primitive) for primitive in primitives if primitive["type"] == "api"]
+        if len(api_routes) != len(set(api_routes)):
+            return [{"error": "Declare only one API per method and normalized route"}]
         by_type = {kind: {p["id"] for p in primitives if p["type"] == kind} for kind in ("api", "db_access")}
         if links:
-            for row in links.records():
+            records = links.recall_records()
+            for row in records:
                 linked = row["primitive"]
                 by_type[linked["type"]].add(linked["id"])
+            conflicts = []
+            for primitive in primitives:
+                if primitive["type"] != "api":
+                    continue
+                for row in records:
+                    existing = row["primitive"]
+                    if existing["type"] != "api":
+                        continue
+                    same_id = existing["id"] == primitive["id"]
+                    same_route = route(existing) == route(primitive)
+                    if same_id != same_route:
+                        conflicts.append({"error": "API ID or route conflicts with an existing API. "
+                                                   "Inspect its contract and reuse the existing API where applicable.",
+                                          "submitted_id": primitive["id"], "requirement_id": row["requirement_id"],
+                                          "primitive_id": existing["id"], "signature": existing["signature"]})
+                        break
+            if conflicts:
+                return conflicts
         unknown_references = []
         for primitive in primitives:
             field, target = ("callees", "db_access") if primitive["type"] == "api" else ("callers", "api")
@@ -302,6 +326,7 @@ def declare_primitives(
 
     console.show(f'Stage 1 - Declaration | {requirement_id} | Verified', 'Obligation conservation verified')
     return {"status": "PRIMITIVES_DECLARED", "phase": "phase1", "primitives": agent.get_primitives(),
+            "primitive_references": agent.primitive_references,
             "obligation_verification": verification, "fix_attempts": fix_attempts}
 
 
@@ -361,8 +386,10 @@ def complete_primitives(
         diagnostics = agent.propose_completion(task)
         fix_attempts = run_design_tools(
             agent, "finish_completion", target={"artifact": "backend_contracts", "requirement_id": requirement_id},
-            response_contract="Call complete_primitive with the full request/response and pre/postconditions "
-                              "for each missing or affected declaration ID. Keep accepted completions and their IDs. "
+            response_contract="For new contracts call complete_primitive with top-level contract fields. "
+                              "For large schemas, send one field at a time and follow missing_fields. "
+                              "For unchanged stored contracts use reuse_primitive_contract with the local ID. "
+                              "Keep accepted completions and their IDs. "
                               "When available, use update_related_primitive for evidence-backed changes to existing "
                               "declarations, then complete the affected IDs.",
             is_finished=lambda: agent.finished,
@@ -376,6 +403,7 @@ def complete_primitives(
         return {"status": "ERROR", "phase": "phase2", "error": str(error), "primitives": agent.get_completed_primitives()}
 
     return {"status": "COMPLETE", "phase": "phase2", "primitives": agent.get_completed_primitives(),
+            "primitive_references": agent.primitive_references,
             "completion_fix_attempts": fix_attempts}
 
 
