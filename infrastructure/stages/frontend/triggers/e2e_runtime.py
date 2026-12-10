@@ -2,7 +2,7 @@
 
 Compiler-owned Playwright, Vite, Node-runner, and fixture source strings are written
 by prepare_e2e(). Each browser run owns temporary database files. Supplied requirement
-suites preserve writes across their dependency chain. Business handlers and scenario
+suites can preserve writes within the selected run. Business handlers and scenario
 assertions are generated separately."""
 
 import json

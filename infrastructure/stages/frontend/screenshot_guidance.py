@@ -1,10 +1,28 @@
-"""Common instructions for reading frontend screenshot evidence."""
+"""Screenshot inputs and reading guidance shared by frontend stages."""
+
+from infrastructure.stages.requirements.images import requirement_image_records
+
+
+def shared_layout_image_records(tree, app_shell, current_records):
+    """Resolve extra layout evidence from the requirement that introduced the shell."""
+    if reference := app_shell.get("reference"):
+        records = [{"reference": reference}]  # Legacy artifacts stored one selected path.
+    elif (owner := app_shell.get("requirement_id")) in tree.raw:
+        records = requirement_image_records(tree, owner)
+    else:
+        return []
+    current_references = {record.get("reference") for record in current_records}
+    return [record for record in records if record.get("reference") not in current_references]
+
 
 SCREENSHOT_GUIDANCE = """
 When screenshots are supplied, read them alongside the current requirement and scenarios.
-Use the attachment ID, reference and any caption to identify the page, relevant region
-and visible state. A shared_layout.reference image is evidence for shared chrome.
-Use its business content only if shared_layout.reference_also_for_requirement is true.
+The compiler attaches the current requirement's screenshots. For each image, identify
+the page, region and visible state relevant to the current Given/When/Then. Different
+images may show different steps, views of the same page, or unrelated background regions.
+Combine the relevant parts across images. Skip business content outside the requirement.
+Images listed in shared_layout.layout_only_images are additional evidence for shared
+chrome. Use those images only to understand the shared layout.
 
 - Structure: scan from the viewport inward. Identify the persistent app header or
   sidebar, page-local navigation, business content and overlays. Within a region,

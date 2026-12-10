@@ -250,7 +250,8 @@ def validate_ui_framework(framework: dict, requirements: dict) -> dict:
         if elem["type"] == "layout" and elem_id != shell_root:
             errors.append({"type": "unregistered_layout", "element_id": elem_id, "accepted_root": shell_root})
         if shell_root and parent == shell_root and not elem.get("slot"):
-            errors.append({"type": "missing_layout_slot", "element_id": elem_id})
+            errors.append({"type": "missing_layout_slot", "element_id": elem_id,
+                           "instruction": "Set slot on the element itself, alongside id and parent."})
         if slot := elem.get("slot"):
             if not shell_root or parent != shell_root:
                 errors.append({"type": "invalid_layout_slot", "element_id": elem_id, "accepted_root": shell_root})

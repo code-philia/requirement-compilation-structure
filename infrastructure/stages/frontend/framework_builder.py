@@ -25,7 +25,7 @@ from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.stages.requirements.images import read_compressed, attach_images, requirement_image_records
 from infrastructure.utils.files import save_json
 
-from .screenshot_guidance import SCREENSHOT_GUIDANCE
+from .screenshot_guidance import SCREENSHOT_GUIDANCE, shared_layout_image_records
 
 
 # Phase 1 Prompt: UI Framework Construction
@@ -43,11 +43,13 @@ do not need independent behavior or data as props on their enclosing component.
 Inspect existing_pages, relevant_pages and dependency_ui before introducing a route or
 control. Use shared_layout as the authoritative reference for application chrome.
 When the current source supports a persistent app header or sidebar for the first time,
-declare "app_shell": {"reference": "one supplied image reference"} (use {} for text evidence).
-That reserves the host-owned UI-APP-SHELL root. Place shared regions under that root as
-ordinary new_elements. Mark each direct shared region with a stable slot, for example
-primary_navigation or account_menu. Put nesting and placement in the existing element
-tree and props. Start with evidenced chrome and extend the same regions later by ID.
+declare the evidenced regions in new_elements with parent UI-APP-SHELL. The compiler
+creates that root on demand and resolves its screenshot evidence. Each direct child
+needs a top-level slot. Example new_elements entry follows.
+{"id":"UI-PRIMARY-NAV","type":"nav","parent":"UI-APP-SHELL","slot":"primary_navigation",
+ "component":{"library":"html","name":"nav"}}
+Put nesting and placement in the existing element tree and props. Start with evidenced
+chrome and extend the same regions later by ID.
 Use primary_navigation for the persistent main menu whether it sits above or beside
 the page. Use a separate slot only for a distinct shared region.
 Use new_pages[].use_app_shell=true to use it, or list exact existing page IDs in
@@ -70,7 +72,6 @@ Return a JSON object:
 {
   "new_pages": [{"id":"PAGE-LOGIN","name":"Login","route":"/login","root":"UI-LOGIN-ROOT"}],
   "new_elements": [
-    {"id":"UI-LOGIN-ROOT","type":"page","component":{"library":"html","name":"main"}},
     {"id":"UI-LOGIN-USERNAME","type":"input","parent":"UI-LOGIN-ROOT",
      "component":{"library":"arco","name":"Input"},"prop":{"label":"Username"},"mode":["user_write"]}
   ],
@@ -81,9 +82,12 @@ Return a JSON object:
 Omit empty collections. Reuse lists contain only existing pages and individual elements
 used by this requirement. The compiler automatically associates new elements and the roots
 of new or reused pages with the requirement. A route starts with / and its root is a page
-element without a parent. Other elements use the ID of an existing or newly proposed parent.
+element without a parent. The compiler creates a default HTML main for new_pages[].root.
+Declare that ID in new_elements only if the root needs custom props or a component.
+Other elements use the ID of an existing or newly proposed parent.
 Use Arco components or HTML where they cover the control. Omit mode for structure, use
 user_read for displayed data and user_write for user input. Use both for an editable display.
+Return exactly one JSON object with only the documented proposal fields and no trailing text.
 For a repair, submit a complete proposal for the current requirement using this same format.
 """
 
@@ -244,17 +248,17 @@ class UIFrameworkBuilder:
 
         # Prepare UI reference images if available
         records = requirement_image_records(self.tree, rid)
-        reference = self.framework.get("app_shell", {}).get("reference")
-        if reference in self.compressed_images:
+        attachments = attach_images(self.compressed_images, records)
+        shared_images = attach_images(self.compressed_images, shared_layout_image_records(
+            self.tree, self.framework.get("app_shell", {}), records))
+        if shared_images:
             context = {**context, "shared_layout": {
                 **context["shared_layout"],
-                "reference": reference,
-                "reference_also_for_requirement": any(record.get("reference") == reference for record in records),
+                "layout_only_images": [image["reference"] for image in shared_images],
             }}
-            records.append({"reference": reference})
-        attachments = attach_images(self.compressed_images, records)
         payload = {**self.tree.design_source(rid),
-                   "api_responses": api_responses, **context, "_images": attachments}
+                   "api_responses": api_responses, **context,
+                   "_images": [*attachments, *shared_images]}
 
         feedback = {}
         for attempt in range(MAX_DESIGN_REPAIRS + 1):
@@ -262,7 +266,7 @@ class UIFrameworkBuilder:
             try:
                 response = self.model.generate_json(FRAMEWORK_ANALYSIS_PROMPT, {**payload, **feedback})
                 proposal = json.loads(response) if isinstance(response, str) else response
-                self._validate_proposal(proposal, {record["reference"] for record in records if record.get("reference")})
+                self._validate_proposal(proposal)
                 candidate = self._candidate(proposal, rid)
                 errors = validate_ui_framework(candidate, self.tree.requirements)["errors"]
                 if not errors:
@@ -277,6 +281,10 @@ class UIFrameworkBuilder:
                 if isinstance(error, json.JSONDecodeError) and response is None:
                     response = error.doc
                 errors = [{"type": "invalid_ui_proposal", "error": str(error)}]
+                if isinstance(error, json.JSONDecodeError):
+                    errors[0]["instruction"] = (
+                        "Return one complete JSON object using only documented fields. End the response at the closing brace."
+                    )
 
             if self.console:
                 self.console.show(f"Framework Builder | {rid} | Proposal rejected",
@@ -292,7 +300,7 @@ class UIFrameworkBuilder:
         self.framework["proposal_failures"][rid] = {"type": "ui_proposal_rejected",
             "requirement_id": rid, "repair_attempts": MAX_DESIGN_REPAIRS, "diagnostics": errors}
 
-    def _validate_proposal(self, proposal, references):
+    def _validate_proposal(self, proposal):
         """Validate LLM proposal structure."""
         if not isinstance(proposal, dict):
             raise ValueError("UI proposal must be an object")
@@ -320,14 +328,8 @@ class UIFrameworkBuilder:
 
         pages = self.framework["pages"]
         elements = self.framework["elements"]
-        if "app_shell" in proposal:
-            if self.framework.get("app_shell"):
-                raise ValueError(f"Application layout already exists. Reuse {APP_SHELL_ROOT} and its accepted slots.")
-            shell = proposal["app_shell"]
-            if not isinstance(shell, dict) or shell.keys() - {"reference"}:
-                raise ValueError("app_shell must be an object with an optional supplied image reference")
-            if "reference" in shell and (not isinstance(shell["reference"], str) or shell["reference"] not in references):
-                raise ValueError("app_shell.reference must name a screenshot from the supplied UI evidence")
+        if "app_shell" in proposal and proposal["app_shell"] != {}:
+            raise ValueError(f"Omit app_shell. The compiler creates {APP_SHELL_ROOT} from its first shared regions.")
         for key, accepted, required, validate in (
             ("new_pages", pages, ("id", "name", "route", "root"), validate_page),
             ("new_elements", elements, ("id", "type"), None),
@@ -345,15 +347,24 @@ class UIFrameworkBuilder:
                 seen.add(identity)
                 if validate:
                     validate(item)
+                    if item["root"] == APP_SHELL_ROOT:
+                        raise ValueError(f"{identity} needs a separate page root. Use use_app_shell to attach the layout.")
                     if "use_app_shell" in item and not isinstance(item["use_app_shell"], bool):
                         raise ValueError(f"{identity}: use_app_shell must be a boolean")
                     if "layout" in item:
                         raise ValueError(f"{identity}: use use_app_shell; the host binds the layout ID")
                 else:
                     if identity == APP_SHELL_ROOT:
-                        raise ValueError(f"{identity} is host-owned; use app_shell to declare it")
+                        raise ValueError(f"{identity} is created by the compiler. Declare only its shared regions.")
                     if item["type"] != "page" and "parent" not in item:
                         raise ValueError(f"Element {identity} missing required field: parent")
+                    props = item.get("prop")
+                    if item.get("parent") == APP_SHELL_ROOT and isinstance(props, dict) and "slot" in props:
+                        # Normalize this common placement mistake before validating the element.
+                        if "slot" in item and item["slot"] != props["slot"]:
+                            raise ValueError(f"Element {identity} has conflicting slot values. Use only a top-level slot.")
+                        item["prop"] = dict(props)
+                        item["slot"] = item["prop"].pop("slot")
                     validate_ui_element({"parent": None, "mode": [], **item})
 
         self._check_references("reuse_pages", proposal.get("reuse_pages", []), pages)
@@ -374,8 +385,10 @@ class UIFrameworkBuilder:
         pages = deepcopy(self.framework["pages"])
         elements = dict(self.framework["elements"])
         shell = self.framework.get("app_shell")
-        if "app_shell" in proposal:
-            shell = {"root": APP_SHELL_ROOT, "requirement_id": rid, **proposal["app_shell"]}
+        new_elements = proposal.get("new_elements", [])
+        introduces_layout = any(elem.get("parent") == APP_SHELL_ROOT for elem in new_elements)
+        if not shell and (introduces_layout or "app_shell" in proposal):
+            shell = {"root": APP_SHELL_ROOT, "requirement_id": rid}
             elements[APP_SHELL_ROOT] = {"id": APP_SHELL_ROOT, "type": "layout", "parent": None,
                                         "mode": [], "component": {}, "prop": {}, "data": [], "created_by": rid}
         for update in proposal.get("update_elements", []):
@@ -394,16 +407,22 @@ class UIFrameworkBuilder:
         for page_id in proposal.get("reuse_pages", []):
             if rid not in pages[page_id]["requirements"]:
                 pages[page_id]["requirements"].append(rid)
-        for elem in proposal.get("new_elements", []):
+        for elem in new_elements:
             elements[elem["id"]] = {
                 "id": elem["id"], "type": elem["type"], "parent": elem.get("parent"),
                 "mode": elem.get("mode", []), "component": elem.get("component", {}),
                 "prop": elem.get("prop", {}), "data": [], "created_by": rid,
                 **({"slot": elem["slot"]} if "slot" in elem else {}),
             }
+        for page in proposal.get("new_pages", []):
+            root = page["root"]
+            if root not in elements:
+                elements[root] = {"id": root, "type": "page", "parent": None, "mode": [],
+                                  "component": {"library": "html", "name": "main"},
+                                  "prop": {}, "data": [], "created_by": rid}
 
         assigned = [page["root"] for page in pages.values() if rid in page["requirements"]]
-        assigned.extend(element["id"] for element in proposal.get("new_elements", []))
+        assigned.extend(element["id"] for element in new_elements)
         for element_id in [*proposal.get("reuse_elements", []), *proposal.get("requirement_elements", [])]:
             if element_id not in elements and element_id in pages:
                 element_id = pages[element_id]["root"]

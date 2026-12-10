@@ -18,11 +18,13 @@ before redeclaring a route or changing behavior.
 During design, identify the critical obligation fields whose existing readers or writers can
 constrain the new behavior. search_backend_primitives returns the existing primitive records
 directly, including all currently declared contract fields. For a login that reads a password
-hash, search for existing writers with write=["user.password_hash"]. A single call searches APIs
-and DB Access records, ranked separately, unless kind restricts the search. Use
-include_implementation=true when existing source evidence is needed. For any follow-up action,
-copy the returned target object as arguments. target.requirement_id names the owner of the
-result. Only external results need confirm_backend_reference to record a real dependency.
+hash, search for existing writers with write=["user.password_hash"]. To list primitives under a
+known requirement, pass its requirement_id alone. To retrieve one known primitive, pass its
+primitive_id and its actual owner if known. For a route, use only its HTTP method and path in query.
+A single call searches APIs and DB Access records, ranked separately, unless kind restricts
+the search. Use include_implementation=true when existing source evidence is needed. For any
+follow-up action, copy the returned target object as arguments. target.requirement_id names
+the owner of the result. Only external results need confirm_backend_reference to record a real dependency.
 If the requirement adds effects to an existing action, search separately by action or exact route,
 even when the new fields have no overlap. For example, extend the existing registration contract
 and its DB effects if registration must create a passenger. Preserve the route and existing
@@ -217,15 +219,21 @@ class PrimitiveLinks:
 
     def tools(self, rid, *, allow_updates=True, references=None):
         def search(query="", obligation_fields=(), read=(), write=(), kind=None, offset=0,
-                   requirement_id=None, include_implementation=False):
+                   requirement_id=None, include_implementation=False, primitive_id=None):
             query = " ".join(query.split())
+            requirement_id = (requirement_id or "").strip()
+            primitive_id = (primitive_id or "").strip()
             exact_route = ""
-            if kind != "db_access" and re.fullmatch(r"[A-Za-z]+ /\S*", query):
-                exact_route = route({"type": "api", "signature": query})
+            # Models sometimes append a description after the method and path.
+            if kind != "db_access" and (route_prefix := re.fullmatch(r"([A-Za-z]+ /\S*)(?: .+)?", query)):
+                exact_route = route({"type": "api", "signature": route_prefix[1]})
             query = query.casefold()
             read, write, symbols = set(read), set(write), set(obligation_fields)
-            if not query and not (read or write or symbols):
-                raise ValueError("Supply an action, method/path, primitive ID or exact obligation fields")
+            has_search_terms = bool(query or read or write or symbols)
+            if not (requirement_id or primitive_id or has_search_terms):
+                raise ValueError('Provide a requirement_id to list an owner, a primitive_id for exact lookup, '
+                                 'a query such as "GET /api/auth/session", or nonempty read, write, or obligation_fields.')
+            list_owner = bool(requirement_id) and not (primitive_id or has_search_terms)
             if offset < 0:
                 raise ValueError("offset must be nonnegative")
             if read or write or symbols:
@@ -237,12 +245,14 @@ class PrimitiveLinks:
                 primitive = row["primitive"]
                 if kind is not None and primitive["type"] != kind:
                     continue
-                if requirement_id is not None and row["requirement_id"] != requirement_id:
+                if requirement_id and row["requirement_id"] != requirement_id:
+                    continue
+                if primitive_id and primitive["id"] != primitive_id:
                     continue
                 names = [primitive[key].casefold() for key in ("id", "signature")]
-                exact = exact_route == route(primitive) if exact_route else query in names
-                if exact_route and not exact:
+                if exact_route and exact_route != route(primitive):
                     continue
+                exact = bool(primitive_id or exact_route or (query and query in names))
                 candidate_read, candidate_write = self._business_effects(primitive)
                 matched_read, matched_write = read & candidate_read, write & candidate_write
                 matched_fields = symbols & (candidate_read | candidate_write)
@@ -251,8 +261,7 @@ class PrimitiveLinks:
                 contract_text = " ".join(str(primitive.get(key, "")) for key in ("precondition", "postcondition")).casefold()
                 name_match = bool(terms) and all(term in names_text for term in terms)
                 action_match = bool(terms) and all(term in names_text or term in contract_text for term in terms)
-                # Use at least one substantive field or a matching action to qualify.
-                if not (exact or action_match or matches):
+                if not (list_owner or exact or action_match or matches):
                     continue
                 coverage = len(matches) / max(1, len(candidate_read | candidate_write))
                 score = (exact, name_match, len(matched_read) + len(matched_write), len(matches),
@@ -327,12 +336,15 @@ class PrimitiveLinks:
             "primitive_id": {"type": "string", "description": "ID from the result's target.primitive_id."},
         }
         tools = [AgentTool("search_backend_primitives",
-                          "Find and read existing API and DB Access records in one call. Returns up to 16 ranked "
+                          "Find and read existing API and DB Access records in one call. Provide an owner "
+                          "requirement_id, an exact primitive_id, a query, or nonempty obligation fields. "
+                          "A requirement_id alone lists that owner's records. Returns up to 16 ranked "
                           "matches per type with their primitive record, matching fields, target owner and ID, "
                           "and scope (local or external). next_offset advances each type's page and is null "
                           "when there are no further results.",
                           {"type": "object", "properties": {
-                              "query": {"type": "string", "description": "Action keywords, primitive ID, or exact HTTP method and path."},
+                              "query": {"type": "string", "description": 'Action keywords, a primitive ID, or HTTP method and path, e.g. "GET /api/auth/session".'},
+                              "primitive_id": {"type": "string", "description": "Exact primitive ID. Add requirement_id to select its owner."},
                               **{key: {"type": "array", "items": {"type": "string"}, "description": description}
                                  for key, description in (
                                      ("obligation_fields", "Qualified table.field names matched in either direction."),
@@ -340,7 +352,7 @@ class PrimitiveLinks:
                                      ("write", "Qualified table.field names the existing candidate writes."))},
                               "kind": {"type": "string", "enum": ["api", "db_access"], "description": "Optional type filter. Omit to search both."},
                               "offset": {"type": "integer", "minimum": 0, "description": "next_offset from a previous search."},
-                              "requirement_id": {"type": "string", "description": "Optional exact owner filter."},
+                              "requirement_id": {"type": "string", "description": "Exact owner ID. Pass alone to list its records or combine with search criteria to filter by owner."},
                               "include_implementation": {"type": "boolean", "description": "Also return located source excerpts, if available."},
                           }, "additionalProperties": False}, search)]
         if references is not None:

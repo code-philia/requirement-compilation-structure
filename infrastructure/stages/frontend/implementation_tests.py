@@ -10,7 +10,7 @@ class FrontendImplementationWithTests:
     def __init__(self, input_dir: Path, output_dir: Path, arc_dir: Path, tree):
         self.output_dir = output_dir
         self.arc_dir = arc_dir
-        self.test_catalog = SourceTests(input_dir, output_dir, tree.leaves, tree.leaf_dependencies)
+        self.test_catalog = SourceTests(input_dir, output_dir, tree.leaves)
         self.test_checks = None
 
     def prepare_tests(self):
@@ -45,18 +45,12 @@ class FrontendImplementationWithTests:
         cases = self.test_catalog.cases_for(result, paths)
         counts = {key: sum(case["status"] == outcome for case in cases) for key, outcome in
                   (("passed", "expected"), ("failed", "unexpected"), ("skipped", "skipped"), ("flaky", "flaky"))}
-        failed_dependencies = [case for case in result.get("cases", []) if case not in cases
-                               and case["status"] in {"unexpected", "skipped", "flaky"}]
         coverage = self.test_catalog.coverage(result, paths)
         missing = coverage["unexecuted_test_files"]
         details = result.get("failures", [])
         if result.get("errors"):
             status = "EXECUTION_FAILED"
             details = [*result.get("errors", []), *details]
-        elif failed_dependencies and missing:
-            status = "PREREQUISITE_FAILED"
-            details = [*details, "Prerequisite cases did not pass: " +
-                       ", ".join(dict.fromkeys(case["file"] for case in failed_dependencies))]
         elif (counts["failed"] or counts["flaky"]) and not missing:
             status = "FAILED"
         elif counts["passed"] and not missing and not counts["skipped"] and not result["returncode"] and not result.get("expected_failures"):

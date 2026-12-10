@@ -14,6 +14,7 @@ from infrastructure.stages.frontend.primitive_links import FrontendLinks, fronte
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.frontend.implementation_agent import FrontendImplementationAgent
 from infrastructure.stages.frontend.implementation_tests import FrontendImplementationWithTests
+from infrastructure.stages.frontend.screenshot_guidance import shared_layout_image_records
 from infrastructure.stages.frontend.shared_layout import SHELL_COMPONENT, publish_shared_layout
 from infrastructure.stages.frontend.ui_primitives import layout_elements, page_candidates
 from infrastructure.stages.frontend.integration_repair import (
@@ -95,8 +96,8 @@ def verify_frontend_obligations() -> dict:
 
 
 def _e2e_status(result):
-    return {"PASSED": "COMPLETE", "NO_TESTS": "COMPLETE", "FAILED": "TESTS_FAILED",
-            "PREREQUISITE_FAILED": "TESTS_PREREQUISITE_FAILED"}.get(result["status"], "TEST_EXECUTION_FAILED")
+    return {"PASSED": "COMPLETE", "NO_TESTS": "COMPLETE", "FAILED": "TESTS_FAILED"}.get(
+        result["status"], "TEST_EXECUTION_FAILED")
 
 
 def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_turns: int | None = None,
@@ -387,11 +388,10 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             if app_shell:
                 missing_shell = shell_path.name not in shell_before
                 editable = bool(edits) or (requires_layout and missing_shell)
-                reference = app_shell.get("reference")
-                current_reference = bool(reference) and any(image.get("reference") == reference for image in images)
+                layout_images = []
                 if editable:
-                    if reference:
-                        images.append({"reference": reference})
+                    layout_images = shared_layout_image_records(tree, app_shell, images)
+                    images.extend(layout_images)
                     if missing_shell:
                         initial = app_shell.get("edits", {}).get(app_shell["requirement_id"], [])
                         for eid in initial:
@@ -400,8 +400,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                   "element_edits": edits, "used_by_current_requirement": rid in layout_consumers,
                                   "regions": [{"id": eid, "slot": element["slot"]}
                                               for eid, element in shared_ids.items() if "slot" in element]}
-                if reference and (editable or current_reference):
-                    layout_context.update(reference=reference, reference_also_for_requirement=current_reference)
+                if layout_images:
+                    layout_context["layout_only_images"] = list(dict.fromkeys(
+                        image["reference"] for image in layout_images))
                 if requires_layout:
                     entry["layout"] = app_shell["root"]
                     publish_shared_layout(output_dir, ui_primitives)
@@ -595,7 +596,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     
     recheck = [rid for rid in report["requirements"]
                if (rid in reused or rid in recheck_after_repair or rid in recheck_after_layout) and report["requirements"][rid]["status"] in
-                                    {"COMPLETE", "TESTS_FAILED", "TESTS_PREREQUISITE_FAILED", "TEST_EXECUTION_FAILED"}]
+                                    {"COMPLETE", "TESTS_FAILED", "TEST_EXECUTION_FAILED"}]
     if recheck:
         build = check_build(bool(set(recheck) & layout_consumers))
         for rid in recheck:

@@ -16,7 +16,7 @@ EXCLUDED = {'node_modules','.git','test-results','playwright-report','__pycache_
 
 
 class SourceTests:
-    def __init__(self, input_dir, output, requirements, dependencies=None):
+    def __init__(self, input_dir, output, requirements):
         self.output, self.source = Path(output).resolve(), Path(input_dir)/'tests'
         self.bindings = {rid:[] for rid in requirements}
         self.files, self.unmatched = {}, []
@@ -45,20 +45,11 @@ class SourceTests:
                     else:
                         self.unmatched.append({'id':rid,'test_path':target_path})
         self.projects = {}
-        predecessors = {}
+        # Requirement dependencies order application work. Each bound test project runs independently.
         for rid in self.bindings:
-            required = set()
-            for dependency in (dependencies or {}).get(rid, []):
-                if dependency in self.projects:
-                    required.add(dependency)
-                else:
-                    required.update(predecessors[dependency])
-            predecessors[rid] = required
             if self.bindings[rid]:
                 name = rid if re.fullmatch(r"[\w.-]+", rid) else "arc-" + hashlib.sha256(rid.encode()).hexdigest()[:16]
-                self.projects[rid] = {"name": name, "files": self.bindings[rid],
-                                      "dependencies": [self.projects[dep]["name"] for dep in self.projects
-                                                       if dep in required]}
+                self.projects[rid] = {"name": name, "files": self.bindings[rid]}
 
         self.manifest = {'mode':'supplied_source_tests','root':ROOT,'files':self.files,
             'requirements':self.bindings,
@@ -160,8 +151,8 @@ const manifest = JSON.parse(readFileSync(resolve(workspace, ".arc/frontend_sourc
 const exactPath = (path: string) => new RegExp("^" + resolve(workspace, path)
   .replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$");
 const projects = manifest.execution.projects.map(
-  ({ name, files, dependencies }: { name: string; files: string[]; dependencies: string[] }) =>
-    ({ name, testMatch: files.map(exactPath), dependencies }));
+  ({ name, files }: { name: string; files: string[] }) =>
+    ({ name, testMatch: files.map(exactPath) }));
 '''
     config = config.replace("export default defineConfig({", project_config + "\nexport default defineConfig({\n  projects,")
     # Match the timeouts and viewport used by the supplied exploration suites.
@@ -203,7 +194,7 @@ class SourceE2EChecks(E2EChecks):
         return super().tests(files)
 
     def test_filters(self, files):
-        """Select a whole requirement and let Playwright run its prerequisite projects first."""
+        """Select only the projects bound to the requested requirement specs."""
         selected = set(files)
         return [f'--project={project["name"]}' for project in self.catalog.projects.values()
                 if selected.intersection(project["files"])]
