@@ -32,6 +32,12 @@ class AgentLoopExhausted(RuntimeError):
     """A bounded loop ended without a final answer; conversation stays on the agent."""
 
 
+def design_tool_rejected(outcome):
+    result = outcome.get("result")
+    return not outcome["ok"] or (isinstance(result, dict) and result.get("status") in (
+        "error", "NEEDS_DECISION", "COVERAGE_PENDING"))
+
+
 class BaseAgent:
     """Common identity, prompts, native calls and optional tool loop.
 
@@ -106,7 +112,7 @@ class BaseAgent:
         self.messages.append(record)
         return message
 
-    def execute_tools(self, message) -> list[dict]:
+    def execute_tools(self, message, *, design_completion_tool=None) -> list[dict]:
         """Execute native calls in order, returning every result under its call ID.
 
         Multiple calls in one response are supported. Execution stays sequential so
@@ -117,6 +123,7 @@ class BaseAgent:
         results = []
         calls = message.tool_calls or []
         failed_writes = []
+        rejected_design_tool = False
         for index, call in enumerate(calls):
             try:
                 if call.type != "function":
@@ -124,6 +131,8 @@ class BaseAgent:
                 name = call.function.name
                 if name not in self.tools:
                     raise ValueError(f"Unknown tool: {name}")
+                if name == design_completion_tool and (rejected_design_tool or index != len(calls) - 1):
+                    raise ValueError(f"Keep successful edits, resolve rejected calls and put {name} last.")
                 if name == "finish_implementation" and (failed_writes or index != len(calls) - 1):
                     raise ValueError("Keep successful edits. Resolve rejected writes and put finish_implementation last."
                                      + (f" Rejected tools: {', '.join(failed_writes)}." if failed_writes else ""))
@@ -153,6 +162,8 @@ class BaseAgent:
                 name = getattr(getattr(call, "function", None), "name", None)
                 if name in {"edit_file", "write_sql", "install_dependencies"}:
                     failed_writes.append(name)
+            if design_completion_tool and design_tool_rejected(result):
+                rejected_design_tool = True
             record = {"role": "tool", "tool_call_id": call.id,
                 "content": json.dumps(result, ensure_ascii=False, default=str)}
             self.messages.append(record)

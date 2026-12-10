@@ -207,12 +207,15 @@ class PrimitiveCompletionAgent(BaseAgent):
         except ModelRequestError as error:
             if not error.retryable:
                 raise
-            return
-        except (ValueError, IncompleteModelStreamError):
-            return
+            return [{"error": str(error)}]
+        except (ValueError, IncompleteModelStreamError) as error:
+            rejected = {"error": str(error)}
+            if isinstance(error, json.JSONDecodeError):
+                rejected["rejected_proposal"] = error.doc
+            return [rejected]
         rows = proposal.get("completions") if isinstance(proposal, dict) else None
-        if not isinstance(rows, list):
-            return
+        if not isinstance(rows, list) or set(proposal) != {"completions"}:
+            return [{"error": "Return an object containing only the completions array", "rejected_proposal": proposal}]
         complete = self.tools["complete_primitive"].handler
         issues, accepted = [], set()
         for row in rows:
@@ -229,17 +232,15 @@ class PrimitiveCompletionAgent(BaseAgent):
                 accepted.add(primitive_id)
             except (TypeError, ValueError) as error:
                 issues.append({"primitive_id": row.get("primitive_id") if isinstance(row, dict) else None,
-                               "error": str(error)})
+                               "error": str(error), "rejected_record": row})
         pending = sorted({primitive["id"] for primitive in self.declared_primitives}
                          - {primitive["id"] for primitive in self.completed_primitives})
         if not pending and not issues:
             self.tools["finish_completion"].handler()
-        else:
-            self.messages.append({"role": "user", "content": json.dumps({
-                "accepted_completion_ids": [primitive["id"] for primitive in self.completed_primitives],
-                "remaining_ids": pending, "diagnostics": issues,
-                "instruction": "Keep accepted records. Use complete_primitive for pending records, then finish_completion.",
-            }, ensure_ascii=False)})
+            return None
+        return [{"accepted_completions": self.completed_primitives,
+                 "remaining_ids": pending, "diagnostics": issues,
+                 "instruction": "Use complete_primitive for pending records, then finish_completion."}]
 
     def build_tools(self) -> list[AgentTool]:
         """Build tools for completing primitives."""

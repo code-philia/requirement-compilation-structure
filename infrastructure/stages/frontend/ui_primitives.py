@@ -7,6 +7,14 @@ UI primitives consist of two types:
 This module defines UI Element Primitives with their data obligations.
 """
 
+import re
+
+
+def parse_api_binding(mapping: str) -> tuple[str, str, str]:
+    """Split the binding while preserving dots in the primitive ID."""
+    match = re.fullmatch(r"(.+?)\.(input|output)\.(.+)", mapping)
+    return match.groups() if match else ("", "", "")
+
 
 # UI Element Primitive Schema
 UI_ELEMENT_SCHEMA = {
@@ -102,10 +110,17 @@ def validate_ui_element(element: dict) -> None:
             raise ValueError(f"UI element missing required field: {field}")
 
     # Validate mode
-    valid_modes = {"user_read", "user_write"}
-    for mode in element.get("mode", []):
-        if mode not in valid_modes:
-            raise ValueError(f"Invalid mode: {mode}. Must be one of {valid_modes}")
+    valid_modes = ("user_read", "user_write")
+    modes = element["mode"]
+    if not isinstance(modes, list) or any(mode not in valid_modes for mode in modes):
+        raise ValueError(f"Element {element['id']} mode must list user_read or user_write")
+    for field in ("prop", "component"):
+        if field in element and not isinstance(element[field], dict):
+            raise ValueError(f"Element {element['id']} {field} must be an object")
+    if element["parent"] is not None and (
+        not isinstance(element["parent"], str) or not element["parent"].strip()
+    ):
+        raise ValueError(f"Element {element['id']} parent must be an element ID or null")
 
     # Validate parent reference
     if element["type"] != "page" and element["parent"] is None:
@@ -123,7 +138,7 @@ def validate_page(page: dict) -> None:
             raise ValueError(f"Page missing required field: {field}")
 
     # Validate route format
-    if not page["route"].startswith("/"):
+    if not isinstance(page["route"], str) or not page["route"].startswith("/"):
         raise ValueError(f"Page route must start with '/': {page['route']}")
 
 
@@ -136,6 +151,7 @@ def validate_ui_framework(framework: dict, requirements: dict) -> dict:
     errors = []
     warnings = []
 
+    elements = framework.get("elements", {})
     # Check all pages
     for page_id, page in framework.get("pages", {}).items():
         try:
@@ -145,21 +161,37 @@ def validate_ui_framework(framework: dict, requirements: dict) -> dict:
 
         # Check root element exists
         root_id = page.get("root")
-        if root_id and root_id not in framework.get("elements", {}):
+        if not isinstance(root_id, str) or root_id not in elements:
             errors.append({"type": "missing_root", "page_id": page_id, "root_id": root_id})
+        elif elements[root_id]["type"] != "page":
+            errors.append({"type": "invalid_page_root", "page_id": page_id, "root_id": root_id})
 
     # Check all elements
-    element_ids = set(framework.get("elements", {}).keys())
-    for elem_id, elem in framework.get("elements", {}).items():
+    element_ids = elements.keys()
+    for elem_id, elem in elements.items():
         try:
             validate_ui_element(elem)
         except ValueError as e:
             errors.append({"type": "element_validation", "element_id": elem_id, "error": str(e)})
+            continue
 
         # Check parent reference
         parent = elem.get("parent")
         if parent is not None and parent not in element_ids:
             errors.append({"type": "missing_parent", "element_id": elem_id, "parent_id": parent})
+
+    visited = set()
+    for elem_id in elements:
+        chain = {}
+        current = elem_id
+        while isinstance(current, str) and current in elements and current not in visited:
+            if current in chain:
+                cycle = list(chain)[chain[current]:]
+                errors.append({"type": "parent_cycle", "element_id": current, "cycle": cycle})
+                break
+            chain[current] = len(chain)
+            current = elements[current].get("parent")
+        visited.update(chain)
 
     # Check requirement associations
     for req_id, elem_list in framework.get("requirements", {}).items():

@@ -4,7 +4,9 @@ import json
 from copy import deepcopy
 
 from infrastructure.stages.frontend.primitive_links import frontend_consumers, refresh_ui_flows
+from infrastructure.stages.frontend.ui_primitives import parse_api_binding
 from infrastructure.stages.requirements.tree import RequirementTree
+from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS, proposal_feedback
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
@@ -110,7 +112,8 @@ class UIObligationPropagator:
         refresh_ui_flows(self.ui_primitives, self.backend)
         self.ui_primitives["obligation_verification"] = self._verify_obligations()
         self.ui_primitives["analysis_issues"] = [
-            {"requirement": rid, "type": "obligation_analysis_failed", "diagnostics": analysis["diagnostics"]}
+            {"requirement": rid, "type": "obligation_analysis_failed", "diagnostics": analysis["diagnostics"],
+             "repair_attempts": analysis["repair_attempts"]}
             for rid, analysis in self.ui_primitives["obligations"].items()
             if analysis.get("status") == "FAILED"
         ]
@@ -121,7 +124,7 @@ class UIObligationPropagator:
 
         return self.ui_primitives
 
-    def _analyze_with_retry(self, requirement, element_ids, rid, max_retries=3):
+    def _analyze_with_retry(self, requirement, element_ids, rid, max_repairs=MAX_DESIGN_REPAIRS):
         """Analyze with retry on validation failure."""
 
         # Get UI elements detail
@@ -135,7 +138,8 @@ class UIObligationPropagator:
                    "related_consumers": frontend_consumers(self.tree, self.ui_primitives, {}, rid),
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
         feedback = {}
-        for attempt in range(1, max_retries + 1):
+        for attempt in range(max_repairs + 1):
+            proposed = None
             try:
                 proposed = self.model.generate_json(OBLIGATION_ANALYSIS_PROMPT, {**payload, **feedback})
                 return self._expand_analysis(proposed, ui_elements, backend_apis)
@@ -144,23 +148,30 @@ class UIObligationPropagator:
                     raise
                 errors = [{"type": "model_request", "error": str(error)}]
             except (ValueError, IncompleteModelStreamError) as error:
+                if isinstance(error, json.JSONDecodeError) and proposed is None:
+                    proposed = error.doc
                 errors = [{"type": "invalid_obligation_analysis", "error": str(error)}]
 
-            feedback = {"repair": {"attempt": attempt, "issues": errors,
-                                   "instruction": "Correct the proposal format and return the bindings."}}
+            if attempt < max_repairs:
+                feedback = proposal_feedback(attempt + 1, errors, proposed,
+                    target={"artifact": "ui_data_bindings", "requirement_id": rid},
+                    response_contract="Return element_obligations for the entire current proposal and optional "
+                                      "unresolved entries. Each included element needs its complete data array. "
+                                      "Omit elements whose accepted bindings can stay; use data: [] only for an "
+                                      "intentional clear.")
             if self.console:
-                status = "RETRY" if attempt < max_retries else "FAILED"
-                self.console.show(f"Obligation Propagator | {status} | {rid}",
-                                  f"Attempt {attempt}/{max_retries} rejected. " + json.dumps(errors, ensure_ascii=False))
+                self.console.show(f"Obligation Propagator | {rid} | Proposal rejected",
+                                  f"Repair rounds used: {attempt}/{max_repairs}\n"
+                                  + json.dumps(errors, ensure_ascii=False))
 
-        return {"element_obligations": {}, "status": "FAILED", "diagnostics": errors}
+        return {"element_obligations": {}, "status": "FAILED", "diagnostics": errors,
+                "repair_attempts": max_repairs}
 
     def _expand_analysis(self, analysis, ui_elements, backend_apis):
         """Resolve wire types and expand variable bindings into the persisted obligation shape."""
         if not isinstance(analysis, dict):
             raise ValueError("Obligation analysis must be an object")
-        if unknown := analysis.keys() - {"element_obligations", "unresolved", "column_repairs",
-                                         "verification", "requirement_data_flow"}:
+        if unknown := analysis.keys() - {"element_obligations", "unresolved"}:
             raise ValueError(f"Unknown obligation fields: {sorted(unknown)}")
         proposed = analysis.get("element_obligations")
         unresolved = analysis.get("unresolved", {})
@@ -173,7 +184,9 @@ class UIObligationPropagator:
                 raise ValueError(f"{eid}: use an assigned UI element ID")
             if not isinstance(record, dict):
                 raise ValueError(f"{eid}: obligation must be an object")
-            declared = record.get("data", [])
+            if unknown := record.keys() - {"data", "api_mapping", "db_mapping", "user_read", "user_write"}:
+                raise ValueError(f"{eid}: unknown binding fields {sorted(unknown)}")
+            declared = record.get("data")
             old_mapping = record.get("api_mapping", {})
             old_db_mapping = record.get("db_mapping", {})
             if not isinstance(declared, list) or not all(isinstance(mapping, dict)
@@ -209,6 +222,10 @@ class UIObligationPropagator:
                 if mapping is not None:
                     if not isinstance(mapping, str):
                         raise ValueError(f"{eid}.{var}: api must be a contract field path")
+                    api_id, _, _ = parse_api_binding(mapping)
+                    if api_id not in backend_apis:
+                        raise ValueError(f"{eid}.{var}: invalid API binding {mapping!r}; use the supplied API "
+                                         "ID and its input/output field path")
                     obligation["api_mapping"][var] = mapping
                     wire_types = {schema_type for schema in self._api_field_schemas(mapping, backend_apis)
                                   if isinstance(schema_type := schema.get("type"), str)}
@@ -218,6 +235,9 @@ class UIObligationPropagator:
                 if db_field is not None:
                     if not isinstance(db_field, str):
                         raise ValueError(f"{eid}.{var}: db must be an Entity.field path")
+                    entity, _, field = db_field.partition(".")
+                    if field not in self.schema.get("entities", {}).get(entity, {}).get("fields", {}):
+                        raise ValueError(f"{eid}.{var}: unknown database field {db_field!r}")
                     obligation["db_mapping"][var] = db_field
                 obligation["data"].append({"var": var, "dtype": dtype, "constraints": constraints})
             obligations[eid] = obligation
@@ -228,8 +248,7 @@ class UIObligationPropagator:
         calls = {aid: {"input_vars": set(), "output_vars": set()} for aid in backend_apis}
         for element in elements:
             for var, mapping in element.get("api_mapping", {}).items():
-                api_id, _, tail = mapping.partition(".")
-                direction, _, path = tail.partition(".")
+                api_id, direction, path = parse_api_binding(mapping)
                 if api_id in calls and direction in ("input", "output") and path:
                     calls[api_id][f"{direction}_vars"].add(var)
         flow = {f"user_{label}_vars": sorted({var for element in elements for var in element.get(field, [])})
@@ -267,10 +286,9 @@ class UIObligationPropagator:
 
     @staticmethod
     def _api_field_schemas(mapping, backend_apis):
-        parts = mapping.split(".", 2)
-        if len(parts) != 3 or not parts[2] or parts[1] not in ("input", "output"):
+        api_id, direction, path = parse_api_binding(mapping)
+        if not api_id:
             return []
-        api_id, direction, path = parts
         contract = backend_apis.get(api_id, {}).get("request" if direction == "input" else "response")
         return list(UIObligationPropagator._schemas_at_path(contract, path.split(".")))
 
@@ -296,7 +314,7 @@ class UIObligationPropagator:
         api_ids = set(self.backend.get("requirements", {}).get(rid, []))
         for eid in self.ui_primitives["requirements"].get(rid, []):
             element = self.ui_primitives["elements"].get(eid, {})
-            api_ids.update(mapping.split(".", 1)[0] for mapping in element.get("api_mapping", {}).values())
+            api_ids.update(parse_api_binding(mapping)[0] for mapping in element.get("api_mapping", {}).values())
         return {aid: self.backend["apis"][aid] for aid in sorted(api_ids) if aid in self.backend["apis"]}
 
     def _get_relevant_schema(self, requirement, backend_apis):

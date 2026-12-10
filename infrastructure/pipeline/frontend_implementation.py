@@ -269,6 +269,16 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         # Get UI elements for this requirement
         element_ids = ui_primitives.get("requirements", {}).get(rid, [])
         warnings = design_warnings.get(rid, [])
+        if failure := next((warning for warning in warnings if warning.get("type") == "ui_proposal_rejected"), None):
+            paths = test_manager.test_catalog.bindings[rid]
+            entry.update(status="UI_DESIGN_FAILED", error="UI design exhausted its local repair budget",
+                         design_failure=failure)
+            if paths:
+                entry["test_result"] = {"status": "NOT_RUN", "test_paths": paths}
+            report["requirements"][rid] = entry
+            report["summary"]["failed"] += 1
+            console.show(f'Frontend Implementation | {rid} - UI_DESIGN_FAILED', entry["error"])
+            continue
         if not element_ids and not warnings:
             paths = test_manager.test_catalog.bindings[rid]
             entry["status"] = "TESTS_NOT_RUN" if paths else "SKIPPED"

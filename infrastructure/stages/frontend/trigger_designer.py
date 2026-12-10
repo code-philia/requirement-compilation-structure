@@ -10,6 +10,7 @@ from infrastructure.stages.frontend.trigger_primitives import (
     validate_trigger_framework,
     extract_control_flow_obligations,
 )
+from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS, proposal_feedback
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
@@ -25,7 +26,8 @@ the required user action to its actual inputs, outputs and observable result.
 For each action-bearing scenario step, identify the actual source element and event
 (such as mount, click, submit or change). Link every trigger needed to perform that step.
 Include every scenario step ID in step_triggers. Use [] for a step without a trigger,
-such as a pure observation. A guard is the enabling condition before the
+such as a pure observation. For a requirement with no steps, return an empty step_triggers
+object. A guard is the enabling condition before the
 action runs. Read variables come from the supplied bindings in the relevant UI context.
 Write variables are the state actually changed by the action.
 
@@ -102,7 +104,7 @@ class TriggerDesigner:
                                  "requirement_id": rid,
                                  "error": "No valid trigger proposal was accepted" if candidate is None else
                                           "Retained usable triggers after exhausting retries",
-                                 "diagnostics": errors})
+                                 "diagnostics": errors, "repair_attempts": MAX_DESIGN_REPAIRS})
             if candidate is None:
                 continue
             self.trigger_framework = candidate
@@ -119,7 +121,7 @@ class TriggerDesigner:
                               f"{validation['stats']['triggers']} validated triggers, {len(validation['errors'])} errors")
         return self.trigger_framework
 
-    def _design_with_retry(self, rid, element_ids, max_retries=3):
+    def _design_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS):
         all_elements = self.ui_primitives["elements"]
         ui_elements = {eid: all_elements[eid] for eid in element_ids if eid in all_elements}
         pages = {pid: {"route": page.get("route"), "root": page.get("root"), "name": page.get("name")}
@@ -140,7 +142,6 @@ class TriggerDesigner:
         element_context = {eid: {key: value for key, value in element.items()
                                  if key not in {"created_by", "db_mapping", "component"}}
                            for eid, element in ui_elements.items()}
-        existing = self._get_existing_triggers(rid, ui_elements)
         consumers = frontend_consumers(self.tree, self.ui_primitives, self.trigger_framework, rid)
         for owner, ids in self.trigger_framework["requirements"].items():
             if owner != rid and existing.keys() & set(ids):
@@ -155,7 +156,7 @@ class TriggerDesigner:
         errors = []
         fallback = None
         fallback_errors = []
-        for attempt in range(1, max_retries + 1):
+        for attempt in range(max_repairs + 1):
             proposal = None
             response = None
             try:
@@ -171,22 +172,24 @@ class TriggerDesigner:
                     raise
                 errors = [{"type": "model_request", "error": str(error)}]
             except (ValueError, IncompleteModelStreamError) as error:
+                if isinstance(error, json.JSONDecodeError) and response is None:
+                    response = error.doc
                 errors = [{"type": "invalid_proposal", "error": str(error)}]
 
             if isinstance(proposal, dict) and isinstance(proposal.get("triggers"), dict):
                 usable = self._fallback_candidate(rid, proposal, ui_elements, backend_apis, existing)
-                if fallback is None or usable["requirements"][rid]:
+                if usable["requirements"][rid]:
                     fallback = usable
                     fallback_errors = errors
-            feedback = {"repair": {"attempt": attempt, "errors": errors,
-                                    "instruction": "Return a complete proposal addressing these errors. "
-                                                   "Preserve existing trigger consumers when updating a definition by ID."}}
-            if response is not None and len(json.dumps(response, ensure_ascii=False)) <= 24000:
-                feedback["repair"]["rejected_proposal"] = response
+            if attempt < max_repairs:
+                feedback = proposal_feedback(attempt + 1, errors, response,
+                    target={"artifact": "ui_triggers", "requirement_id": rid},
+                    response_contract="Return step_triggers for every step of this requirement and all required "
+                                      "trigger definitions or their accepted reuse IDs. For an updated trigger, "
+                                      "return its complete definition and preserve its accepted source and event.")
             if self.console:
-                status = "RETRY" if attempt < max_retries else "FAILED"
-                self.console.show(f"Trigger Designer | {status} | {rid}",
-                                  f"Attempt {attempt}/{max_retries} rejected. "
+                self.console.show(f"Trigger Designer | {rid} | Proposal rejected",
+                                  f"Repair rounds used: {attempt}/{max_repairs}\n"
                                   + json.dumps(errors, ensure_ascii=False))
         if fallback is None:
             return None, errors
@@ -202,7 +205,7 @@ class TriggerDesigner:
         if unknown := proposal.keys() - {"triggers", "step_triggers", "reuse_triggers", "requirement_triggers"}:
             raise ValueError(f"Unknown trigger proposal fields: {sorted(unknown)}")
         proposed = proposal.get("triggers", {})
-        step_map = proposal.get("step_triggers", {})
+        step_map = proposal.get("step_triggers")
         reused = proposal.get("reuse_triggers", proposal.get("requirement_triggers", []))
         if not isinstance(proposed, dict) or not isinstance(step_map, dict) or not is_id_list(reused):
             raise ValueError("triggers and step_triggers must be objects; reuse_triggers must be an array of IDs")

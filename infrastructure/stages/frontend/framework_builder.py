@@ -4,6 +4,7 @@ Constructs the global UI framework by incrementally analyzing requirements
 and building up pages and UI elements with proper hierarchy.
 """
 
+from copy import deepcopy
 import json
 
 from infrastructure.stages.backend.primitive_links import fields
@@ -11,9 +12,12 @@ from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.ui_primitives import (
     validate_ui_framework,
     validate_ui_element,
+    validate_page,
     build_element_tree
 )
-from infrastructure.shared.models.text import TextModel
+from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS, proposal_feedback
+from infrastructure.shared.models.streaming import IncompleteModelStreamError
+from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.stages.requirements.images import read_compressed, attach_images, requirement_image_records
 from infrastructure.utils.files import save_json
 
@@ -58,6 +62,7 @@ of new or reused pages with the requirement. A route starts with / and its root 
 element without a parent. Other elements use the ID of an existing or newly proposed parent.
 Use Arco components or HTML where they cover the control. Omit mode for structure, use
 user_read for displayed data and user_write for user input. Use both for an editable display.
+For a repair, submit a complete proposal for the current requirement using this same format.
 """
 
 
@@ -90,7 +95,8 @@ class UIFrameworkBuilder:
         self.framework = {
             "pages": {},        # {page_id: PAGE}
             "elements": {},     # {element_id: UI_ELEMENT}
-            "requirements": {}  # {req_id: [element_ids]}
+            "requirements": {},  # {req_id: [element_ids]}
+            "proposal_failures": {}
         }
 
         # Simple index for retrieval
@@ -116,14 +122,7 @@ class UIFrameworkBuilder:
             # Retrieve relevant UI context
             context = self._retrieve_context(requirement, rid)
 
-            # LLM analysis
-            ui_proposal = self._analyze_requirement(context, rid)
-
-            # Validate and merge
-            self._merge_proposal(ui_proposal, rid)
-
-            # Update index
-            self._update_index(ui_proposal)
+            self._analyze_requirement(context, rid)
 
             # Save intermediate result
             if arc_dir and idx % 10 == 0:
@@ -207,26 +206,41 @@ class UIFrameworkBuilder:
         payload = {**self.tree.design_source(rid),
                    "api_responses": api_responses, **context, "_images": attachments}
 
-        # Call LLM with images if available
-        try:
-            response = self.model.generate_json(FRAMEWORK_ANALYSIS_PROMPT, payload)
-            proposal = response if isinstance(response, dict) else json.loads(response)
+        feedback = {}
+        for attempt in range(MAX_DESIGN_REPAIRS + 1):
+            response = None
+            try:
+                response = self.model.generate_json(FRAMEWORK_ANALYSIS_PROMPT, {**payload, **feedback})
+                proposal = json.loads(response) if isinstance(response, str) else response
+                self._validate_proposal(proposal)
+                candidate = self._candidate(proposal, rid)
+                errors = validate_ui_framework(candidate, self.tree.requirements)["errors"]
+                if not errors:
+                    self.framework.update(candidate)
+                    self._update_index(proposal)
+                    return
+            except ModelRequestError as error:
+                if not error.retryable:
+                    raise
+                errors = [{"type": "model_request", "error": str(error)}]
+            except (ValueError, IncompleteModelStreamError) as error:
+                if isinstance(error, json.JSONDecodeError) and response is None:
+                    response = error.doc
+                errors = [{"type": "invalid_ui_proposal", "error": str(error)}]
 
-            # Validate proposal structure
-            self._validate_proposal(proposal)
-
-            return proposal
-
-        except json.JSONDecodeError as e:
             if self.console:
-                self.console.show(f"Framework Builder | ERROR | {rid}",
-                                f"Failed to parse LLM response: {e}")
-            # Return empty proposal
-            return {}
-        except Exception as e:
-            if self.console:
-                self.console.show(f"Framework Builder | ERROR | {rid}", f"Analysis failed: {e}")
-            return {}
+                self.console.show(f"Framework Builder | {rid} | Proposal rejected",
+                                  f"Repair rounds used: {attempt}/{MAX_DESIGN_REPAIRS}\n"
+                                  + json.dumps(errors, ensure_ascii=False))
+            if attempt < MAX_DESIGN_REPAIRS:
+                feedback = proposal_feedback(attempt + 1, errors, response,
+                    target={"artifact": "ui_framework_proposal", "requirement_id": rid},
+                    response_contract="Return the complete local proposal for this requirement, with all required "
+                                      "new_pages, new_elements and reuse associations. update_elements applies "
+                                      "only to already accepted element IDs. Re-include any required elements "
+                                      "introduced by the rejected proposal in new_elements.")
+        self.framework["proposal_failures"][rid] = {"type": "ui_proposal_rejected",
+            "requirement_id": rid, "repair_attempts": MAX_DESIGN_REPAIRS, "diagnostics": errors}
 
     def _validate_proposal(self, proposal):
         """Validate LLM proposal structure."""
@@ -243,7 +257,8 @@ class UIFrameworkBuilder:
                 raise ValueError(f"{key} must contain element or page IDs")
 
         for update in proposal.get("update_elements", []):
-            if not isinstance(update, dict) or update.get("id") not in self.framework["elements"]:
+            if (not isinstance(update, dict) or not isinstance(update.get("id"), str)
+                    or update["id"] not in self.framework["elements"]):
                 raise ValueError("update_elements must reference existing element IDs")
             if update.keys() - {"id", "prop", "component", "mode"}:
                 raise ValueError("Element updates may change only prop, component and mode")
@@ -252,89 +267,60 @@ class UIFrameworkBuilder:
                     raise ValueError(f"{key} must be an object")
             validate_ui_element({**self.framework["elements"][update["id"]], **update})
 
-        # Validate new_pages structure
-        for page in proposal.get("new_pages", []):
-            required_page_fields = ["id", "name", "route", "root"]
-            for field in required_page_fields:
-                if field not in page:
-                    raise ValueError(f"Page missing required field: {field}")
-
-        # Validate new_elements structure
-        for elem in proposal.get("new_elements", []):
-            required_elem_fields = ["id", "type"] if elem.get("type") == "page" else ["id", "type", "parent"]
-            for field in required_elem_fields:
-                if field not in elem:
-                    raise ValueError(f"Element {elem.get('id', 'unknown')} missing required field: {field}")
-
-    def _merge_proposal(self, proposal, rid):
-        """Merge LLM proposal into the framework."""
-
-        for update in proposal.get("update_elements", []):
-            self.framework["elements"][update["id"]].update(update)
-
-        # 1. Add new pages
-        for page in proposal.get("new_pages", []):
-            page_id = page["id"]
-            if page_id not in self.framework["pages"]:
-                self.framework["pages"][page_id] = {
-                    "id": page_id,
-                    "name": page["name"],
-                    "route": page["route"],
-                    "root": page["root"],
-                    "requirements": [rid]
-                }
-                if self.console:
-                    self.console.show(f"Framework Builder | New Page | {page_id}",
-                                    f"Route: {page['route']}, Root: {page['root']}")
-            else:
-                # Page exists, add requirement association
-                if rid not in self.framework["pages"][page_id]["requirements"]:
-                    self.framework["pages"][page_id]["requirements"].append(rid)
-
-        # 2. Mark reused pages
-        for page_id in proposal.get("reuse_pages", []):
-            if page_id in self.framework["pages"]:
-                if rid not in self.framework["pages"][page_id]["requirements"]:
-                    self.framework["pages"][page_id]["requirements"].append(rid)
-                if self.console:
-                    self.console.show(f"Framework Builder | Reuse Page | {page_id}",
-                                    f"Adding requirement {rid}")
-
-        # 3. Add new elements
-        for elem in proposal.get("new_elements", []):
-            elem_id = elem["id"]
-            if elem_id not in self.framework["elements"]:
-                self.framework["elements"][elem_id] = {
-                    "id": elem_id,
-                    "type": elem["type"],
-                    "parent": elem.get("parent"),
-                    "mode": elem.get("mode", []),
-                    "component": elem.get("component", {}),
-                    "prop": elem.get("prop", {}),
-                    "data": [],
-                    "created_by": rid
-                }
-                if self.console:
-                    self.console.show(f"Framework Builder | New Element | {elem_id}",
-                                    f"Type: {elem['type']}, Parent: {elem.get('parent')}, Mode: {elem.get('mode', [])}")
-            else:
-                # Element exists - this shouldn't happen, but log it
-                if self.console:
-                    self.console.show(f"Framework Builder | WARNING | {elem_id}",
-                                    f"Element already exists, skipping")
-
-        # 4. Resolve references to known pages through their declared root elements.
-        elements = self.framework["elements"]
         pages = self.framework["pages"]
+        elements = self.framework["elements"]
+        for key, accepted, required, validate in (
+            ("new_pages", pages, ("id", "name", "route", "root"), validate_page),
+            ("new_elements", elements, ("id", "type"), None),
+        ):
+            seen = set()
+            for item in proposal.get(key, []):
+                if not isinstance(item, dict):
+                    raise ValueError(f"{key} must contain objects")
+                for field in required:
+                    if not isinstance(item.get(field), str) or not item[field].strip():
+                        raise ValueError(f"{key} entry {item.get('id', 'unknown')}: missing or invalid {field}")
+                identity = item["id"]
+                if identity in seen or identity in accepted:
+                    raise ValueError(f"{key}: ID {identity} is already declared; use a reuse or update entry")
+                seen.add(identity)
+                if validate:
+                    validate(item)
+                else:
+                    if item["type"] != "page" and "parent" not in item:
+                        raise ValueError(f"Element {identity} missing required field: parent")
+                    validate_ui_element({"parent": None, "mode": [], **item})
+
+        if unknown := set(proposal.get("reuse_pages", [])) - pages.keys():
+            raise ValueError(f"reuse_pages references unknown page IDs: {sorted(unknown)}")
+
+    def _candidate(self, proposal, rid):
+        """Apply only this requirement's changes to a copy of the accepted framework."""
+        pages = deepcopy(self.framework["pages"])
+        elements = dict(self.framework["elements"])
+        for update in proposal.get("update_elements", []):
+            elements[update["id"]] = {**elements[update["id"]], **update}
+        for page in proposal.get("new_pages", []):
+            pages[page["id"]] = {key: page[key] for key in ("id", "name", "route", "root")}
+            pages[page["id"]]["requirements"] = [rid]
+        for page_id in proposal.get("reuse_pages", []):
+            if rid not in pages[page_id]["requirements"]:
+                pages[page_id]["requirements"].append(rid)
+        for elem in proposal.get("new_elements", []):
+            elements[elem["id"]] = {
+                "id": elem["id"], "type": elem["type"], "parent": elem.get("parent"),
+                "mode": elem.get("mode", []), "component": elem.get("component", {}),
+                "prop": elem.get("prop", {}), "data": [], "created_by": rid,
+            }
+
         assigned = [page["root"] for page in pages.values() if rid in page["requirements"]]
         assigned.extend(element["id"] for element in proposal.get("new_elements", []))
         for element_id in [*proposal.get("reuse_elements", []), *proposal.get("requirement_elements", [])]:
             if element_id not in elements and element_id in pages:
-                root_id = pages[element_id]["root"]
-                if elements.get(root_id, {}).get("type") == "page":
-                    element_id = root_id
+                element_id = pages[element_id]["root"]
             assigned.append(element_id)
-        self.framework["requirements"][rid] = list(dict.fromkeys(assigned))
+        return {"pages": pages, "elements": elements,
+                "requirements": {**self.framework["requirements"], rid: list(dict.fromkeys(assigned))}}
 
     def _update_index(self, proposal):
         """Update search index with new pages."""

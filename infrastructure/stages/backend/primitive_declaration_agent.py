@@ -2,9 +2,11 @@
 
 import json
 from copy import deepcopy
+import re
 from .primitive_links import LINK_INSTRUCTION
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
+from infrastructure.stages.database.obligations.records import check_symbols
 
 
 PRIMITIVE_DECLARATION_PROMPT = """
@@ -84,6 +86,17 @@ class PrimitiveDeclarationAgent(BaseAgent):
         self.repairing = False
 
     def _declare(self, primitives, primitive):
+        identity, signature = primitive["id"], primitive["signature"]
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError("A primitive ID must be a nonempty string")
+        if not isinstance(signature, str) or not signature.strip():
+            raise ValueError(f"{identity}: supply a nonempty signature")
+        if primitive["type"] == "api" and not re.fullmatch(r"[A-Z]+\s+/(?!/)[^\s\\#]*", signature.strip()):
+            raise ValueError(f"{identity}: API signature must contain an HTTP method and full path")
+        refs = primitive["callees"] if primitive["type"] == "api" else primitive["callers"]
+        if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+            raise ValueError(f"{identity}: caller/callee references must be an array of primitive IDs")
+        check_symbols([primitive["data_obligation"]], self.schema)
         for index, previous in enumerate(primitives):
             if previous["id"] == primitive["id"]:
                 primitives[index] = primitive

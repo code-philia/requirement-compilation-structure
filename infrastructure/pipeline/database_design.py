@@ -136,6 +136,10 @@ class StartupDataAgent(DatabaseDesignAgent):
     """Map source data facts to insertion rows after schema refinement."""
 
     completion_tool_name = "finish_startup_data"
+    repair_response_contract = (
+        "Use upsert_insert_row with a complete record for each affected IR row ID. Leave other rows saved. "
+        "Use remove_insert_row or classify_data_source for a source-backed correction that requires it."
+    )
 
     def __init__(self, schema, inserts, **options):
         super().__init__(schema, {}, mode="startup data", **options)
@@ -395,6 +399,10 @@ class ObligationRecordingAgent(DatabaseDesignAgent):
     """Record obligations for a batch of requirements with locked schema."""
 
     completion_tool_name = "finish_batch_obligations"
+    repair_response_contract = (
+        "Use record_database_review with a complete review for the current requirement ID. Keep reviews "
+        "already recorded in this batch. Fix referenced startup rows with the insertion IR tools."
+    )
 
     def __init__(self, schema, sources, batch_nodes, visuals, stored, inserts,
                  authorization_by_requirement, workflow_by_requirement, **options):
@@ -503,6 +511,7 @@ After all requirements, call finish_batch_obligations.
     def finish_batch(self, summary):
         if self.cursor != len(self.batch_nodes):
             raise ValueError(f"Only recorded {self.cursor}/{len(self.batch_nodes)}")
+        self.inserts.validate()
         self.completed = {"summary": summary, "recorded": self.cursor}
         return self.completed
 

@@ -15,13 +15,13 @@ from pathlib import Path
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks
 
 from infrastructure.stages.backend.context import load_context, requirement_context
+from infrastructure.shared.agent.design_repairs import DesignRepairExhausted, run_design_tools
 from infrastructure.shared.models.text import TextModel
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 
 
 STAGE = 'design_backend'
-MAX_FIX_ITERATIONS = 5  # Maximum verification-fix cycles
 
 
 def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
@@ -252,126 +252,57 @@ def declare_primitives(
         model=TextModel(json_mode=False)
     )
 
-    # Run initial declaration
+    verification = None
+    req_obligation = requirement.get("db_obligation", {})
+
+    def review():
+        nonlocal verification
+        primitives = agent.get_primitives()
+        ids = [primitive["id"] for primitive in primitives]
+        if len(ids) != len(set(ids)):
+            return [{"error": "Each API and DB Access primitive must have a distinct ID"}]
+        by_type = {kind: {p["id"] for p in primitives if p["type"] == kind} for kind in ("api", "db_access")}
+        if links:
+            for row in links.records():
+                linked = row["primitive"]
+                by_type[linked["type"]].add(linked["id"])
+        unknown_references = []
+        for primitive in primitives:
+            field, target = ("callees", "db_access") if primitive["type"] == "api" else ("callers", "api")
+            if unknown := set(primitive.get(field, [])) - by_type[target]:
+                unknown_references.append({"primitive_id": primitive["id"], "error":
+                                           f"Unknown {field}: {', '.join(sorted(unknown))}"})
+        if unknown_references:
+            return unknown_references
+        verification = verify_primitive_obligations(req_obligation, primitives)
+        if verification["passed"]:
+            return None
+        return [{"error": format_verification_report(verification),
+                 "instruction": "Redeclare only the affected primitives using their existing IDs. "
+                                "To remove an extraneous declaration, use remove_primitive_ids in finish_declaration "
+                                "and correct any affected caller/callee references."}]
+
     try:
         agent.start({"requirement_id": requirement_id})
-
-        for turn in range(30):
-            if agent.finished:
-                break
-
-            message = agent.step()
-
-            if message.tool_calls:
-                agent.execute_tools(message)
-            else:
-                break
-
-        if not agent.finished:
-            return {
-                "status": "INCOMPLETE",
-                "phase": "phase1",
-                "error": "Agent did not finish declaration",
-                "primitives": agent.get_primitives(),
-                "fix_attempts": 0
-            }
-
-        primitives = agent.get_primitives()
-
-    except Exception as error:
-        return {
-            "status": "ERROR",
-            "phase": "phase1",
-            "error": str(error),
-            "primitives": [],
-            "fix_attempts": 0
-        }
-
-    # SUB-PHASE-1-1: Verify obligations
-    console.show(f'Stage 1 - Declaration | {requirement_id} | Verifying',
-                 'Checking obligation conservation')
-
-    req_obligation = requirement.get("db_obligation", {})
-    verification = verify_primitive_obligations(req_obligation, primitives)
-
-    fix_attempts = 0
-
-    while not verification["passed"] and fix_attempts < MAX_FIX_ITERATIONS:
-        fix_attempts += 1
-
-        console.show(
-            f'Stage 1 - Declaration | {requirement_id} | Fixing ({fix_attempts}/{MAX_FIX_ITERATIONS})',
-            'LLM fixing obligation issues'
+        fix_attempts = run_design_tools(
+            agent, "finish_declaration", target={"artifact": "backend_declarations", "requirement_id": requirement_id},
+            response_contract="Use declare_api_primitive or declare_db_access_primitive with all required fields "
+                              "for each affected ID. Redeclaring an ID replaces that record. Use finish_declaration's "
+                              "remove_primitive_ids only for an intentional removal during repair.",
+            is_finished=lambda: agent.finished,
+            reset=lambda: setattr(agent, "finished", False), max_turns=30, review=review,
+            on_repair=lambda: setattr(agent, "repairing", True),
         )
+    except DesignRepairExhausted as error:
+        return {"status": "INCOMPLETE", "phase": "phase1", "error": str(error),
+                "primitives": agent.get_primitives(), "obligation_verification": verification,
+                "fix_attempts": error.repair_attempts, "diagnostics": error.diagnostics}
+    except Exception as error:
+        return {"status": "ERROR", "phase": "phase1", "error": str(error), "primitives": agent.get_primitives()}
 
-        verification_report = format_verification_report(verification)
-
-        agent.messages.append({
-            "role": "user",
-            "content": f"""
-# OBLIGATION VERIFICATION FAILED
-
-{verification_report}
-
-## Instructions
-
-The existing declarations are still active. Redeclare only the primitives that need
-changes, using their existing IDs to update them, or add an ID for a missing primitive.
-If a primitive is genuinely extraneous, include its ID in finish_declaration's
-remove_primitive_ids and update any affected caller/callee references.
-Cover REQ.obligation with the APIs and keep each API.obligation = ∪(DBAccess.obligation)
-for its callees. Call finish_declaration to revalidate the combined declarations.
-"""
-        })
-
-        agent.finished = False
-        agent.repairing = True
-
-        try:
-            for turn in range(20):
-                if agent.finished:
-                    break
-
-                message = agent.step()
-
-                if message.tool_calls:
-                    agent.execute_tools(message)
-                else:
-                    break
-
-            if not agent.finished:
-                break
-
-            primitives = agent.get_primitives()
-            verification = verify_primitive_obligations(req_obligation, primitives)
-
-        except Exception as error:
-            console.show(f'Stage 1 - Declaration | {requirement_id} | Fix Error', str(error))
-            break
-
-    if verification["passed"]:
-        console.show(f'Stage 1 - Declaration | {requirement_id} | Verified',
-                     f'Obligation conservation verified')
-
-        return {
-            "status": "PRIMITIVES_DECLARED",
-            "phase": "phase1",
-            "primitives": primitives,
-            "obligation_verification": verification,
-            "fix_attempts": fix_attempts
-        }
-    else:
-        console.show(f'Stage 1 - Declaration | {requirement_id} | Incomplete',
-                     f'Verification failed after {fix_attempts} attempts')
-
-        return {
-            "status": "INCOMPLETE",
-            "phase": "phase1",
-            "error": "Obligation verification failed",
-            "primitives": primitives,
-            "obligation_verification": verification,
-            "fix_attempts": fix_attempts
-        }
+    console.show(f'Stage 1 - Declaration | {requirement_id} | Verified', 'Obligation conservation verified')
+    return {"status": "PRIMITIVES_DECLARED", "phase": "phase1", "primitives": agent.get_primitives(),
+            "obligation_verification": verification, "fix_attempts": fix_attempts}
 
 
 def complete_primitives(
@@ -389,6 +320,9 @@ def complete_primitives(
         declared_primitives: Primitives from Stage 1 - Declaration with signatures and obligations
     """
     from infrastructure.stages.backend.primitive_completion_agent import PrimitiveCompletionAgent
+    from infrastructure.stages.backend.primitive_obligation_verifier import (
+        format_verification_report, verify_primitive_obligations,
+    )
 
     declared_ids = [primitive["id"] for primitive in declared_primitives]
     if len(set(declared_ids)) != len(declared_ids):
@@ -407,52 +341,42 @@ def complete_primitives(
         model=TextModel(json_mode=False)
     )
 
+    def review():
+        completed = agent.get_completed_primitives()
+        completed_ids = [primitive["id"] for primitive in completed]
+        if sorted(completed_ids) != sorted(declared_ids):
+            return [{"error": "Completed primitive IDs do not match the declaration",
+                     "missing_ids": sorted(set(declared_ids) - set(completed_ids)),
+                     "unexpected_ids": sorted(set(completed_ids) - set(declared_ids))}]
+        verification = verify_primitive_obligations(requirement.get("db_obligation", {}), completed)
+        if not verification["passed"]:
+            return [{"error": format_verification_report(verification),
+                     "instruction": "Use update_related_primitive to repair the affected declarations, "
+                                    "then complete them against the corrected obligations."}]
+        return None
+
     try:
         task = {"requirement_id": requirement_id}
         agent.start(task)
-        agent.propose_completion(task)
-
-        for turn in range(30):
-            if agent.finished:
-                break
-
-            message = agent.step()
-            if message.tool_calls:
-                agent.execute_tools(message)
-            else:
-                break
-
-        if not agent.finished:
-            return {
-                "status": "INCOMPLETE",
-                "phase": "phase2",
-                "error": "Agent did not finish Stage 2 - Completion",
-                "primitives": agent.get_completed_primitives()
-            }
-
-        completed = agent.get_completed_primitives()
-
-        completed_ids = [primitive["id"] for primitive in completed]
-        if sorted(completed_ids) == sorted(declared_ids):
-            return {
-                "status": "COMPLETE",
-                "phase": "phase2",
-                "primitives": completed
-            }
-        return {
-            "status": "INCOMPLETE",
-            "phase": "phase2",
-            "error": "Completed primitive IDs do not match the declaration",
-            "primitives": completed
-        }
-
+        diagnostics = agent.propose_completion(task)
+        fix_attempts = run_design_tools(
+            agent, "finish_completion", target={"artifact": "backend_contracts", "requirement_id": requirement_id},
+            response_contract="Call complete_primitive with the full request/response and pre/postconditions "
+                              "for each missing or affected declaration ID. Keep accepted completions and their IDs. "
+                              "When available, use update_related_primitive for evidence-backed changes to existing "
+                              "declarations, then complete the affected IDs.",
+            is_finished=lambda: agent.finished,
+            reset=lambda: setattr(agent, "finished", False), max_turns=30, review=review, diagnostics=diagnostics,
+        )
+    except DesignRepairExhausted as error:
+        return {"status": "INCOMPLETE", "phase": "phase2", "error": str(error),
+                "primitives": agent.get_completed_primitives(), "diagnostics": error.diagnostics,
+                "completion_fix_attempts": error.repair_attempts}
     except Exception as error:
-        return {
-            "status": "ERROR",
-            "phase": "phase2",
-            "error": str(error),
-            "primitives": []
-        }
+        return {"status": "ERROR", "phase": "phase2", "error": str(error), "primitives": agent.get_completed_primitives()}
+
+    return {"status": "COMPLETE", "phase": "phase2", "primitives": agent.get_completed_primitives(),
+            "completion_fix_attempts": fix_attempts}
 
 
 def get_requirement_images(tree, requirement_id: str, compressed_images: dict) -> list:

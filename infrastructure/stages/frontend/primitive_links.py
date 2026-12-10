@@ -5,7 +5,7 @@ from copy import deepcopy
 from infrastructure.shared.agent import AgentTool
 from infrastructure.utils.files import save_json
 from .trigger_primitives import validate_trigger, validate_trigger_framework, extract_control_flow_obligations
-from .ui_primitives import validate_ui_element
+from .ui_primitives import parse_api_binding, validate_ui_element
 
 
 def refresh_ui_flows(ui, backend):
@@ -15,7 +15,7 @@ def refresh_ui_flows(ui, backend):
     for owner, analysis in ui.get("obligations", {}).items():
         elements = {eid: ui["elements"][eid] for eid in ui["requirements"].get(owner, []) if eid in ui["elements"]}
         api_ids = set(backend.get("requirements", {}).get(owner, []))
-        api_ids.update(mapping.split(".", 1)[0] for element in elements.values()
+        api_ids.update(parse_api_binding(mapping)[0] for element in elements.values()
                        for mapping in element.get("api_mapping", {}).values())
         apis = {aid: backend["apis"][aid] for aid in api_ids if aid in backend["apis"]}
         analysis["requirement_data_flow"] = UIObligationPropagator._summarize_flow(elements.values(), apis)
@@ -32,7 +32,7 @@ def frontend_consumers(tree, ui, triggers, rid):
     definitions = triggers.get("triggers", {})
     apis = {action["api"] for tid in trigger_ids for action in definitions.get(tid, {}).get("action", [])
             if action.get("kind") == "api" and action.get("api")}
-    apis.update(mapping.split(".", 1)[0] for eid in elements
+    apis.update(parse_api_binding(mapping)[0] for eid in elements
                 for mapping in ui.get("elements", {}).get(eid, {}).get("api_mapping", {}).values())
     owners = set()
     related_triggers = {}

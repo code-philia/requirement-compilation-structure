@@ -1,11 +1,10 @@
 """Native ER schema construction and requirement-driven schema/obligation refinement."""
 
 from copy import deepcopy
-import json
 import re
 
-from infrastructure.shared.agent import BaseAgent, AgentTool, AgentLoopExhausted
-from infrastructure.shared.models.streaming import IncompleteModelStreamError
+from infrastructure.shared.agent import BaseAgent, AgentTool
+from infrastructure.shared.agent.design_repairs import run_design_tools
 
 
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -347,22 +346,16 @@ class DatabaseDesignAgent(BaseAgent):
     def run(self, input, max_turns=20):
         self.input, self.completed = input, None
         self.start(input)
-        for _ in range(max_turns):
-            try:
-                # Thinking mode supports native tools with auto selection, but
-                # rejects forced tool_choice=required. Completion remains explicit.
-                message = self.step(tool_choice="auto")
-            except (ValueError, IncompleteModelStreamError) as error:
-                self.messages.append({"role": "user", "content": str(error) + " Return a smaller complete native tool batch."})
-                continue
-            if not message.tool_calls:
-                completion_tool = getattr(self,'completion_tool_name',"finish_schema" if self.mode == "er" else "submit_obligations")
-                self.messages.append({"role": "user", "content":
-                    f"The task is not complete. Use the native tools to perform the work, "
-                    f"then call {completion_tool}. A text-only answer does not submit a result."})
-                continue
-            results = self.execute_tools(message)
-            if self.completed is not None and all(json.loads(item["content"])["ok"] for item in results):
-                return self.completed
-            self.completed = None
-        raise AgentLoopExhausted(f"Database {self.mode} task exhausted {max_turns} turns; partial schema saved")
+        completion_tool = getattr(self, "completion_tool_name",
+                                  "finish_schema" if self.mode == "er" else "submit_obligations")
+        response_contract = getattr(self, "repair_response_contract", (
+            "Use upsert_entity for targeted changes to named tables. Retain unchanged entities and fields. "
+            "If finish_schema reports coverage issues, include the full requirement_support map for this task "
+            "in the next finish_schema call." if completion_tool == "finish_schema" else
+            "Use submit_obligations to submit the full requirement and step effects for the current requirement, "
+            "including every step ID. Its arguments replace the rejected obligation submission."
+        ))
+        run_design_tools(self, completion_tool, target={"artifact": f"database_{self.mode}", "task": input.get("task")},
+                         response_contract=response_contract, is_finished=lambda: self.completed is not None,
+                         reset=lambda: setattr(self, "completed", None), max_turns=max_turns)
+        return self.completed

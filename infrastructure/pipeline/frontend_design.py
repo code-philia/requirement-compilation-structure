@@ -110,7 +110,8 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         # Save Phase 2 output (final primitives)
         save_json(arc_dir / "ui_primitives.json", ui_primitives)
         obligation_verification = ui_primitives["obligation_verification"]
-        analysis_issues = [*ui_primitives["analysis_issues"], *backend["diagnostics"]]
+        framework_failures = ui_framework.get("proposal_failures", {})
+        analysis_issues = [*framework_failures.values(), *ui_primitives["analysis_issues"], *backend["diagnostics"]]
         console.show("Frontend Design | Phase 2 Complete" if not analysis_issues
                      else "Frontend Design | Phase 2 Warnings", f"Saved to: {arc_dir / 'ui_primitives.json'}")
         console.show("Frontend Design | Obligation Verification",
