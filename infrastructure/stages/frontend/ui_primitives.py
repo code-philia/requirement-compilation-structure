@@ -9,6 +9,42 @@ This module defines UI Element Primitives with their data obligations.
 
 import re
 
+APP_SHELL_ROOT = "UI-APP-SHELL"
+
+
+def layout_elements(framework):
+    """Return elements of the shared layout, independently of page ownership."""
+    shell = framework.get("app_shell")
+    if not shell:
+        return {}
+    elements = framework["elements"]
+    children = {}
+    for eid, element in elements.items():
+        children.setdefault(element.get("parent"), []).append(eid)
+    pending = [shell["root"]]
+    result = {}
+    while pending:
+        eid = pending.pop()
+        if eid in elements and eid not in result:
+            result[eid] = elements[eid]
+            pending.extend(reversed(children.get(eid, [])))
+    return result
+
+
+def page_candidates(pages, source, dependencies=(), limit=24):
+    """Rank canonical page IDs without sending the entire route inventory."""
+    text = str(source).casefold()
+    dependencies = set(dependencies)
+
+    def rank(item):
+        pid, page = item
+        route, name = page["route"].casefold(), page["name"].casefold()
+        mentioned = pid.casefold() in text or (route != "/" and route in text)
+        return (not mentioned, not (name and name in text),
+                not bool(dependencies.intersection(page.get("requirements", []))), pid)
+
+    return dict(sorted(pages.items(), key=rank)[:limit])
+
 
 def parse_api_binding(mapping: str) -> tuple[str, str, str]:
     """Split the binding while preserving dots in the primitive ID."""
@@ -30,8 +66,9 @@ UI_ELEMENT_SCHEMA = {
         },
         "parent": {
             "type": ["string", "null"],
-            "description": "Parent element ID. null for page roots, otherwise must reference an existing element ID"
+            "description": "Parent element ID. null for page or shared layout roots"
         },
+        "slot": {"type": "string", "description": "Unique region key on a direct child of the shared layout"},
         "mode": {
             "type": "array",
             "items": {"type": "string", "enum": ["user_read", "user_write"]},
@@ -95,7 +132,8 @@ PAGE_SCHEMA = {
             "type": "array",
             "items": {"type": "string"},
             "description": "List of requirement IDs associated with this page"
-        }
+        },
+        "layout": {"type": "string", "description": "Optional shared layout root ID"}
     },
     "required": ["id", "name", "route", "root"],
     "additionalProperties": False
@@ -123,11 +161,14 @@ def validate_ui_element(element: dict) -> None:
         raise ValueError(f"Element {element['id']} parent must be an element ID or null")
 
     # Validate parent reference
-    if element["type"] != "page" and element["parent"] is None:
+    root_type = element["type"] in ("page", "layout")
+    if not root_type and element["parent"] is None:
         raise ValueError(f"Non-page element {element['id']} must have a parent")
 
-    if element["type"] == "page" and element["parent"] is not None:
-        raise ValueError(f"Page element {element['id']} must have parent=null")
+    if root_type and element["parent"] is not None:
+        raise ValueError(f"Root element {element['id']} must have parent=null")
+    if "slot" in element and (not isinstance(element["slot"], str) or not element["slot"].strip()):
+        raise ValueError(f"Element {element['id']} slot must be a nonempty shared region key")
 
 
 def validate_page(page: dict) -> None:
@@ -142,6 +183,19 @@ def validate_page(page: dict) -> None:
         raise ValueError(f"Page route must start with '/': {page['route']}")
 
 
+def _menu_labels(element):
+    """Recognize a repeated literal navigation menu without conflating page-local controls."""
+    props = element.get("prop", {})
+    if element.get("type") not in ("menu", "nav", "navigation") or not isinstance(props, dict):
+        return ()
+    items = props.get("items", [])
+    if not isinstance(items, list):
+        return ()
+    names = [item.get("label") if isinstance(item, dict) else item for item in items]
+    labels = {name.strip() for name in names if isinstance(name, str) and name.strip()}
+    return tuple(sorted(labels)) if len(labels) >= 3 else ()
+
+
 def validate_ui_framework(framework: dict, requirements: dict) -> dict:
     """Validate the entire UI framework structure.
 
@@ -152,6 +206,11 @@ def validate_ui_framework(framework: dict, requirements: dict) -> dict:
     warnings = []
 
     elements = framework.get("elements", {})
+    shell = framework.get("app_shell") or {}
+    shell_root = shell.get("root")
+    if shell and (shell_root != APP_SHELL_ROOT or elements.get(shell_root, {}).get("type") != "layout"):
+        errors.append({"type": "invalid_app_shell", "expected_root": APP_SHELL_ROOT})
+    route_layouts = {}
     # Check all pages
     for page_id, page in framework.get("pages", {}).items():
         try:
@@ -165,9 +224,18 @@ def validate_ui_framework(framework: dict, requirements: dict) -> dict:
             errors.append({"type": "missing_root", "page_id": page_id, "root_id": root_id})
         elif elements[root_id]["type"] != "page":
             errors.append({"type": "invalid_page_root", "page_id": page_id, "root_id": root_id})
+        if "layout" in page and (not shell_root or page["layout"] != shell_root):
+            errors.append({"type": "invalid_page_layout", "page_id": page_id, "accepted_root": shell_root})
+        if shell_root and isinstance(page.get("route"), str):
+            route = page["route"].split("?", 1)[0]
+            previous = route_layouts.setdefault(route, (page_id, page.get("layout")))
+            if previous[1] != page.get("layout"):
+                errors.append({"type": "conflicting_route_layout", "route": route,
+                               "page_id": page_id, "existing_page_id": previous[0]})
 
     # Check all elements
     element_ids = elements.keys()
+    slots = {}
     for elem_id, elem in elements.items():
         try:
             validate_ui_element(elem)
@@ -179,6 +247,48 @@ def validate_ui_framework(framework: dict, requirements: dict) -> dict:
         parent = elem.get("parent")
         if parent is not None and parent not in element_ids:
             errors.append({"type": "missing_parent", "element_id": elem_id, "parent_id": parent})
+        if elem["type"] == "layout" and elem_id != shell_root:
+            errors.append({"type": "unregistered_layout", "element_id": elem_id, "accepted_root": shell_root})
+        if shell_root and parent == shell_root and not elem.get("slot"):
+            errors.append({"type": "missing_layout_slot", "element_id": elem_id})
+        if slot := elem.get("slot"):
+            if not shell_root or parent != shell_root:
+                errors.append({"type": "invalid_layout_slot", "element_id": elem_id, "accepted_root": shell_root})
+            elif slot in slots:
+                errors.append({"type": "duplicate_layout_slot", "slot": slot, "element_id": elem_id,
+                               "reuse_element_id": slots[slot]})
+            else:
+                slots[slot] = elem_id
+    if shell and not slots:
+        errors.append({"type": "empty_app_shell", "root": shell_root})
+
+    known_routes = {page["route"] for page in framework.get("pages", {}).values()
+                    if isinstance(page.get("route"), str)}
+    shared = layout_elements(framework)
+    shared_menus = {labels: eid for eid, elem in shared.items() if (labels := _menu_labels(elem))}
+    if shared_menus:
+        shared_pages = {page["root"] for page in framework.get("pages", {}).values()
+                        if page.get("layout") == shell_root and isinstance(page.get("root"), str)}
+        for eid, element in elements.items():
+            if eid in shared or not (reuse := shared_menus.get(_menu_labels(element))):
+                continue
+            ancestors = set()
+            current = eid
+            while isinstance(current, str) and current in elements and current not in ancestors:
+                ancestors.add(current)
+                current = elements[current].get("parent")
+            if ancestors & shared_pages:
+                errors.append({"type": "duplicate_shared_navigation", "element_id": eid, "reuse_element_id": reuse})
+    for elem_id, elem in shared.items():
+        props = elem.get("prop", {})
+        if not isinstance(props, dict) or "target_route" not in props:
+            continue
+        route = props["target_route"]
+        if not isinstance(route, str) or not route.startswith("/") or route.startswith("//"):
+            errors.append({"type": "invalid_menu_target", "element_id": elem_id, "route": route})
+        elif route not in known_routes:
+            warnings.append({"type": "pending_menu_target", "element_id": elem_id, "route": route,
+                             "requirement_id": elem.get("created_by")})
 
     visited = set()
     for elem_id in elements:
@@ -214,24 +324,21 @@ def validate_ui_framework(framework: dict, requirements: dict) -> dict:
     }
 
 
-def build_element_tree(framework: dict, root_id: str) -> dict:
-    """Build a tree structure starting from a root element.
-
-    Returns:
-        Nested dict representing the element hierarchy
-    """
+def build_element_tree(framework: dict, root_id: str, limit=32) -> dict:
+    """Build a bounded outline of an existing page, keeping parent IDs intact."""
     elements = framework.get("elements", {})
-
     if root_id not in elements:
         return {}
-
-    root = dict(elements[root_id])
-    root["children"] = []
-
-    # Find all children
-    for elem_id, elem in elements.items():
-        if elem.get("parent") == root_id:
-            child_tree = build_element_tree(framework, elem_id)
-            root["children"].append(child_tree)
-
-    return root
+    children = {}
+    for eid, element in elements.items():
+        children.setdefault(element.get("parent"), []).append(eid)
+    outline = {root_id: dict(elements[root_id], children=[])}
+    pending = [root_id]
+    for parent in pending:
+        for eid in children.get(parent, []):
+            if len(outline) >= limit:
+                return outline[root_id]
+            outline[eid] = dict(elements[eid], children=[])
+            outline[parent]["children"].append(outline[eid])
+            pending.append(eid)
+    return outline[root_id]

@@ -71,6 +71,8 @@ class UIObligationPropagator:
             "requirements": deepcopy(framework["requirements"]),
             "obligations": {}
         }
+        if framework.get("app_shell"):
+            self.ui_primitives["app_shell"] = dict(framework["app_shell"])
 
     def propagate(self, arc_dir):
         """Propagate obligations for all requirements with retry."""

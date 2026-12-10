@@ -111,7 +111,9 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         save_json(arc_dir / "ui_primitives.json", ui_primitives)
         obligation_verification = ui_primitives["obligation_verification"]
         framework_failures = ui_framework.get("proposal_failures", {})
-        analysis_issues = [*framework_failures.values(), *ui_primitives["analysis_issues"], *backend["diagnostics"]]
+        pending_navigation = [issue for issue in validation.get("warnings", []) if issue["type"] == "pending_menu_target"]
+        analysis_issues = [*framework_failures.values(), *pending_navigation,
+                           *ui_primitives["analysis_issues"], *backend["diagnostics"]]
         console.show("Frontend Design | Phase 2 Complete" if not analysis_issues
                      else "Frontend Design | Phase 2 Warnings", f"Saved to: {arc_dir / 'ui_primitives.json'}")
         console.show("Frontend Design | Obligation Verification",
@@ -126,6 +128,8 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             "elements": ui_primitives.get("elements", {}),
             "requirements": ui_primitives.get("requirements", {})
         }
+        if ui_primitives.get("app_shell"):
+            legacy_ui_design["app_shell"] = ui_primitives["app_shell"]
         save_json(arc_dir / "ui_design.json", legacy_ui_design)
 
         # Phase 3: Trigger Design (NEW)

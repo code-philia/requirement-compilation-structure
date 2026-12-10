@@ -13,6 +13,8 @@ from infrastructure.stages.frontend.primitive_links import FrontendLinks, fronte
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.frontend.implementation_agent import FrontendImplementationAgent
 from infrastructure.stages.frontend.implementation_tests import FrontendImplementationWithTests
+from infrastructure.stages.frontend.shared_layout import SHELL_COMPONENT, publish_shared_layout
+from infrastructure.stages.frontend.ui_primitives import layout_elements, page_candidates
 from infrastructure.stages.frontend.integration_repair import (
     confirmed_backend_failure, inspect_chain, repair_backend, report_chain,
 )
@@ -239,8 +241,26 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
 
     backend_sources = BackendApiSources(output_dir)
     recheck_after_repair = set()
+    recheck_after_layout = set()
     links = FrontendLinks(tree, ui_primitives, trigger_primitives,
                           {aid: variants[0]["primitive"] for aid, variants in api_contracts.items() if variants}, arc_dir)
+    app_shell = ui_primitives.get("app_shell")
+    shared_ids = layout_elements(ui_primitives)
+    shell_path = output_dir / SHELL_COMPONENT
+    layout_consumers = {owner for page in ui_primitives["pages"].values() if page.get("layout")
+                        for owner in page.get("requirements", [])}
+
+    def shell_sources():
+        return {path.name: path.read_bytes() for path in shell_path.parent.glob("AppShell.*") if path.is_file()}
+
+    def check_build(require_layout=False):
+        if app_shell and (require_layout or shell_path.is_file()):
+            if not publish_shared_layout(output_dir, ui_primitives):
+                return {"status": "FAILED", "error": "Wire Application through app-layout.generated in the app entry."}
+            if require_layout and not shell_path.is_file():
+                return {"status": "FAILED", "error": f"Implement the shared AppShell export in {SHELL_COMPONENT}."}
+        return verify_frontend_build(output_dir / "frontend", console)
+
     order, visits, invalidated = list(tree.leaves), {}, set()
     change_cursor = 0
     for idx, rid in enumerate(order, 1):
@@ -325,14 +345,40 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         pages = {page_id: page for page_id, page in ui_primitives.get("pages", {}).items()
                  if page_id in page_ids or page.get("root") in ancestors}
         if warnings and not pages:
-            pages = ui_primitives.get("pages", {})
+            pages = page_candidates(ui_primitives.get("pages", {}), requirement, tree.leaf_dependencies[rid])
         
         entry["ui_elements"] = len(ui_elements)
         entry["triggers"] = len(triggers)
         entry["pages"] = len(pages)
         
         # Implement using frontend agent with global error analysis
+        edits = app_shell.get("edits", {}).get(rid, []) if app_shell else []
+        requires_layout = rid in layout_consumers or bool(edits)
+        shell_before = shell_sources() if app_shell else {}
         try:
+            images = requirement_image_records(tree, rid)
+            layout_context = None
+            if app_shell:
+                missing_shell = shell_path.name not in shell_before
+                editable = bool(edits) or (requires_layout and missing_shell)
+                reference = app_shell.get("reference")
+                current_reference = bool(reference) and any(image.get("reference") == reference for image in images)
+                if editable:
+                    if reference:
+                        images.append({"reference": reference})
+                    if missing_shell:
+                        initial = app_shell.get("edits", {}).get(app_shell["requirement_id"], [])
+                        for eid in initial:
+                            ui_elements.setdefault(eid, ui_primitives["elements"][eid])
+                layout_context = {"root": app_shell["root"], "editable": editable,
+                                  "element_edits": edits, "used_by_current_requirement": rid in layout_consumers,
+                                  "regions": [{"id": eid, "slot": element["slot"]}
+                                              for eid, element in shared_ids.items() if "slot" in element]}
+                if reference and (editable or current_reference):
+                    layout_context.update(reference=reference, reference_also_for_requirement=current_reference)
+                if requires_layout:
+                    entry["layout"] = app_shell["root"]
+                    publish_shared_layout(output_dir, ui_primitives)
             contracts = {api_id: api_contracts.get(api_id, []) for api_id in sorted(api_ids)}
             agent = FrontendImplementationAgent(
                 requirement_id=rid,
@@ -349,7 +395,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 api_implementations={api_id: backend_sources.locate(api_id, variants)
                                      for api_id, variants in contracts.items()},
                 design_warnings=warnings,
-                image_records=requirement_image_records(tree, rid),
+                image_records=images,
+                shared_layout=layout_context,
                 acceptance_specs=test_manager.prompt_specs(rid),
                 max_turns=max_turns
             )
@@ -374,7 +421,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     console.show(f'Frontend Implementation | {rid} - Verifying build',
                                 f'Running npm run build (attempt {build_iteration + 1}/{max_build_iterations + 1})')
 
-                    build_result = verify_frontend_build(output_dir / "frontend", console)
+                    build_result = check_build(requires_layout)
                     entry["build"] = build_result
 
                     if build_result["status"] == "PASSED":
@@ -457,7 +504,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                             console.show(f'Frontend Implementation | {rid} - No test fix applied',
                                          fix_result.get("error", "No files changed; keeping the current E2E result"))
                             break
-                        entry["build"] = verify_frontend_build(output_dir / "frontend", console)
+                        entry["build"] = check_build(requires_layout)
                         if entry["build"]["status"] == "FAILED":
                             console.show(f'Frontend Implementation | {rid} - Repairing build after test fix',
                                          entry["build"].get("stderr") or entry["build"].get("error", "Build failed"))
@@ -465,7 +512,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                                   console=console, max_turns=repair_turns)
                             changed_paths.update(build_fix.get("changed_paths", []))
                             if _has_changes(build_fix):
-                                entry["build"] = verify_frontend_build(output_dir / "frontend", console)
+                                entry["build"] = check_build(requires_layout)
                             if entry["build"]["status"] == "FAILED":
                                 entry["status"] = "BUILD_FAILED"
                                 break
@@ -563,6 +610,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         str(error)[:100])
         
         report["requirements"][rid] = entry
+        if app_shell and shell_sources() != shell_before:
+            recheck_after_layout.update(owner for owner in layout_consumers - {rid}
+                                        if report["requirements"].get(owner, {}).get("status") == "COMPLETE")
         
         changes = links.changes[change_cursor:]
         change_cursor += len(changes)
@@ -581,10 +631,10 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         save_json(arc_dir / 'frontend_implementation.json', report)
     
     recheck = [rid for rid in report["requirements"]
-               if (rid in reused or rid in recheck_after_repair) and report["requirements"][rid]["status"] in
+               if (rid in reused or rid in recheck_after_repair or rid in recheck_after_layout) and report["requirements"][rid]["status"] in
                                     {"COMPLETE", "TESTS_FAILED", "TESTS_PREREQUISITE_FAILED", "TEST_EXECUTION_FAILED"}]
     if recheck:
-        build = verify_frontend_build(output_dir / "frontend", console)
+        build = check_build(bool(set(recheck) & layout_consumers))
         for rid in recheck:
             entry = report["requirements"][rid]
             was_complete = entry["status"] == "COMPLETE"
@@ -605,6 +655,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         result["status"], "TEST_EXECUTION_FAILED")
             if rid in recheck_after_repair:
                 entry["rechecked_after_backend_repair"] = True
+            if rid in recheck_after_layout:
+                entry["rechecked_after_layout_change"] = True
             is_complete = entry["status"] == "COMPLETE"
             report["summary"]["completed"] += int(is_complete) - int(was_complete)
             report["summary"]["failed"] += int(was_complete) - int(is_complete)

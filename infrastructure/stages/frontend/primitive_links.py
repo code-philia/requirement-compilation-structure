@@ -5,7 +5,7 @@ from copy import deepcopy
 from infrastructure.shared.agent import AgentTool
 from infrastructure.utils.files import save_json
 from .trigger_primitives import validate_trigger, validate_trigger_framework, extract_control_flow_obligations
-from .ui_primitives import parse_api_binding, validate_ui_element
+from .ui_primitives import layout_elements, parse_api_binding, validate_ui_element
 
 
 def refresh_ui_flows(ui, backend):
@@ -25,28 +25,37 @@ def refresh_ui_flows(ui, backend):
             for eid, element in elements.items()}
 
 
-def frontend_consumers(tree, ui, triggers, rid):
-    """Recall other consumers of the UI, triggers and APIs touched by a requirement."""
+def frontend_consumers(tree, ui, triggers, rid, extra_trigger_ids=()):
+    """Recall a bounded set of direct consumers for model context."""
     elements = set(ui.get("requirements", {}).get(rid, []))
-    trigger_ids = set(triggers.get("requirements", {}).get(rid, []))
+    trigger_ids = set(triggers.get("requirements", {}).get(rid, [])) | set(extra_trigger_ids)
     definitions = triggers.get("triggers", {})
     apis = {action["api"] for tid in trigger_ids for action in definitions.get(tid, {}).get("action", [])
             if action.get("kind") == "api" and action.get("api")}
     apis.update(parse_api_binding(mapping)[0] for eid in elements
                 for mapping in ui.get("elements", {}).get(eid, {}).get("api_mapping", {}).values())
-    owners = set()
+    direct_owners = {owner for owner, ids in ui.get("requirements", {}).items() if elements.intersection(ids)}
+    owners = set(direct_owners)
     related_triggers = {}
     for owner, ids in triggers.get("requirements", {}).items():
         for tid in ids:
             trigger = definitions.get(tid, {})
             used = {action.get("api") for action in trigger.get("action", []) if action.get("kind") == "api"}
-            if tid in trigger_ids or trigger.get("source") in elements or apis & used:
+            if tid in trigger_ids or trigger.get("source") in elements:
+                direct_owners.add(owner)
                 owners.add(owner)
                 related_triggers[tid] = trigger
-    owners.update(owner for owner, ids in ui.get("requirements", {}).items() if elements & set(ids))
+            elif apis & used:
+                owners.add(owner)
+                related_triggers[tid] = trigger
     owners.discard(rid)
-    return {"requirements": {owner: tree.design_source(owner) for owner in sorted(owners)},
-            "triggers": related_triggers,
+    selected = sorted(owners, key=lambda owner: (owner not in direct_owners, owner))[:6]
+    requirements = {owner: {key: value if key in {"requirement_id", "requirement_name"} else str(value)[:1200]
+                            for key, value in tree.design_source(owner).items()} for owner in selected}
+    selected_triggers = sorted(related_triggers, key=lambda tid: (
+        tid not in trigger_ids and related_triggers[tid].get("source") not in elements, tid))[:16]
+    return {"requirements": requirements,
+            "triggers": {tid: related_triggers[tid] for tid in selected_triggers},
             "instruction": "Preserve these consumers when changing shared UI, state, API clients or triggers. "
                            "Update affected call sites together using the supplied contracts."}
 
@@ -69,6 +78,11 @@ class FrontendLinks:
             if not reason.strip() or not changes or changes.keys() - allowed:
                 raise ValueError(f"Supply a reason and a partial update using {sorted(allowed)}")
             previous = collection[primitive_id]
+            shell = self.ui.get("app_shell") or {}
+            if shell:
+                edited_id = previous.get("source") if kind == "trigger" else primitive_id
+                if edited_id in layout_elements(self.ui) and rid not in shell.get("edits", {}):
+                    raise ValueError("This requirement reuses the shared layout. Update it through a layout contributor.")
             candidate = {**previous, **deepcopy(changes)}
             if kind == "trigger":
                 validate_trigger(candidate, self.ui["elements"], self.apis, self.ui.get("pages", {}))
@@ -111,6 +125,8 @@ class FrontendLinks:
             save_json(self.arc_dir / ("ui_primitives.json" if kind == "ui" else "trigger_primitives.json"), artifact)
             legacy_name = "ui_design.json" if kind == "ui" else "trigger_design.json"
             legacy_keys = ("pages", "elements", "requirements") if kind == "ui" else ("triggers", "requirements", "steps")
+            if kind == "ui" and shell:
+                legacy_keys += ("app_shell",)
             save_json(self.arc_dir / legacy_name, {key: artifact.get(key, {}) for key in legacy_keys})
             return {"status": "updated", **change, "related_triggers": {
                 tid: self.triggers["triggers"][tid] for tid in sorted(trigger_ids)},

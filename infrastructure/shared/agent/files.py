@@ -43,7 +43,8 @@ def editable_application_path(output, relative):
             "backend/src/db/initialize.ts", "backend/src/db/seed.ts"}):
         return False
     if relative.startswith("frontend/src/"):
-        return relative not in {"frontend/src/ui-runtime.ts", "frontend/src/design-system.tsx", "frontend/src/components/accessibility.tsx"}
+        return relative not in {"frontend/src/ui-runtime.ts", "frontend/src/design-system.tsx",
+                                "frontend/src/components/accessibility.tsx", "frontend/src/app-layout.generated.tsx"}
     if relative.startswith("backend/src/"):
         return (relative in SHARED_SOURCES or relative.startswith('backend/src/auth/') or (
             not (templates / relative).is_file() and not (login_templates / relative).is_file()

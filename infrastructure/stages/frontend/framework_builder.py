@@ -5,11 +5,15 @@ and building up pages and UI elements with proper hierarchy.
 """
 
 from copy import deepcopy
+from difflib import get_close_matches
 import json
 
 from infrastructure.stages.backend.primitive_links import fields
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.ui_primitives import (
+    APP_SHELL_ROOT,
+    layout_elements,
+    page_candidates,
     validate_ui_framework,
     validate_ui_element,
     validate_page,
@@ -21,21 +25,39 @@ from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.stages.requirements.images import read_compressed, attach_images, requirement_image_records
 from infrastructure.utils.files import save_json
 
+from .screenshot_guidance import SCREENSHOT_GUIDANCE
+
 
 # Phase 1 Prompt: UI Framework Construction
 FRAMEWORK_ANALYSIS_PROMPT = """Design the UI structure needed to carry out the requirement's scenarios.
 Give users an entry to each required page or dialog and include the controls and feedback
-states needed to complete actions and see their results. Use screenshots for the visual
-hierarchy, layout, navigation, labels and component choices. Use the requirement and API
-responses to decide which behavior and data-backed fields the UI exposes. Example values
-in screenshots are visual reference and belong outside static component props.
-Read requirement_description and the ordered Given/When/Then in scenarios. Include
-search/filter controls, pagination, form actions, status and error states when required.
+states needed to complete actions and see their results. Read requirement_description
+and the ordered Given/When/Then in scenarios. Use API responses to decide which
+data-backed fields the UI exposes. Include search/filter controls, pagination, form
+actions, status and error states when required.
+""" + SCREENSHOT_GUIDANCE + """
+Express the observed hierarchy through the existing page roots, parent links, components
+and static props. Give required controls stable element IDs. Group visual details that
+do not need independent behavior or data as props on their enclosing component.
 
 Inspect existing_pages, relevant_pages and dependency_ui before introducing a route or
-control. For related business pages that share navigation, plan a shared shell and reuse
-its menu, header or sidebar. If the scenario describes only business operations, use the
-reference navigation to recover the shell and the entry to each supported page. Give a
+control. Use shared_layout as the authoritative reference for application chrome.
+When the current source supports a persistent app header or sidebar for the first time,
+declare "app_shell": {"reference": "one supplied image reference"} (use {} for text evidence).
+That reserves the host-owned UI-APP-SHELL root. Place shared regions under that root as
+ordinary new_elements. Mark each direct shared region with a stable slot, for example
+primary_navigation or account_menu. Put nesting and placement in the existing element
+tree and props. Start with evidenced chrome and extend the same regions later by ID.
+Use primary_navigation for the persistent main menu whether it sits above or beside
+the page. Use a separate slot only for a distinct shared region.
+Use new_pages[].use_app_shell=true to use it, or list exact existing page IDs in
+layout_pages when later evidence supports attaching an earlier page. Authentication,
+embedded documents and other independent pages omit the flag. Page roots stay separate.
+Page-local tabs, filters and menus are ordinary children of the page; keep only the
+app-wide version of app chrome. An existing shared slot must be reused or updated by
+its supplied ID. Add new navigation items beneath the accepted region ID. When a
+source-backed menu destination has no accepted page yet, keep its local pathname in
+prop.target_route for later binding. Give a
 home or workbench its source-backed links or shortcuts. Keep routes and navigation
 consistent with the source. Keep static labels and component
 props in prop, and leave data bindings and event behavior for later design phases.
@@ -145,15 +167,18 @@ class UIFrameworkBuilder:
     def _retrieve_context(self, requirement, rid):
         """Retrieve relevant UI context for this requirement."""
 
-        # 1. Global summary: all existing pages (compact)
+        source = self.tree.design_source(rid)
+        dependencies = self.tree.leaf_dependencies.get(rid, set())
+        candidates = page_candidates(self.framework["pages"], source, dependencies)
         existing_pages = [
             {
                 "id": pid,
                 "name": page["name"],
                 "route": page["route"],
-                "requirements": page.get("requirements", [])
+                "root": page["root"],
+                **({"layout": page["layout"]} if "layout" in page else {}),
             }
-            for pid, page in self.framework["pages"].items()
+            for pid, page in candidates.items()
         ]
 
         # 2. Semantic search for relevant pages
@@ -175,24 +200,40 @@ class UIFrameworkBuilder:
         # Recall all data-related requirements in addition to explicit dependencies.
         own_apis = set(self.backend.get("requirements", {}).get(rid, []))
         symbols = set().union(*(fields(self.backend["apis"][aid]) for aid in own_apis if aid in self.backend["apis"]))
-        related = set(self.tree.leaf_dependencies.get(rid, []))
+        related = set(dependencies)
         for owner, api_ids in self.backend.get("requirements", {}).items():
             if owner != rid and (own_apis.intersection(api_ids) or any(
                     symbols & fields(self.backend["apis"].get(aid, {})) for aid in api_ids)):
                 related.add(owner)
-        dependency_ui = {}
-        for dep_rid in sorted(related):
-            if dep_rid in self.framework["requirements"]:
-                for elem_id in self.framework["requirements"][dep_rid]:
-                    if elem_id in self.framework["elements"]:
-                        dependency_ui[elem_id] = self.framework["elements"][elem_id]
+        page_owners = dict.fromkeys(owner for page in candidates.values() for owner in page.get("requirements", []))
+        selected = [owner for owner in dict.fromkeys([*page_owners, *sorted(related)])
+                    if owner in related and owner in self.framework["requirements"]][:6]
+        dependency_ids = list(dict.fromkeys(eid for owner in selected
+                                           for eid in self.framework["requirements"][owner]))[:48]
+        shared = layout_elements(self.framework)
+        # Keep insertion order for the root and major regions, then favor task-specific IDs.
+        query = str(source).casefold()
+        shared_ids = sorted(shared, key=lambda eid: (
+            eid != APP_SHELL_ROOT and shared[eid].get("parent") != APP_SHELL_ROOT,
+            not any(str(value).casefold() in query for value in (
+                eid, shared[eid].get("prop", {}).get("label"),
+                shared[eid].get("prop", {}).get("target_route")) if value),
+        ))[:48]
 
         return {
             "existing_pages": existing_pages,
             "relevant_pages": relevant_pages,
-            "dependency_ui": dependency_ui,
-            "related_requirements": {owner: self.tree.design_source(owner) for owner in sorted(related)}
+            "dependency_ui": {eid: self.framework["elements"][eid] for eid in dependency_ids if eid not in shared},
+            "related_requirements": {owner: self.tree.requirements[owner]["name"] for owner in selected},
+            "shared_layout": {"root": APP_SHELL_ROOT, "accepted": bool(shared),
+                              "elements": [self._shared_element(shared[eid]) for eid in shared_ids]},
         }
+
+    @staticmethod
+    def _shared_element(element):
+        return {**{key: element[key] for key in ("id", "type", "parent", "slot") if key in element},
+                **{key: element["prop"][key] for key in ("label", "placement", "target_route")
+                   if key in element["prop"]}}
 
     def _analyze_requirement(self, context, rid):
         """Use LLM to analyze requirement and generate UI proposal."""
@@ -202,7 +243,16 @@ class UIFrameworkBuilder:
                          if (api := self.backend.get("apis", {}).get(aid)) is not None}
 
         # Prepare UI reference images if available
-        attachments = attach_images(self.compressed_images, requirement_image_records(self.tree, rid)) if self.compressed_images else []
+        records = requirement_image_records(self.tree, rid)
+        reference = self.framework.get("app_shell", {}).get("reference")
+        if reference in self.compressed_images:
+            context = {**context, "shared_layout": {
+                **context["shared_layout"],
+                "reference": reference,
+                "reference_also_for_requirement": any(record.get("reference") == reference for record in records),
+            }}
+            records.append({"reference": reference})
+        attachments = attach_images(self.compressed_images, records)
         payload = {**self.tree.design_source(rid),
                    "api_responses": api_responses, **context, "_images": attachments}
 
@@ -212,7 +262,7 @@ class UIFrameworkBuilder:
             try:
                 response = self.model.generate_json(FRAMEWORK_ANALYSIS_PROMPT, {**payload, **feedback})
                 proposal = json.loads(response) if isinstance(response, str) else response
-                self._validate_proposal(proposal)
+                self._validate_proposal(proposal, {record["reference"] for record in records if record.get("reference")})
                 candidate = self._candidate(proposal, rid)
                 errors = validate_ui_framework(candidate, self.tree.requirements)["errors"]
                 if not errors:
@@ -242,24 +292,25 @@ class UIFrameworkBuilder:
         self.framework["proposal_failures"][rid] = {"type": "ui_proposal_rejected",
             "requirement_id": rid, "repair_attempts": MAX_DESIGN_REPAIRS, "diagnostics": errors}
 
-    def _validate_proposal(self, proposal):
+    def _validate_proposal(self, proposal, references):
         """Validate LLM proposal structure."""
         if not isinstance(proposal, dict):
             raise ValueError("UI proposal must be an object")
-        fields = {"reuse_pages", "new_pages", "new_elements", "reuse_elements", "requirement_elements", "update_elements"}
-        if unknown := proposal.keys() - fields:
+        arrays = {"reuse_pages", "new_pages", "new_elements", "reuse_elements", "requirement_elements",
+                  "update_elements", "layout_pages"}
+        if unknown := proposal.keys() - arrays - {"app_shell"}:
             raise ValueError(f"Unknown UI proposal fields: {sorted(unknown)}")
-        for key in fields:
+        for key in arrays:
             if not isinstance(proposal.get(key, []), list):
                 raise ValueError(f"{key} must be an array")
-        for key in ("reuse_pages", "reuse_elements", "requirement_elements"):
+        for key in ("reuse_pages", "reuse_elements", "requirement_elements", "layout_pages"):
             if not all(isinstance(value, str) and value.strip() for value in proposal.get(key, [])):
                 raise ValueError(f"{key} must contain element or page IDs")
 
         for update in proposal.get("update_elements", []):
-            if (not isinstance(update, dict) or not isinstance(update.get("id"), str)
-                    or update["id"] not in self.framework["elements"]):
-                raise ValueError("update_elements must reference existing element IDs")
+            if not isinstance(update, dict) or not isinstance(update.get("id"), str):
+                raise ValueError("update_elements entries need an accepted element ID")
+            self._check_references("update_elements", [update["id"]], self.framework["elements"])
             if update.keys() - {"id", "prop", "component", "mode"}:
                 raise ValueError("Element updates may change only prop, component and mode")
             for key in ("prop", "component"):
@@ -269,6 +320,14 @@ class UIFrameworkBuilder:
 
         pages = self.framework["pages"]
         elements = self.framework["elements"]
+        if "app_shell" in proposal:
+            if self.framework.get("app_shell"):
+                raise ValueError(f"Application layout already exists. Reuse {APP_SHELL_ROOT} and its accepted slots.")
+            shell = proposal["app_shell"]
+            if not isinstance(shell, dict) or shell.keys() - {"reference"}:
+                raise ValueError("app_shell must be an object with an optional supplied image reference")
+            if "reference" in shell and (not isinstance(shell["reference"], str) or shell["reference"] not in references):
+                raise ValueError("app_shell.reference must name a screenshot from the supplied UI evidence")
         for key, accepted, required, validate in (
             ("new_pages", pages, ("id", "name", "route", "root"), validate_page),
             ("new_elements", elements, ("id", "type"), None),
@@ -286,23 +345,52 @@ class UIFrameworkBuilder:
                 seen.add(identity)
                 if validate:
                     validate(item)
+                    if "use_app_shell" in item and not isinstance(item["use_app_shell"], bool):
+                        raise ValueError(f"{identity}: use_app_shell must be a boolean")
+                    if "layout" in item:
+                        raise ValueError(f"{identity}: use use_app_shell; the host binds the layout ID")
                 else:
+                    if identity == APP_SHELL_ROOT:
+                        raise ValueError(f"{identity} is host-owned; use app_shell to declare it")
                     if item["type"] != "page" and "parent" not in item:
                         raise ValueError(f"Element {identity} missing required field: parent")
                     validate_ui_element({"parent": None, "mode": [], **item})
 
-        if unknown := set(proposal.get("reuse_pages", [])) - pages.keys():
-            raise ValueError(f"reuse_pages references unknown page IDs: {sorted(unknown)}")
+        self._check_references("reuse_pages", proposal.get("reuse_pages", []), pages)
+        if reused := proposal.get("reuse_elements"):
+            self._check_references("reuse_elements", reused, elements.keys() | pages.keys())
+        self._check_references("layout_pages", proposal.get("layout_pages", []), pages)
+
+    @staticmethod
+    def _check_references(field, requested, available):
+        unknown = sorted({eid for eid in requested if eid not in available})
+        if unknown:
+            hints = {eid: get_close_matches(eid, available, n=3, cutoff=0.55) for eid in unknown}
+            raise ValueError(f"{field} references unknown accepted IDs. Possible matches: {hints}. "
+                             "Use a match only if it represents the intended component or page.")
 
     def _candidate(self, proposal, rid):
         """Apply only this requirement's changes to a copy of the accepted framework."""
         pages = deepcopy(self.framework["pages"])
         elements = dict(self.framework["elements"])
+        shell = self.framework.get("app_shell")
+        if "app_shell" in proposal:
+            shell = {"root": APP_SHELL_ROOT, "requirement_id": rid, **proposal["app_shell"]}
+            elements[APP_SHELL_ROOT] = {"id": APP_SHELL_ROOT, "type": "layout", "parent": None,
+                                        "mode": [], "component": {}, "prop": {}, "data": [], "created_by": rid}
         for update in proposal.get("update_elements", []):
-            elements[update["id"]] = {**elements[update["id"]], **update}
+            eid = update["id"]
+            previous = elements[eid]
+            elements[eid] = {**previous, **update}
+            if "prop" in update:
+                elements[eid]["prop"] = {**previous.get("prop", {}), **update["prop"]}
         for page in proposal.get("new_pages", []):
             pages[page["id"]] = {key: page[key] for key in ("id", "name", "route", "root")}
             pages[page["id"]]["requirements"] = [rid]
+            if page.get("use_app_shell"):
+                pages[page["id"]]["layout"] = APP_SHELL_ROOT
+        for page_id in proposal.get("layout_pages", []):
+            pages[page_id]["layout"] = APP_SHELL_ROOT
         for page_id in proposal.get("reuse_pages", []):
             if rid not in pages[page_id]["requirements"]:
                 pages[page_id]["requirements"].append(rid)
@@ -311,6 +399,7 @@ class UIFrameworkBuilder:
                 "id": elem["id"], "type": elem["type"], "parent": elem.get("parent"),
                 "mode": elem.get("mode", []), "component": elem.get("component", {}),
                 "prop": elem.get("prop", {}), "data": [], "created_by": rid,
+                **({"slot": elem["slot"]} if "slot" in elem else {}),
             }
 
         assigned = [page["root"] for page in pages.values() if rid in page["requirements"]]
@@ -319,8 +408,17 @@ class UIFrameworkBuilder:
             if element_id not in elements and element_id in pages:
                 element_id = pages[element_id]["root"]
             assigned.append(element_id)
-        return {"pages": pages, "elements": elements,
-                "requirements": {**self.framework["requirements"], rid: list(dict.fromkeys(assigned))}}
+        candidate = {"pages": pages, "elements": elements, **({"app_shell": shell} if shell else {})}
+        shared = layout_elements(candidate)
+        updated_shared = [update["id"] for update in proposal.get("update_elements", [])
+                          if update["id"] in shared and elements[update["id"]] != self.framework["elements"][update["id"]]]
+        assigned.extend(updated_shared)
+        created_shared = [eid for eid in shared if eid not in self.framework["elements"]]
+        if created_shared or updated_shared:
+            candidate["app_shell"] = {**shell, "edits": {**shell.get("edits", {}),
+                                      rid: list(dict.fromkeys([*created_shared, *updated_shared]))}}
+        candidate["requirements"] = {**self.framework["requirements"], rid: list(dict.fromkeys(assigned))}
+        return candidate
 
     def _update_index(self, proposal):
         """Update search index with new pages."""

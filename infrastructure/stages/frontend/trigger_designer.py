@@ -3,6 +3,7 @@
 import json
 
 from infrastructure.stages.frontend.primitive_links import frontend_consumers
+from infrastructure.stages.frontend.ui_primitives import page_candidates
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
     is_id_list,
@@ -54,7 +55,9 @@ Each API action names an available api ID. Each UI action names an existing ui e
 Each navigation action names an existing page ID or ui element ID in a structured field.
 Only those fields set the destination. Omit guard, read or write when
 empty. List reused triggers in reuse_triggers only if they
-are not already referenced by a step. The compiler assigns trigger IDs from the trigger
+are not already referenced by a step. Use menu_targets when present: reference its
+accepted page_id, and leave pending targets with no page_id unbound.
+The compiler assigns trigger IDs from the trigger
 keys, collects requirement and step associations, and extracts API control-flow obligations.
 On retry return the complete corrected proposal. Existing triggers may be updated by including
 their ID in triggers. Preserve their source/event and every related consumer's behavior.
@@ -124,8 +127,14 @@ class TriggerDesigner:
     def _design_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS):
         all_elements = self.ui_primitives["elements"]
         ui_elements = {eid: all_elements[eid] for eid in element_ids if eid in all_elements}
+        targets = {element["id"]: element["prop"]["target_route"] for element in ui_elements.values()
+                   if isinstance(element.get("prop", {}).get("target_route"), str)}
+        all_pages = self.ui_primitives.get("pages", {})
+        source = self.tree.design_source(rid)
+        selected_pages = page_candidates(all_pages, [source, *targets.values()], {rid, *self.tree.leaf_dependencies[rid]})
         pages = {pid: {"route": page.get("route"), "root": page.get("root"), "name": page.get("name")}
-                 for pid, page in self.ui_primitives.get("pages", {}).items()}
+                 for pid, page in selected_pages.items()}
+        target_ids = {page["route"]: pid for pid, page in all_pages.items()}
         required_apis = self.backend.get("requirements", {}).get(rid, [])
         backend_apis = {aid: self.backend["apis"][aid] for aid in required_apis if aid in self.backend["apis"]}
         existing = self._get_existing_triggers(rid, ui_elements)
@@ -142,13 +151,12 @@ class TriggerDesigner:
         element_context = {eid: {key: value for key, value in element.items()
                                  if key not in {"created_by", "db_mapping", "component"}}
                            for eid, element in ui_elements.items()}
-        consumers = frontend_consumers(self.tree, self.ui_primitives, self.trigger_framework, rid)
-        for owner, ids in self.trigger_framework["requirements"].items():
-            if owner != rid and existing.keys() & set(ids):
-                consumers["requirements"][owner] = self.tree.design_source(owner)
+        consumers = frontend_consumers(self.tree, self.ui_primitives, self.trigger_framework, rid, existing)
         prompt = TRIGGER_DESIGN_PROMPT_BASE
-        payload = {**self.tree.design_source(rid),
+        payload = {**source,
                    "ui_elements": element_context, "pages": pages, "backend_apis": api_contracts,
+                   "menu_targets": {eid: {"route": route, "page_id": target_ids.get(route)}
+                                    for eid, route in targets.items()},
                    "required_apis": required_apis, "existing_triggers": existing,
                    "related_consumers": consumers,
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}

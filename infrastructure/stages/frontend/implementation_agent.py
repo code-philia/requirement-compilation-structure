@@ -8,22 +8,26 @@ from pathlib import Path
 from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.agent.context import implementation_sources, related_files
+from infrastructure.shared.agent.files import editable_application_path
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.stages.requirements.images import attach_images, read_compressed
 from .error_analyzer import TypeScriptErrorAnalyzer
+from .screenshot_guidance import SCREENSHOT_GUIDANCE
+from .shared_layout import SHELL_COMPONENT
 
 
 FRONTEND_IMPLEMENTATION_PROMPT = """
 Implement the user-facing feature and scope described in requirement. Start with its
-business rules and Given/When/Then flow. Use the screenshots for visual states and use
-the design constraints to wire routes, controls, state and real backend calls. Preserve
-the existing app shell, navigation and shared components.
-
-- Follow the project's visual language and use existing components. Use supplied UI
-  references for layout, hierarchy and visible states. Keep controls accessible and
-  usable on narrow and wide screens.
+business rules and Given/When/Then flow. Use the design constraints to wire routes,
+controls, state and real backend calls. Preserve the existing app shell, navigation
+and shared components.
+""" + SCREENSHOT_GUIDANCE + """
+- Translate the observed region order, alignment, spacing and visual emphasis into the
+  project's visual language and existing components. Keep controls accessible and usable
+  on narrow and wide screens. Render the observed states through the declared controls
+  and triggers, with the real content driven by application state.
 - In this React/Arco workspace, Table receives rows through data, and Menu uses
   onClickMenuItem for the selected key and mode="vertical" for a vertical menu. Follow
   existing Arco usage for additional properties.
@@ -80,7 +84,7 @@ class FrontendImplementationAgent(BaseAgent):
                  pages: dict, output_dir: Path, arc_dir: Path = None,
                  requirement: dict = None, *, max_turns: int = 50, scenario_steps=None,
                  api_contracts=None, api_implementations=None, design_warnings=None, image_records=None,
-                 acceptance_specs=None, related_consumers=None, design_links=None, **options):
+                 acceptance_specs=None, related_consumers=None, design_links=None, shared_layout=None, **options):
         """Initialize frontend implementation agent.
 
         Args:
@@ -97,6 +101,7 @@ class FrontendImplementationAgent(BaseAgent):
         super().__init__(**options)
         self.related_consumers = related_consumers or {}
         self.design_links = design_links
+        self.shared_layout = shared_layout
         self.requirement_id = requirement_id
         self.ui_elements = ui_elements
         self.triggers = triggers
@@ -151,7 +156,7 @@ class FrontendImplementationAgent(BaseAgent):
             "acceptance_specs": self.acceptance_specs,
             "backend_implementation": self._implementation_brief(),
             "design_constraints": {
-                "pages": [{key: page[key] for key in ("id", "name", "route", "root") if key in page}
+                "pages": [{key: page[key] for key in ("id", "name", "route", "root", "layout") if key in page}
                           for page in self.pages.values()],
                 "elements": [self._element_constraints(element) for element in self.ui_elements.values()],
                 "triggers": [{key: trigger[key] for key in
@@ -168,7 +173,7 @@ class FrontendImplementationAgent(BaseAgent):
                 "frontend/src/navigation.ts", "frontend/src/frame-routing.tsx",
                 "frontend/src/auth/SessionProvider.tsx", "frontend/src/auth/client.ts",
                 "frontend/src/api/client.ts", "frontend/src/ui-api.ts",
-            ), task)
+            ) + ((SHELL_COMPONENT,) if self.shared_layout and self.shared_layout.get("editable") else ()), task)
             prompt["existing_source_paths"] = sorted(path for path in self.file_tools.available_paths
                                                      if path.startswith("frontend/src/"))
             inline_specs = {spec["path"]: spec["source"] for spec in self.acceptance_specs if "source" in spec}
@@ -178,6 +183,19 @@ class FrontendImplementationAgent(BaseAgent):
             })
         if self.images:
             prompt["_images"] = self.images
+        if self.shared_layout:
+            prompt["shared_layout"] = {
+                **self.shared_layout,
+                "component_file": SHELL_COMPONENT,
+                "instruction": "The compiler mounts AppShell around routes assigned to this layout. "
+                               "Export AppShell accepting children, render the children once and keep business pages "
+                               "free of their own app chrome. Use the existing route registry for links, derive "
+                               "selection from the current route and keep unresolved destinations inactive until "
+                               "registered. If adapting an older Application that renders default chrome itself, "
+                               "honor hideDefaultNavigation when the shared wrapper is active. Keep relevant "
+                               "session and logout behavior when moving existing chrome. Only a layout "
+                               "contributor (or the first consumer when the file is missing) may edit AppShell.",
+            }
         if self.design_warnings:
             prompt["design_warnings"] = self.design_warnings
         if any(item["primitive"].get("authorization", {}).get("kind") == "matrix"
@@ -230,7 +248,7 @@ class FrontendImplementationAgent(BaseAgent):
     def _element_constraints(self, element):
         """Keep hierarchy, semantic props and data-flow constraints."""
         result = {key: element[key] for key in
-                  ("id", "type", "parent", "component", "mode", "data", "user_read", "user_write", "api_mapping")
+                  ("id", "type", "parent", "slot", "component", "mode", "data", "user_read", "user_write", "api_mapping")
                   if element.get(key)}
         props = {key: value for key, value in element.get("prop", {}).items()
                  if key not in {"style", "className", "width", "size", "layout", "direction", "autoSize"}}
@@ -243,6 +261,11 @@ class FrontendImplementationAgent(BaseAgent):
 
     def build_tools(self) -> list:
         """Build tools including global analysis tools."""
+        def can_write(path):
+            if self.shared_layout and path.startswith(SHELL_COMPONENT.removesuffix(".tsx") + "."):
+                return self.shared_layout["editable"]
+            return editable_application_path(self.output_dir, path)
+
         # File tools
         self.file_tools = FileTools(
             output=self.output_dir,
@@ -252,7 +275,8 @@ class FrontendImplementationAgent(BaseAgent):
                    for excerpt in implementation["excerpts"]},
             requirements=[self.requirement_id],
             stage='frontend_implementation',
-            discovery=True
+            discovery=True,
+            allow_write=can_write,
         )
 
         self.file_tools.related_files.update(related_files(self.output_dir, self.related_consumers.get("requirements", {})))

@@ -9,11 +9,11 @@ function NavigationItems({ entries }: { entries: readonly MenuEntry[] }) {
     {entry.children?.length ? <NavigationItems entries={entry.children} /> : null}
   </li>)}</ul>;
 }
-export function Application() {
+export function Application({ hideDefaultNavigation = false }: { hideDefaultNavigation?: boolean } = {}) {
   return <div>
-    <header style={{display:'flex',gap:16,padding:16,alignItems:'center'}}>
+    {!hideDefaultNavigation && <header style={{display:'flex',gap:16,padding:16,alignItems:'center'}}>
       <nav><NavigationItems entries={appMenu} /></nav>
-    </header>
+    </header>}
     <Routes>{appRoutes.map(({ id, path, component: Page }) =>
       <Route key={id} path={path} element={<Page />} />)}
       <Route path="*" element={<main><h1>页面不存在</h1><Link to="/">返回首页</Link></main>}/>
