@@ -1,28 +1,20 @@
 // Each invocation owns its backend process, port and temporary database.
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createServer } from "node:net";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 
-const root = fileURLToPath(new URL("../../", import.meta.url));
+// The compiler can run its current harness against an older generated workspace.
+const workspace = process.env.ARC_API_WORKSPACE;
+const root = workspace ?? fileURLToPath(new URL("../../", import.meta.url));
 function discover(directory) {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const path = join(directory, entry.name);
     return entry.isDirectory() ? discover(path) : path.endsWith(".test.ts") ? [path] : [];
   });
-}
-async function freePort() {
-  const listener = createServer();
-  await new Promise((resolve, reject) => {
-    listener.once("error", reject);
-    listener.listen(0, "127.0.0.1", resolve);
-  });
-  const port = listener.address().port;
-  await new Promise((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
-  return port;
 }
 async function stop(child) {
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -50,38 +42,50 @@ try {
   const files = requested.length ? requested.map(path => resolve(root, path))
     : discover(join(root, "backend/tests")).sort();
   if (!files.length) throw new Error("No API tests found; run step 08 first.");
-  directory = mkdtempSync(join(tmpdir(), "arc-api-"));
-  const port = await freePort();
-  const baseURL = `http://127.0.0.1:${port}`;
+  directory = process.env.ARC_API_TEMP_DIR ?? mkdtempSync(join(tmpdir(), "arc-api-"));
   const database = join(directory, "app.db");
-  const env = { ...process.env, PORT: String(port), DATABASE_URL: database,
-    ARC_API_BASE_URL: baseURL, ARC_API_DB_FILE: database };
+  const configuredDatabase = process.env.DATABASE_URL;
+  const source = resolve(root, "backend", configuredDatabase ?? "data/app.db");
+  if (configuredDatabase !== ":memory:" && (configuredDatabase !== undefined || existsSync(source))) {
+    const Database = createRequire(join(root, "backend/package.json"))("better-sqlite3");
+    const current = new Database(source, { readonly: true, fileMustExist: true });
+    try { await current.backup(database); } finally { current.close(); }
+  }
+  if (interrupted) throw new Error("Backend HTTP checks interrupted");
+  const env = { ...process.env, PORT: "0", DATABASE_URL: database, ARC_API_DB_FILE: database };
   phase = "startup";
-  backend = spawn(process.execPath, ["--import", "tsx", "backend/src/server.ts"], {
+  const entry = workspace ? ["backend/dist/server.js"] : ["--import", "tsx", "backend/src/server.ts"];
+  backend = spawn(process.execPath, entry, {
     cwd: root, env, stdio: ["ignore", "pipe", "pipe"],
   });
   const record = data => { backendOutput = (backendOutput + data).slice(-12000); };
   backend.stdout.on("data", record);
   backend.stderr.on("data", record);
   backend.on("error", error => { backendError = error; });
-  let ready = false;
+  const backendClosed = new Promise(resolve => backend.once("close", resolve));
+  let baseURL;
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     if (interrupted) throw new Error("Backend HTTP checks interrupted");
     if (backendError) throw backendError;
-    if (backend.exitCode !== null || backend.signalCode !== null)
-      throw new Error("Backend exited before readiness");
-    const response = await fetch(`${baseURL}/api/health`, {
+    if (backend.exitCode !== null || backend.signalCode !== null) {
+      await backendClosed;
+      throw new Error(`Backend exited before readiness (${backend.exitCode ?? backend.signalCode})`);
+    }
+    const port = backendOutput.match(/^Application listening at http:\/\/localhost:(\d+)\s*$/m)?.[1];
+    const response = port && await fetch(`http://127.0.0.1:${port}/api/health`, {
       signal: AbortSignal.timeout(1000),
     }).catch(() => null);
-    if (response?.ok) { await response.arrayBuffer(); ready = true; break; }
+    if (response?.ok) { await response.arrayBuffer(); baseURL = `http://127.0.0.1:${port}`; break; }
     if (response) await response.arrayBuffer();
     await delay(100);
   }
-  if (!ready) throw new Error("Backend did not become ready within 30 seconds");
+  if (!baseURL) throw new Error("Backend did not become ready within 30 seconds");
   phase = "tests";
   tests = spawn(process.execPath, ["--import", "tsx", "--test", "--test-concurrency=1",
-    "--test-reporter=tap", ...files], { cwd: root, env, stdio: "inherit" });
+    "--test-reporter=tap", ...files], {
+    cwd: root, env: { ...env, ARC_API_BASE_URL: baseURL }, stdio: "inherit",
+  });
   const code = await new Promise((resolve, reject) => {
     tests.once("error", reject);
     tests.once("close", code => resolve(code ?? 1));
@@ -101,5 +105,6 @@ try {
   await stop(backend);
   process.off("SIGINT", interrupt);
   process.off("SIGTERM", interrupt);
-  if (directory) rmSync(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  if (directory && !process.env.ARC_API_TEMP_DIR)
+    rmSync(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }

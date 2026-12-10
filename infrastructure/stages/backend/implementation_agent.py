@@ -43,7 +43,9 @@ reads and writes aligned with each primitive's obligations and wire its declared
 - Read the schema and database client as evidence. Put new query helpers in writable API
   or service modules. Leave database-owned SQL, frontend code and workspace build configuration
   to their respective stages.
-- Submit the current edits with finish_implementation for the host type check. In a
+- Read the supplied http_tests when present for concrete request fixtures and expectations.
+  Keep those compiler-owned tests unchanged.
+- Submit the current edits with finish_implementation for host validation. In a
   repair batch, start from the reported paths and errors and submit once the edits are
   ready. Use check_backend_types only when a missing diagnostic blocks the repair.
 """ + IMPLEMENTATION_WORKFLOW
@@ -56,7 +58,7 @@ class BackendImplementationAgent(BaseAgent):
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
                  output_dir: Path, *, max_turns: int = 40, check_types=None,
-                 source_context=None, repair_files=None, design_links=None, **options):
+                 source_context=None, repair_files=None, design_links=None, defer_checks=False, **options):
         """Initialize implementation agent.
 
         Args:
@@ -76,6 +78,7 @@ class BackendImplementationAgent(BaseAgent):
         self.repair_files = repair_files
         self.source_context = source_context or {}
         self.design_links = design_links
+        self.defer_checks = defer_checks
 
         self.implementation_complete = False
         self.verification = None
@@ -163,23 +166,18 @@ class BackendImplementationAgent(BaseAgent):
 
         # Define finish_implementation tool
         def finish_handler(summary: str):
-            if self.check_types is not None:
+            if self.check_types is not None and not self.defer_checks:
                 result = self.check_types()
                 if result["returncode"]:
                     self.last_diagnostics = result["output"]
                     return {"status": "NEEDS_REPAIR", "diagnostics": self.last_diagnostics,
                             "next_action": "Read the reported locations together and apply local fixes before finishing again."}
             # Collect all written code files
-            self.code_files = self._collect_code_files()
+            self.code_files = self.collect_code_files()
 
-            # Verify obligations
-            verification = verify_all_obligations(
-                self.code_files,
-                self.primitives,
-                self.schema
-            )
-
-            if verification["satisfied"] is False:
+            verification = None if self.defer_checks else verify_all_obligations(
+                self.code_files, self.primitives, self.schema)
+            if verification is not None and not verification["satisfied"]:
                 raise ValueError(
                     f"Obligation verification failed:\n"
                     f"{json.dumps(verification, indent=2)}\n"
@@ -198,7 +196,8 @@ class BackendImplementationAgent(BaseAgent):
 
         finish_tool_def = ToolDefinition(
             name="finish_implementation",
-            description="Typecheck and submit the backend implementation. On NEEDS_REPAIR, fix the reported diagnostics and call again.",
+            description=("Submit the backend implementation for host validation." if self.defer_checks else
+                         "Typecheck and submit the backend implementation. On NEEDS_REPAIR, fix the reported diagnostics and call again."),
             category="completion",
             handler=finish_handler,
             parameters=[
@@ -248,7 +247,7 @@ class BackendImplementationAgent(BaseAgent):
             tools.extend(self.design_links.tools(self.requirement_id))
         return tools
 
-    def _collect_code_files(self) -> dict:
+    def collect_code_files(self) -> dict:
         """Collect all TypeScript files in backend/src directory."""
         code_files = {}
         backend_src = self.output_dir / "backend/src"

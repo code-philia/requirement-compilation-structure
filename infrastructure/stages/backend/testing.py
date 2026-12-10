@@ -13,6 +13,10 @@ from pathlib import Path
 from infrastructure.utils.processes import capture_process, npm_command
 
 
+HTTP_RUNNER = (Path(__file__).resolve().parents[2]
+               / "shared/project/templates/backend/scripts/test-api.mjs")
+
+
 class BackendChecks:
     """Compiler-owned TypeScript and Node test commands; generated code cannot choose shell commands."""
     def __init__(self, output: Path, timeout: int = 600) -> None:
@@ -30,7 +34,8 @@ class BackendChecks:
         try:
             result = capture_process([executable or self.node, *argv], cwd=self.output, timeout=self.timeout)
         except subprocess.TimeoutExpired as error:
-            raise ValueError(f"Backend check timed out after {self.timeout}s") from error
+            return {"returncode": 1, "stdout": "", "stderr": "",
+                    "output": f"Backend check timed out after {self.timeout}s: {error.cmd}"}
         return {key: result[key] for key in ("returncode", "stdout", "stderr", "output")}
 
     def build(self) -> dict:
@@ -51,12 +56,12 @@ class BackendChecks:
         hint = sqlite_repair_hint(result)
         return {**result, 'phase':'database initialization', **({'repair_hint':hint} if hint else {})}
 
-    def typecheck(self, files: list[str] | None = None) -> dict:
+    def typecheck(self, files: list[str] | None = None, *, include_source=True) -> dict:
         """Compile selected backend tests with TypeScript, using and cleaning a temporary test configuration."""
         if files is None:
             return self.execute(["node_modules/typescript/bin/tsc", "--noEmit", "--noCheck", "false", "--strict", "true", "-p", "backend/tsconfig.test.json"])
         # Compile the complete real-server source tree and only the selected suites.
-        includes = ["src/**/*.ts"]
+        includes = ["src/**/*.ts"] if include_source else []
         for relative in dict.fromkeys(files):
             path = (self.output / relative).resolve()
             if not path.is_relative_to(self.output / "backend/tests"):
@@ -70,15 +75,18 @@ class BackendChecks:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def tests(self, files: list[str]) -> dict:
+    def tests(self, files: list[str], *, accounts=None) -> dict:
         """Start the real backend through the owned HTTP runner and parse test TAP counts."""
         if not files:
             return {"returncode": 0, "output": "No tests for this empty API set.", "tests": 0, "pass": 0, "fail": 0}
-        try:
-            captured = capture_process([self.node, "backend/scripts/test-api.mjs", *files],
-                cwd=self.output, timeout=self.timeout)
-        except subprocess.TimeoutExpired as error:
-            raise ValueError(f"Backend HTTP checks timed out after {self.timeout}s") from error
+        with tempfile.TemporaryDirectory(prefix="arc-api-") as temporary:
+            try:
+                captured = capture_process([self.node, str(HTTP_RUNNER), *files],
+                    cwd=self.output, timeout=self.timeout,
+                    env={**os.environ, "ARC_API_WORKSPACE": str(self.output), "ARC_API_TEMP_DIR": temporary,
+                         "ARC_API_ACCOUNTS": json.dumps(accounts or {})})
+            except subprocess.TimeoutExpired:
+                return {"returncode": 1, "output": f"Backend HTTP checks timed out after {self.timeout}s"}
         result = {"returncode": captured["returncode"], "output": captured["output"]}
         # Parse complete test stdout so backend stderr cannot hide TAP results.
         tap = captured["stdout"]

@@ -1,15 +1,23 @@
-"""Backend implementation phase: implement APIs from primitives with obligation verification."""
+"""Generate and verify the backend for each accepted requirement design."""
 
+from collections import Counter
+from copy import deepcopy
+import os
 from pathlib import Path
 
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
-from infrastructure.stages.backend.context import authorization_context, load_context
+from infrastructure.stages.backend.context import authorization_context, load_context, requirement_context
 from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
-from infrastructure.stages.backend.testing import BackendChecks
+from infrastructure.stages.backend.testing import BackendChecks, require_green
+from infrastructure.stages.backend.test_generation_agent import BackendTestGenerationAgent, api_primitives
+from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
 from infrastructure.stages.backend.check_cache import BackendCheckCache
 from infrastructure.shared.models.text import TextModel
+from infrastructure.shared.agent.feedback import CheckFailure
+from infrastructure.shared.project.authentication import LOCAL_CREDENTIALS
 from infrastructure.shared.project.dependencies import install_dependencies
+from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.shared.project.authorization_matrix import MATRIX_FILES, publish_authorization_matrix
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
@@ -19,19 +27,26 @@ from infrastructure.pipeline.backend_design import load_backend_design, get_requ
 STAGE = 'implement_backend'
 
 
-def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iterations=10, *, batch_size=1):
-    """Implement backend APIs from pre-designed primitives with obligation verification.
+def _test_accounts(output, raw):
+    source = []
+    for record in source_data_records(raw):
+        properties = record["properties"]
+        if (record["lifecycle"] == "SEED"
+                and all(isinstance(properties.get(key), str) and properties[key] for key in ("username", "password"))):
+            source.append({key: properties[key] for key in ("username", "password", "unit") if key in properties})
+    bootstrap = None
+    username, password = os.getenv("AUTH_BOOTSTRAP_USERNAME"), os.getenv("AUTH_BOOTSTRAP_PASSWORD")
+    if username and password:
+        bootstrap = {"username": username, "password": password}
+    elif (output / LOCAL_CREDENTIALS).is_file():
+        bootstrap = read_artifact(output, LOCAL_CREDENTIALS)
+    return {"bootstrap": bootstrap, "source": source}
 
-    Args:
-        arc_dir: Arc directory with backend_design.json
-        pause: Whether to pause at checkpoints
-        max_turns: Maximum turns per requirement implementation
-        max_fix_iterations: Maximum iterations to fix build/test failures
-        batch_size: Number of requirements to implement before verification (future optimization)
 
-    Returns:
-        Implementation report with status for each requirement
-    """
+def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iterations=10, *,
+                      batch_size=1, max_test_generation_attempts=3, max_obligation_fix_iterations=None,
+                      max_test_fix_iterations=None):
+    """Generate the HTTP suite before implementation and apply a separate repair budget per gate."""
     output = arc_dir.parent.resolve()
     console = DemoConsole(pause)
 
@@ -71,9 +86,72 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             context["authorization_matrix"] = authorization_context(tree, rid)
         return context
 
+    budgets = {
+        "build": max_fix_iterations,
+        "obligation": max_fix_iterations if max_obligation_fix_iterations is None else max_obligation_fix_iterations,
+        "test": max_fix_iterations if max_test_fix_iterations is None else max_test_fix_iterations,
+    }
+    accounts = _test_accounts(output, read_artifact(arc_dir, "requirements.json"))
+
+    def generate_tests(rid, primitives, entry):
+        entry.pop("checks", None)
+        entry.pop("verification", None)
+        if api_primitives(primitives):
+            console.show(f"Backend Tests | {rid}", "Generating HTTP tests from accepted API primitives")
+            generator = BackendTestGenerationAgent(output, schema, model=TextModel())
+            tests = generator.run(rid, requirement_context(tree, rid), primitives, accounts, checks,
+                                  attempts=max_test_generation_attempts)
+        else:
+            tests = {"status": "NO_APIS", "attempts": 0, "files": []}
+        entry["test_generation"] = tests
+        return tests["status"] != "FAILED"
+
+    def validation_failure(agent, primitives, entry):
+        entry["checks"] = {}
+        entry.pop("verification", None)
+        for name, check in (("typecheck", check_types), ("build", cached.build)):
+            result = check()
+            entry["checks"][name] = {"passed": result["returncode"] == 0, "output": result["output"][-8000:]}
+            if result["returncode"]:
+                return "build", "COMPILE_FAILED" if name == "typecheck" else "BUILD_FAILED", {
+                    "type": f"{name}_error", "diagnostics": result["output"][-8000:]}
+        verification = verify_all_obligations(agent.collect_code_files(), primitives, schema)
+        entry["verification"] = verification
+        entry["checks"]["obligation"] = {"passed": verification["satisfied"]}
+        if not verification["satisfied"]:
+            return "obligation", "OBLIGATION_FAILED", {"type": "obligation_error", "diagnostics": verification}
+        suite = entry["test_generation"]
+        if not suite["files"]:
+            entry["checks"]["test"] = {"status": "NO_APIS"}
+            return None
+        result = checks.tests(suite["files"], accounts=accounts)
+        entry["checks"]["test"] = result
+        expected = Counter(case["title"] for case in suite["cases"])
+        observed = Counter(case["title"] for case in result.get("cases", []))
+        try:
+            require_green(result)
+            if observed != expected or result["pass"] != len(suite["cases"]):
+                raise CheckFailure("The runner did not pass every generated API case", result)
+        except CheckFailure as error:
+            result["status"] = "FAILED"
+            return "test", "TEST_FAILED", {
+                "type": "http_test_error", "error": str(error).split(": ", 1)[0],
+                "diagnostics": result["output"][-12000:],
+                "instruction": "Fix the backend against the accepted API contract and the read-only HTTP tests.",
+            }
+        result["status"] = "PASSED"
+        return None
+
+    def make_agent(rid, primitives, *, max_turns, correct_contracts=True):
+        return BackendImplementationAgent(
+            requirement_id=rid, check_types=check_types, design_links=links if correct_contracts else None,
+            source_context=source_context(rid), primitives=primitives, schema=schema, output_dir=output,
+            max_turns=max_turns, model=TextModel(json_mode=False), defer_checks=True,
+        )
+
     # Initialize implementation report
     report = {
-        'version': 'v1_primitive_based_implementation',
+        'version': 'v2_http_verified_implementation',
         'stage': STAGE,
         'status': 'IMPLEMENTING',
         'requirements': {},
@@ -93,7 +171,6 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                      f"Found previous implementation with {len(previous.get('requirements', {}))} requirements")
 
     # Implement each requirement
-    accepted = []
     visits = {}
     change_cursor = len(design.get("changes", []))
 
@@ -140,185 +217,51 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
         }
 
         try:
-            # Create implementation agent
-            agent = BackendImplementationAgent(
-                requirement_id=rid,
-                check_types=check_types,
-                design_links=links,
-                source_context=source_context(rid),
-                primitives=primitives,
-                schema=schema,
-                output_dir=output,
-                max_turns=max_turns,
-                model=TextModel(json_mode=False)
-            )
-
-            # Run implementation
-            task = {
-                'requirement_id': rid
-            }
-
-            result = agent.run(task, console=console, max_turns=max_turns)
-
-            # Update entry
-            entry.update(result)
-
-            if result['status'] == 'COMPLETE':
-                # Verify compilation with iteration
-                fix_iteration = 0
-
-                while fix_iteration <= max_fix_iterations:
-                    console.show(
-                        f'Backend Implementation | {rid} - Verifying compilation',
-                        f'Running TypeScript compilation (attempt {fix_iteration + 1}/{max_fix_iterations + 1})'
-                    )
-
-                    typecheck_result = check_types()
-
-                    if typecheck_result['returncode'] == 0:
-                        # Typecheck passed, verify build
-                        console.show(
-                            f'Backend Implementation | {rid} - Verifying build',
-                            'Running build'
-                        )
-
-                        build_result = cached.build()
-
-                        if build_result['returncode'] == 0:
-                            # Both typecheck and build passed
-                            entry['status'] = 'COMPLETE'
-                            accepted.append(rid)
-                            report['summary']['completed'] += 1
-                            console.show(
-                                f'Backend Implementation | {rid} - COMPLETE',
-                                f"Implemented {len(primitives)} APIs successfully"
-                            )
-                            break
-                        else:
-                            # Build failed
-                            if fix_iteration == 0:
-                                entry['status'] = 'BUILD_FAILED'
-                                entry['build_error'] = build_result['output']
-
-                            console.show(
-                                f'Backend Implementation | {rid} - BUILD_FAILED',
-                                f'Attempt {fix_iteration + 1}: Build failed'
-                            )
-
-                            # Try to fix
-                            if fix_iteration < max_fix_iterations:
-                                fix_iteration += 1
-                                console.show(
-                                    f'Backend Implementation | {rid} - Attempting fix',
-                                    f'Iteration {fix_iteration}: Analyzing build errors'
-                                )
-
-                                build_feedback = {
-                                    "type": "build_error",
-                                    "iteration": fix_iteration,
-                                    "error": "Build failed",
-                                    "diagnostics": build_result.get('output', ''),
-                                    "instruction": (
-                                        "The build failed with the errors shown above. "
-                                        "Please analyze and fix the build errors."
-                                    )
-                                }
-
-                                try:
-                                    # Re-run agent with feedback
-                                    fix_result = agent.run(build_feedback, console=console, max_turns=max_turns // 2)
-                                    if fix_result['status'] != 'COMPLETE':
-                                        console.show(
-                                            f'Backend Implementation | {rid} - Fix attempt failed',
-                                            fix_result.get('error', 'Could not fix build errors')
-                                        )
-                                        break
-                                except Exception as e:
-                                    console.show(
-                                        f'Backend Implementation | {rid} - Fix attempt error',
-                                        f'{type(e).__name__}: {str(e)}'
-                                    )
-                                    break
-                            else:
-                                console.show(
-                                    f'Backend Implementation | {rid} - Max iterations reached',
-                                    f'Build still failing after {max_fix_iterations} attempts'
-                                )
-                                break
-                    else:
-                        # Typecheck failed
-                        if fix_iteration == 0:
-                            entry['status'] = 'COMPILE_FAILED'
-                            entry['typecheck_error'] = typecheck_result['output']
-
-                        console.show(
-                            f'Backend Implementation | {rid} - COMPILE_FAILED',
-                            f'Attempt {fix_iteration + 1}: TypeScript compilation failed'
-                        )
-
-                        # Try to fix
-                        if fix_iteration < max_fix_iterations:
-                            fix_iteration += 1
-                            console.show(
-                                f'Backend Implementation | {rid} - Attempting fix',
-                                f'Iteration {fix_iteration}: Analyzing compilation errors'
-                            )
-
-                            typecheck_feedback = {
-                                "type": "typecheck_error",
-                                "iteration": fix_iteration,
-                                "error": "TypeScript compilation failed",
-                                "diagnostics": typecheck_result.get('output', ''),
-                                "instruction": (
-                                    "TypeScript compilation failed with the errors shown above. "
-                                    "Please analyze and fix the type errors."
-                                )
-                            }
-
-                            try:
-                                # Re-run agent with feedback
-                                fix_result = agent.run(typecheck_feedback, console=console, max_turns=max_turns // 2)
-                                if fix_result['status'] != 'COMPLETE':
-                                    console.show(
-                                        f'Backend Implementation | {rid} - Fix attempt failed',
-                                        fix_result.get('error', 'Could not fix compilation errors')
-                                    )
-                                    break
-                            except Exception as e:
-                                console.show(
-                                    f'Backend Implementation | {rid} - Fix attempt error',
-                                    f'{type(e).__name__}: {str(e)}'
-                                )
-                                break
-                        else:
-                            console.show(
-                                f'Backend Implementation | {rid} - Max iterations reached',
-                                f'Compilation still failing after {max_fix_iterations} attempts'
-                            )
-                            break
-
-                # Record iteration count
-                if fix_iteration > 0:
-                    entry['fix_iterations'] = fix_iteration
-
-                # If still failed, increment failure count
-                if entry.get('status') in ['COMPILE_FAILED', 'BUILD_FAILED']:
-                    report['summary']['failed'] += 1
+            checked_contracts = deepcopy(api_primitives(primitives))
+            if not generate_tests(rid, primitives, entry):
+                entry["status"] = "TEST_GENERATION_FAILED"
             else:
-                report['summary']['failed'] += 1
-                console.show(
-                    f'Backend Implementation | {rid} - INCOMPLETE',
-                    result.get('error', 'Unknown error')
-                )
-
+                agent = make_agent(rid, primitives, max_turns=max_turns)
+                suite = {"http_tests": entry["test_generation"]["files"]}
+                result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=max_turns)
+                entry.update(result)
+                if result["status"] == "COMPLETE":
+                    remaining = dict(budgets)
+                    entry["repair_iterations"] = dict.fromkeys(budgets, 0)
+                    while True:
+                        current = api_primitives(primitives)
+                        if current != checked_contracts:
+                            checked_contracts = deepcopy(current)
+                            if not generate_tests(rid, primitives, entry):
+                                entry["status"] = "TEST_GENERATION_FAILED"
+                                break
+                            suite = {"http_tests": entry["test_generation"]["files"]}
+                        failure = validation_failure(agent, primitives, entry)
+                        if failure is None:
+                            entry["status"] = "COMPLETE"
+                            entry.pop("error", None)
+                            console.show(f"Backend Implementation | {rid} - COMPLETE", "All applicable checks passed")
+                            break
+                        layer, status, feedback = failure
+                        entry["status"] = status
+                        console.show(f"Backend Implementation | {rid} - {status}",
+                                     f"{remaining[layer]} remaining {layer} repairs")
+                        if remaining[layer] <= 0:
+                            break
+                        remaining[layer] -= 1
+                        entry["repair_iterations"][layer] += 1
+                        result = agent.run({**suite, **feedback, "iteration": entry["repair_iterations"][layer]},
+                                           console=console, max_turns=max(1, max_turns // 2))
+                        entry["changed_files"] = sorted(set(entry.get("changed_files", []))
+                                                        | set(result.get("changed_files", [])))
+                        if result["status"] == "COMPLETE":
+                            entry.update({key: result[key] for key in ("summary", "code_files")})
+                        else:
+                            entry["last_repair"] = result
         except Exception as error:
-            entry['status'] = 'ERROR'
-            entry['error'] = str(error)
-            report['summary']['failed'] += 1
-            console.show(
-                f'Backend Implementation | {rid} - ERROR',
-                str(error)
-            )
+            entry["status"] = "ERROR"
+            entry["error"] = str(error)
+            console.show(f"Backend Implementation | {rid} - ERROR", str(error))
 
         # Contract corrections revisit previously implemented consumers within this stage.
         changes = design.get("changes", [])[change_cursor:]
@@ -340,120 +283,42 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
         # Save checkpoint after each requirement
         save_json(arc_dir / 'backend_implementation.json', report)
 
-    # Final verification
-    console.show('Backend Implementation | Final Verification',
-                 'Running final compilation checks')
+    def final_build():
+        results = {"typecheck": check_types(), "build": cached.build()}
+        report["final_checks"] = {
+            name: {"passed": result["returncode"] == 0, "output": result["output"][-6000:]}
+            for name, result in results.items()
+        }
+        return all(item["passed"] for item in report["final_checks"].values())
 
-    final_checks = {
-        'typecheck': check_types(),
-        'build': cached.build()
-    }
-
-    all_passed = all(check['returncode'] == 0 for check in final_checks.values())
-
-    report['final_checks'] = {
-        name: {'passed': check['returncode'] == 0, 'output': check.get('output', '')[:6000]}
-        for name, check in final_checks.items()
-    }
-
-    # If final checks failed, attempt global fix
-    if not all_passed and len(accepted) > 0:
-        console.show('Backend Implementation | Final checks failed',
-                     'Attempting to fix cross-requirement build errors')
-
-        # Identify which check failed
-        failed_checks = [name for name, check in final_checks.items() if check['returncode'] != 0]
-
-        for fix_attempt in range(1, 4):  # Up to 3 fix attempts
-            console.show(f'Backend Implementation | Global fix attempt {fix_attempt}/3',
-                        f'Fixing {", ".join(failed_checks)} errors')
-
-            # Use the most recent requirement that actually submitted code.
-            last_rid = next((rid for rid in reversed(order)
-                             if any(report['requirements'].get(rid, {}).get(key) for key in ('code_files', 'changed_files'))),
-                            accepted[-1])
-            primitives = get_requirement_primitives(design, last_rid)
-
-            if not primitives:
-                break
-            fix_agent = BackendImplementationAgent(
-                requirement_id=last_rid,
-                check_types=check_types,
-                source_context=source_context(last_rid),
-                primitives=primitives,
-                schema=schema,
-                output_dir=output,
-                max_turns=20,
-                model=TextModel(json_mode=False)
-            )
-
-            # Prepare comprehensive error feedback
-            error_feedback = {
-                "type": "final_build_error",
-                "iteration": fix_attempt,
-                "failed_checks": failed_checks,
-                "instruction": "CRITICAL: Final build verification failed after all requirements were implemented. "
-                              "This indicates cross-requirement conflicts or integration issues. "
-                              "Analyze the errors below and fix them. Focus on:\n"
-                              "1. Import/export conflicts between modules\n"
-                              "2. Type inconsistencies across requirements\n"
-                              "3. Duplicate or conflicting function/variable names\n"
-                              "4. Missing dependencies or circular imports"
-            }
-
-            # Add error details
-            if 'typecheck' in failed_checks:
-                error_feedback['typecheck_error'] = final_checks['typecheck'].get('output', '')
-            if 'build' in failed_checks:
-                error_feedback['build_error'] = final_checks['build'].get('output', '')
-
+    console.show("Backend Implementation | Final Verification", "Running final compilation checks")
+    all_passed = final_build()
+    accepted = [rid for rid, item in report["requirements"].items() if item["status"] == "COMPLETE"]
+    if not all_passed and accepted:
+        last_rid = next((rid for rid in reversed(order)
+                         if report["requirements"].get(rid, {}).get("changed_files")), accepted[-1])
+        entry = report["requirements"][last_rid]
+        primitives = get_requirement_primitives(design, last_rid)
+        agent = make_agent(last_rid, primitives, max_turns=20, correct_contracts=False)
+        for attempt in range(1, 4):
+            report["final_fix_attempts"] = attempt
             try:
-                fix_result = fix_agent.run(error_feedback, console=console, max_turns=20)
-
-                if fix_result['status'] != 'COMPLETE':
-                    console.show(f'Backend Implementation | Global fix attempt {fix_attempt} failed',
-                                fix_result.get('error', 'Could not fix final build errors'))
-                    break
-
-                # Re-run final checks
-                console.show('Backend Implementation | Re-verifying after fix',
-                            f'Attempt {fix_attempt}')
-
-                final_checks = {
-                    'typecheck': check_types(),
-                    'build': cached.build()
-                }
-
-                all_passed = all(check['returncode'] == 0 for check in final_checks.values())
-
-                report['final_checks'] = {
-                    name: {'passed': check['returncode'] == 0, 'output': check.get('output', '')[:6000]}
-                    for name, check in final_checks.items()
-                }
-                report['final_fix_attempts'] = fix_attempt
-
-                if all_passed:
-                    entry = report['requirements'][last_rid]
-                    if entry['status'] != 'COMPLETE':
-                        entry.update(fix_result, recovered_by_final_build=True)
-                        report['summary']['completed'] += 1
-                        report['summary']['failed'] -= 1
-                    console.show('Backend Implementation | Final fix successful',
-                                f'Build passed after {fix_attempt} attempt(s)')
-                    break
-                else:
-                    failed_checks = [name for name, check in final_checks.items() if check['returncode'] != 0]
-                    console.show(f'Backend Implementation | Fix attempt {fix_attempt} - still failing',
-                                f'Still have errors in: {", ".join(failed_checks)}')
-
-            except Exception as e:
-                console.show(f'Backend Implementation | Global fix attempt {fix_attempt} error',
-                            f'{type(e).__name__}: {str(e)}')
+                agent.run({"type": "final_build_error", "iteration": attempt,
+                           "failed_checks": {name: check["output"] for name, check in report["final_checks"].items()
+                                             if not check["passed"]},
+                           "http_tests": entry["test_generation"]["files"]}, console=console, max_turns=20)
+                all_passed = final_build()
+            except Exception as error:
+                report["final_fix_error"] = str(error)
                 break
-
-        if not all_passed:
-            console.show('Backend Implementation | Final fix exhausted',
-                        'Build still failing after all fix attempts')
+            if all_passed:
+                # A build-only recovery cannot promote a requirement that failed HTTP validation.
+                for rid in accepted:
+                    item = report["requirements"][rid]
+                    primitives = get_requirement_primitives(design, rid)
+                    failure = validation_failure(agent, primitives, item)
+                    item["status"] = failure[1] if failure else "COMPLETE"
+                break
 
     report['summary']['completed'] = sum(entry.get('status') == 'COMPLETE' for entry in report['requirements'].values())
     report['summary']['failed'] = report['summary']['total'] - report['summary']['completed']
