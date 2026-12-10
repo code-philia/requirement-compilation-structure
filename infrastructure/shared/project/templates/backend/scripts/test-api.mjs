@@ -1,5 +1,5 @@
 // Each invocation owns its backend process, port and temporary database.
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,10 +10,20 @@ import { setTimeout as delay } from "node:timers/promises";
 // The compiler can run its current harness against an older generated workspace.
 const workspace = process.env.ARC_API_WORKSPACE;
 const root = workspace ?? fileURLToPath(new URL("../../", import.meta.url));
-function discover(directory) {
+function discover(directory, contracts = false) {
+  const manifest = join(directory, "contract.json");
+  if (contracts && existsSync(manifest)) {
+    const { files } = JSON.parse(readFileSync(manifest, "utf8"));
+    if (!Array.isArray(files) || files.some(file => typeof file !== "string" || !/^[^/\\]+\.test\.ts$/.test(file)))
+      throw new Error(`Invalid contract suite files in ${manifest}`);
+    return files.map(file => join(directory, file));
+  }
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const path = join(directory, entry.name);
-    return entry.isDirectory() ? discover(path) : path.endsWith(".test.ts") ? [path] : [];
+    if (entry.isDirectory()) return discover(path, contracts || entry.name === "contracts");
+    if (!entry.name.endsWith(".test.ts")) return [];
+    if (contracts && existsSync(join(directory, entry.name.slice(0, -8), "contract.json"))) return [];
+    return [path];
   });
 }
 async function stop(child) {

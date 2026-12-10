@@ -44,7 +44,8 @@ reads and writes aligned with each primitive's obligations and wire its declared
   or service modules. Leave database-owned SQL, frontend code and workspace build configuration
   to their respective stages.
 - Read the supplied http_tests when present for concrete request fixtures and expectations.
-  Keep those compiler-owned tests unchanged.
+  Test files and compiler-owned test helpers remain read-only across implementation rounds.
+  Preserve their files and imports.
 - Submit the current edits with finish_implementation for host validation. In a
   repair batch, start from the reported paths and errors and submit once the edits are
   ready. Use check_backend_types only when a missing diagnostic blocks the repair.
@@ -262,13 +263,14 @@ class BackendImplementationAgent(BaseAgent):
 
         return code_files
 
-    def run(self, task: dict, console=None, max_turns: int = None) -> dict:
+    def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False) -> dict:
         """Run implementation process.
 
         Args:
             task: Implementation task
             console: Optional console for progress
             max_turns: Override max_turns
+            resume: Append host validation feedback and continue the current conversation
 
         Returns:
             Implementation result with status and verification
@@ -287,7 +289,7 @@ class BackendImplementationAgent(BaseAgent):
             )
 
         try:
-            self.run_loop(task, max_turns=max_turns)
+            self.run_loop(task, max_turns=max_turns, resume=resume)
         except AgentLoopExhausted as error:
             if not self.implementation_complete:
                 return {
@@ -315,9 +317,15 @@ class BackendImplementationAgent(BaseAgent):
 
         return result
 
-    def run_loop(self, input: dict, *, max_turns: int = 20, tool_choice: str | dict = "auto"):
+    def run_loop(self, input: dict, *, max_turns: int = 20, tool_choice: str | dict = "auto",
+                 resume: bool = False):
         """Execute implementation loop until finish_implementation is called."""
-        self.start(input)
+        if resume:
+            if not self.messages:
+                raise RuntimeError("Start backend implementation before resuming it")
+            self.messages.append({"role": "user", "content": self._repair_message(input)})
+        else:
+            self.start(input)
         idle = 0
         for turn in range(max_turns):
             if self.implementation_complete:
@@ -347,3 +355,33 @@ class BackendImplementationAgent(BaseAgent):
         raise AgentLoopExhausted(
             f"Implementation loop reached maximum {max_turns} turns"
         )
+
+    def _repair_message(self, feedback: dict) -> str:
+        message = (
+            "LATEST HOST VALIDATION FAILURE — address this before submitting again.\n"
+            "Continue the current implementation using the investigation and edits above. "
+            "Read a file again only if you need missing or updated evidence. "
+            "Make the relevant backend corrections and call finish_implementation.\n\n"
+            + json.dumps(feedback, ensure_ascii=False, indent=2)
+        )
+        if feedback.get("type") != "http_test_error":
+            return message
+
+        remaining = 16_000
+        workspace = self.output_dir.resolve()
+        for relative in feedback.get("http_tests", []):
+            path = workspace / relative
+            try:
+                if not path.resolve().is_relative_to(workspace):
+                    continue
+                with path.open(encoding="utf-8") as source:
+                    content = source.read(remaining + 1)
+            except (OSError, UnicodeError):
+                continue
+            message += f"\n\nRead-only HTTP test source ({relative}):\n{content[:remaining]}"
+            if len(content) > remaining:
+                message += "\n[Test source truncated. Use read_file if more lines are needed.]"
+            remaining -= min(len(content), remaining)
+            if not remaining:
+                break
+        return message

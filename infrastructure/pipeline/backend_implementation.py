@@ -1,6 +1,5 @@
 """Generate and verify the backend for each accepted requirement design."""
 
-from collections import Counter
 from copy import deepcopy
 import os
 from pathlib import Path
@@ -9,7 +8,7 @@ from infrastructure.stages.backend.primitive_links import PrimitiveLinks
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.backend.context import authorization_context, load_context, requirement_context
 from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
-from infrastructure.stages.backend.testing import BackendChecks, require_green
+from infrastructure.stages.backend.testing import BackendChecks, diagnose_test_defects, require_green
 from infrastructure.stages.backend.test_generation_agent import BackendTestGenerationAgent, api_primitives
 from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
 from infrastructure.stages.backend.check_cache import BackendCheckCache
@@ -91,22 +90,35 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
         "obligation": max_fix_iterations if max_obligation_fix_iterations is None else max_obligation_fix_iterations,
         "test": max_fix_iterations if max_test_fix_iterations is None else max_test_fix_iterations,
     }
+    budgets["test_authoring"] = budgets["test"]
     accounts = _test_accounts(output, read_artifact(arc_dir, "requirements.json"))
+    test_agents = {}
 
-    def generate_tests(rid, primitives, entry):
+    def generate_tests(rid, primitives, entry, *, feedback=None):
         entry.pop("checks", None)
         entry.pop("verification", None)
         if api_primitives(primitives):
-            console.show(f"Backend Tests | {rid}", "Generating HTTP tests from accepted API primitives")
-            generator = BackendTestGenerationAgent(output, schema, model=TextModel())
-            tests = generator.run(rid, requirement_context(tree, rid), primitives, accounts, checks,
-                                  attempts=max_test_generation_attempts)
+            if rid not in test_agents:
+                test_agents[rid] = BackendTestGenerationAgent(output, schema, rid, checks,
+                                                              model=TextModel(json_mode=False))
+            generator = test_agents[rid]
+            action = "Revising HTTP tests in their original session" if generator.messages else "Authoring HTTP tests"
+            console.show(f"Backend Tests | {rid}", action)
+            tests = generator.run(requirement_context(tree, rid), primitives, accounts, feedback=feedback,
+                                  attempts=max_test_generation_attempts, max_turns=max_turns)
         else:
             tests = {"status": "NO_APIS", "attempts": 0, "files": []}
         entry["test_generation"] = tests
         return tests["status"] != "FAILED"
 
-    def validation_failure(agent, primitives, entry):
+    def repair_tests(rid, primitives, entry, feedback):
+        entry.setdefault("test_repair_history", []).append(feedback)
+        if generate_tests(rid, primitives, entry, feedback=feedback):
+            return True
+        entry["status"] = "TEST_GENERATION_FAILED"
+        return False
+
+    def validation_failure(rid, agent, primitives, entry):
         entry["checks"] = {}
         entry.pop("verification", None)
         for name, check in (("typecheck", check_types), ("build", cached.build)):
@@ -126,18 +138,30 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
             return None
         result = checks.tests(suite["files"], accounts=accounts)
         entry["checks"]["test"] = result
-        expected = Counter(case["title"] for case in suite["cases"])
-        observed = Counter(case["title"] for case in result.get("cases", []))
+        expected = {case["id"] for case in suite["cases"]}
+        missing = sorted(expected - set(result.get("covered_api_ids", [])))
         try:
             require_green(result)
-            if observed != expected or result["pass"] != len(suite["cases"]):
-                raise CheckFailure("The runner did not pass every generated API case", result)
         except CheckFailure as error:
             result["status"] = "FAILED"
+            defects = diagnose_test_defects(output, result, requirement=requirement_context(tree, rid),
+                                            apis=api_primitives(primitives), model=TextModel())
+            if defects or (result.get("skipped") or result.get("todo")):
+                result["test_defects"] = defects
+                return "test_authoring", "TEST_REPAIR_REQUIRED", {
+                    "type": "generated_test_error", "failed_cases": defects, "http_tests": suite["files"],
+                    "diagnostics": result["output"][-8000:],
+                }
             return "test", "TEST_FAILED", {
                 "type": "http_test_error", "error": str(error).split(": ", 1)[0],
                 "diagnostics": result["output"][-12000:],
                 "instruction": "Fix the backend against the accepted API contract and the read-only HTTP tests.",
+            }
+        if missing:
+            result["status"] = "FAILED"
+            return "test_authoring", "TEST_REPAIR_REQUIRED", {
+                "type": "missing_api_coverage", "missing_api_ids": missing, "http_tests": suite["files"],
+                "instruction": "Exercise each missing API with a successful real contract request and business assertions.",
             }
         result["status"] = "PASSED"
         return None
@@ -236,7 +260,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                                 entry["status"] = "TEST_GENERATION_FAILED"
                                 break
                             suite = {"http_tests": entry["test_generation"]["files"]}
-                        failure = validation_failure(agent, primitives, entry)
+                        failure = validation_failure(rid, agent, primitives, entry)
                         if failure is None:
                             entry["status"] = "COMPLETE"
                             entry.pop("error", None)
@@ -250,8 +274,13 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                             break
                         remaining[layer] -= 1
                         entry["repair_iterations"][layer] += 1
+                        if layer == "test_authoring":
+                            if not repair_tests(rid, primitives, entry, feedback):
+                                break
+                            suite = {"http_tests": entry["test_generation"]["files"]}
+                            continue
                         result = agent.run({**suite, **feedback, "iteration": entry["repair_iterations"][layer]},
-                                           console=console, max_turns=max(1, max_turns // 2))
+                                           console=console, max_turns=max(1, max_turns // 2), resume=True)
                         entry["changed_files"] = sorted(set(entry.get("changed_files", []))
                                                         | set(result.get("changed_files", [])))
                         if result["status"] == "COMPLETE":
@@ -316,8 +345,17 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=40, max_fix_iteratio
                 for rid in accepted:
                     item = report["requirements"][rid]
                     primitives = get_requirement_primitives(design, rid)
-                    failure = validation_failure(agent, primitives, item)
-                    item["status"] = failure[1] if failure else "COMPLETE"
+                    while True:
+                        failure = validation_failure(rid, agent, primitives, item)
+                        item["status"] = failure[1] if failure else "COMPLETE"
+                        if not failure or failure[0] != "test_authoring":
+                            break
+                        repairs = item["repair_iterations"]
+                        if repairs["test_authoring"] >= budgets["test_authoring"]:
+                            break
+                        repairs["test_authoring"] += 1
+                        if not repair_tests(rid, primitives, item, failure[2]):
+                            break
                 break
 
     report['summary']['completed'] = sum(entry.get('status') == 'COMPLETE' for entry in report['requirements'].values())
