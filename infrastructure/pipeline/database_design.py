@@ -6,6 +6,7 @@ from difflib import get_close_matches
 from pathlib import Path
 import re
 
+from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool
 from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCHEMA_RULES, schema_issues
@@ -123,7 +124,7 @@ def build_baseline_schema(sources, root_data, arc_dir, authentication):
 
     result = agent.run({
         "task": "Convert all ER entities to schema and account for startup data facts"
-    }, max_turns=30)
+    }, max_turns=load_compiler_config().agent_max_turns)
 
     if schema_issues(schema):
         raise ValueError(f"Baseline schema has issues: {schema_issues(schema)}")
@@ -183,7 +184,7 @@ def map_startup_data(schema, inserts):
     agent = StartupDataAgent(schema, inserts, persist=inserts.save)
     agent.run({"task": "Map source data to the locked database schema",
                "source_data": [inserts.seed_sources[key] for key in sorted(missing)]},
-              max_turns=max(15, 4 * len(missing) + 5))
+              max_turns=load_compiler_config().agent_max_turns)
 
 
 class SchemaRefinementAgent(DatabaseDesignAgent):
@@ -277,7 +278,7 @@ def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir):
 
         agent.run({
             "task": f"Review module '{module_name}' requirements and refine schema if needed"
-        }, max_turns=10 + len(batch_nodes))
+        }, max_turns=load_compiler_config().agent_max_turns)
 
     schema["er_design"]["phase"] = "refined"
     return schema
@@ -549,7 +550,7 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
 
         agent.run({
             "task": f"Record obligations for module '{module_name}'"
-        }, max_turns=8 + len(atomic_nodes) * 4)
+        }, max_turns=load_compiler_config().agent_max_turns)
 
     return inserts
 
@@ -576,7 +577,7 @@ def sync_requirement_support(schema, inserts):
     schema["requirement_support"] = support
 
 
-def build_er_schema(input_dir, arc_dir, pause=False, max_turns=40):
+def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
     """Build the locked schema, map startup evidence, and record requirement obligations."""
     sources = er_sources(input_dir)
     raw = read_artifact(arc_dir, "requirements.json")

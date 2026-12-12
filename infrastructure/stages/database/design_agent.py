@@ -343,7 +343,9 @@ class DatabaseDesignAgent(BaseAgent):
         self.completed = inferred
         return {"status": "COMPLETE"}
 
-    def run(self, input, max_turns=20):
+    def run(self, input, max_turns=None):
+        from infrastructure.config import load_compiler_config
+        max_turns = load_compiler_config().agent_max_turns if max_turns is None else max_turns
         self.input, self.completed = input, None
         self.start(input)
         completion_tool = getattr(self, "completion_tool_name",

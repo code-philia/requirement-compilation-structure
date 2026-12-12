@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 
+from infrastructure.config import load_compiler_config
 from infrastructure.pipeline.database_design import REVIEW_FIELDS, set_request_session_reads, save_review, sync_requirement_support, build_er_schema
 from infrastructure.shared.agent import AgentTool, AgentLoopExhausted
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
@@ -103,7 +104,6 @@ class DatabaseBuildAgent(DatabaseFileAgent):
     """SQL writes and evidence-backed schema edits share one native tool loop."""
 
     compact_history = True
-    repair_budget = 10
 
     def __init__(self, arc_dir, schema, raw, **options):
         self.arc_dir, self.schema, self.raw = arc_dir, schema, raw
@@ -231,11 +231,14 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         return {'status':'written','path':relative,'sha256':digest,
             'next_action':'Complete SQL is saved. Advance; do not reread or resubmit it unless real initialization feedback requires a correction.'}
 
-    def run(self, input, max_turns=60, feedback=None, console=None, label='Implement complete database'):
+    def run(self, input, max_turns=None, feedback=None, console=None, label='Implement complete database'):
         """One total call limit; concrete feedback stays in the same conversation."""
+        max_turns = load_compiler_config().agent_max_turns if max_turns is None else max_turns
         console = console or DemoConsole(False)
         self.task, self.accepted, self.last_feedback = input, None, feedback
         self._seen_writes = set()
+        self.failed_submissions = 0
+        repair_budget = load_compiler_config().build_repair_iterations
         self._turn_failed = self._turn_progress = False
         self.start(input)
         for turn in range(1,max_turns+1):
@@ -252,10 +255,13 @@ class DatabaseBuildAgent(DatabaseFileAgent):
             results = self.execute_tools(message)
             if self.accepted is not None and not self._turn_failed and all(json.loads(item['content'])['ok'] for item in results):
                 return {'status':'GREEN','turns':turn,'checks':self.accepted}
+            if self.failed_submissions > repair_budget:
+                break
             if not message.tool_calls:
                 self.messages.append({'role':'user','content':'Use native tools to implement the remaining SQL or call finish_implementation. A text-only answer is not completion.'})
-        error = AgentLoopExhausted(f'{label}: {max_turns} calls exhausted; complete database has not passed acceptance')
-        error.turns, error.feedback = max_turns, self.last_feedback
+        error = AgentLoopExhausted(f'{label}: acceptance exhausted after {turn} model turns and '
+                                   f'{max(0, self.failed_submissions - 1)} repair submissions')
+        error.turns, error.feedback = turn, self.last_feedback
         raise error
 
     def upsert_entity(self, **arguments):
@@ -316,6 +322,8 @@ class DatabaseBuildAgent(DatabaseFileAgent):
 
     def finish(self):
         result = super().finish()
+        if result['status'] == 'NEEDS_REPAIR':
+            self.failed_submissions += 1
         if result['status'] == 'NEEDS_REPAIR' and self.root_read:
             self.design_repair_allowed = True
             result['design_repair'] = ('If the diagnosis warrants changing the reviewed design, '
@@ -347,7 +355,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         return {'status': 'GREEN', 'checks': result}
 
 
-def implement_database(arc_dir, pause=False, max_turns=60):
+def implement_database(arc_dir, pause=False, max_turns=None):
     schema, raw = read_artifact(arc_dir, 'db_schema.json'), read_artifact(arc_dir, 'requirements.json')
     console = DemoConsole(pause)
     authorization = load_evidence(arc_dir).get("authorization")

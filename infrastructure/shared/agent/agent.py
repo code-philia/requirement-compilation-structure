@@ -5,7 +5,7 @@ import inspect
 import json
 from typing import Any, Callable
 
-from infrastructure.shared.models.text import TextModel, ModelRequestError, image_content
+from infrastructure.shared.models.text import TextModel, image_content
 from infrastructure.utils.presentation.agent import AgentLogger
 from infrastructure.utils.presentation.model_io import record_tool_execution
 
@@ -97,17 +97,7 @@ class BaseAgent:
         if self.compact_history:
             from .implementation_history import compact_implementation_history
             messages = compact_implementation_history(messages)
-        for attempt in range(3):
-            try:
-                message = self.model.chat(messages, tools=definitions, tool_choice=tool_choice)
-                break
-            except ModelRequestError as error:
-                if not error.retryable or attempt==2:
-                    raise
-                from infrastructure.utils.presentation.console import show_panel
-                show_panel('Model transport recovery | '+self.logger.name,
-                    f'Transient request failure (HTTP {error.status_code or "connection"}); '
-                    f'retry {attempt+1}/2 in the same conversation. No tools executed; no test/fix iteration consumed.',tone='waiting')
+        message = self.model.chat(messages, tools=definitions, tool_choice=tool_choice)
         record = message.model_dump(mode="json", exclude_none=True)
         self.messages.append(record)
         return message
@@ -218,13 +208,15 @@ class BaseAgent:
             )
         return result
 
-    def run_loop(self, input: dict, *, max_turns: int = 20,
+    def run_loop(self, input: dict, *, max_turns: int | None = None,
             tool_choice: str | dict = "auto"):
         """Opt-in loop; returns the final SDK message, not an acceptance verdict.
 
         Stages needing submit/finish tools or required calls should override run
         and own completion instead of using this text-final-answer convention.
         """
+        from infrastructure.config import load_compiler_config
+        max_turns = load_compiler_config().agent_max_turns if max_turns is None else max_turns
         if max_turns < 1:
             raise ValueError("max_turns must be positive")
         self.start(input)

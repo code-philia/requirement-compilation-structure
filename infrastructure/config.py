@@ -1,6 +1,6 @@
 """Load the requirement compiler's module-local configuration."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path
 import tomllib
 
@@ -11,6 +11,9 @@ class CompilerConfig:
     obligation_repair_iterations: int
     test_repair_iterations: int
     agent_max_turns: int
+    design_repair_iterations: int = 5
+    model_request_retries: int = 3
+    model_request_timeout_seconds: int = 180
 
     def repair_budgets(self) -> dict[str, int]:
         return {
@@ -24,15 +27,23 @@ def load_compiler_config() -> CompilerConfig:
     """Read the configuration shipped alongside the compiler."""
     with Path(__file__).with_name("config.toml").open("rb") as source:
         config = tomllib.load(source)
-    settings = config.get("implementation")
-    if not isinstance(settings, dict):
-        raise ValueError("Compiler config.toml must contain an [implementation] table")
-    names = {field.name for field in fields(CompilerConfig)}
-    if unknown := settings.keys() - names:
-        raise ValueError(f"Unknown [implementation] settings: {', '.join(sorted(unknown))}")
-    for name in sorted(names):
-        value = settings.get(name)
-        minimum = 1 if name == "agent_max_turns" else 0
-        if type(value) is not int or value < minimum:
-            raise ValueError(f"[implementation] {name} must be an integer >= {minimum}")
-    return CompilerConfig(**settings)
+    sections = {
+        "implementation": ("build_repair_iterations", "obligation_repair_iterations",
+                           "test_repair_iterations", "agent_max_turns"),
+        "design": ("design_repair_iterations",),
+        "model": ("model_request_retries", "model_request_timeout_seconds"),
+    }
+    values = {}
+    for section, names in sections.items():
+        settings = config.get(section)
+        if not isinstance(settings, dict):
+            raise ValueError(f"Compiler config.toml must contain a [{section}] table")
+        if unknown := settings.keys() - set(names):
+            raise ValueError(f"Unknown [{section}] settings: {', '.join(sorted(unknown))}")
+        for name in names:
+            value = settings.get(name)
+            minimum = 1 if name in {"agent_max_turns", "model_request_timeout_seconds"} else 0
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"[{section}] {name} must be an integer >= {minimum}")
+            values[name] = value
+    return CompilerConfig(**values)

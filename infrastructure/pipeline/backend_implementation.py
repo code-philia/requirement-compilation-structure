@@ -44,11 +44,12 @@ def _test_accounts(output, raw):
 
 
 def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterations=None, *,
-                      batch_size=1, max_test_generation_attempts=3, max_obligation_fix_iterations=None,
+                      batch_size=1, max_test_generation_attempts=None, max_obligation_fix_iterations=None,
                       max_test_fix_iterations=None, compiler_config: CompilerConfig | None = None):
     """Generate the HTTP suite before implementation and apply a separate repair budget per gate."""
     settings = compiler_config or load_compiler_config()
     max_turns = settings.agent_max_turns if max_turns is None else max_turns
+    max_test_generation_attempts = settings.design_repair_iterations + 1 if max_test_generation_attempts is None else max_test_generation_attempts
     output = arc_dir.parent.resolve()
     console = DemoConsole(pause)
 
@@ -203,6 +204,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                      f"Found previous implementation with {len(previous.get('requirements', {}))} requirements")
 
     # Implement each requirement
+    repair_counts = {}
     visits = {}
     change_cursor = len(design.get("changes", []))
 
@@ -258,8 +260,9 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=max_turns)
                 entry.update(result)
                 if result["status"] == "COMPLETE":
-                    remaining = dict(budgets)
-                    entry["repair_iterations"] = dict.fromkeys(budgets, 0)
+                    repairs = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
+                    entry["repair_iterations"] = repairs
+                    remaining = {layer: max(0, limit - repairs[layer]) for layer, limit in budgets.items()}
                     while True:
                         current = api_primitives(primitives)
                         if current != checked_contracts:

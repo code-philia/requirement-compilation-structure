@@ -2,11 +2,12 @@
 
 import json
 
+from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent.agent import AgentLoopExhausted, design_tool_rejected
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 
 
-MAX_DESIGN_REPAIRS = 5
+MAX_DESIGN_REPAIRS = load_compiler_config().design_repair_iterations
 
 
 def proposal_feedback(round_number, errors, previous, *, target, response_contract):
@@ -53,8 +54,9 @@ def run_design_tools(agent, completion_tool, *, target, response_contract, is_fi
             if not diagnostics:
                 return repairs
             reset()
-        if not diagnostics and turns >= max_turns:
-            diagnostics = [{"error": f"Work-turn budget reached. Complete the remaining edits and submit with {completion_tool}."}]
+        if turns >= max_turns:
+            raise DesignRepairExhausted(f"{completion_tool} reached {max_turns} model turns", repairs,
+                                        diagnostics or [{"error": "Model-turn budget exhausted"}])
         if diagnostics:
             if repairs >= MAX_DESIGN_REPAIRS:
                 raise DesignRepairExhausted(
@@ -65,8 +67,7 @@ def run_design_tools(agent, completion_tool, *, target, response_contract, is_fi
             }, ensure_ascii=False)})
             if on_repair:
                 on_repair()
-        else:
-            turns += 1
+        turns += 1
 
         diagnostics = None
         try:

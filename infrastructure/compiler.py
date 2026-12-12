@@ -210,14 +210,6 @@ class Compiler:
                     result = self._run(name, function, self.arc_dir, pause=self.pause)
                 else:
                     result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
-                if function is not implement_frontend or not isinstance(result, dict):
-                    continue
-                summary = result.get('summary', {})
-                if result.get('status') == 'COMPLETED_WITH_FAILURES' and summary.get('failed') and summary.get('completed'):
-                    show_panel('Incremental recovery | ' + name,
-                        'Retry unresolved requirements once against the current application.')
-                    self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause,
-                              previous_requirements=result['requirements'], compiler_config=compiler_config)
             self.current_stage = None
             incomplete = [name for name, result in self.report["stages"].items()
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED"}]

@@ -2,6 +2,11 @@
 
 import json
 import os
+import time
+import httpx
+
+from infrastructure.config import load_compiler_config
+from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from openai import OpenAI, OpenAIError, LengthFinishReasonError
 from infrastructure.utils.presentation.model_io import http_client, invoke
 from infrastructure.shared.models.environment import load_model_environment, endpoint_model_name
@@ -90,15 +95,17 @@ class TextModel:
             raise ValueError("MODEL_REASONING must be auto, provider, none, low, high or max")
         self._reasoning_supported = True
         self.json_mode = json_mode
+        self.request_config = load_compiler_config()
         self.client = OpenAI(
             api_key=api_key,
             base_url=os.getenv("OPENAI_BASE_URL") or os.getenv("LLM_BASE_URL") or "https://api.openai.com/v1",
-            timeout=600, max_retries=2,
+            timeout=self.request_config.model_request_timeout_seconds, max_retries=0,
             http_client=http_client(),
         )
 
     def _request(self, **arguments):
         """Send the configured output budget and normalize SDK truncation errors."""
+        retries = 0
         while True:
             options = dict(arguments)
             if not getattr(self, "_reasoning_supported", True):
@@ -112,12 +119,23 @@ class TextModel:
                 # Return protocol feedback to the owning agent, never execute the
                 # incomplete message or retry the identical oversized tool batch.
                 raise self._truncation_error() from error
-            except OpenAIError as error:
+            except (OpenAIError, httpx.TransportError, IncompleteModelStreamError) as error:
                 if getattr(self, "_reasoning_supported", True) and reasoning_rejected(error):
                     self._reasoning_supported = False
                     print("Provider rejected reasoning controls; using provider defaults.", flush=True)
                     continue
-                raise
+                failure = ModelRequestError(error)
+                failure.retryable = failure.retryable or isinstance(error, (httpx.TransportError, IncompleteModelStreamError))
+                if not failure.retryable or retries >= self.request_config.model_request_retries:
+                    failure.retries = retries
+                    failure.retry_exhausted = failure.retryable
+                    failure.retryable = False  # Transport retries are owned exclusively by this client.
+                    raise failure from error
+                delay = min(2 ** retries, 30)
+                retries += 1
+                print(f"Model transport retry {retries}/{self.request_config.model_request_retries} "
+                      f"in {delay}s ({type(error).__name__}).", flush=True)
+                time.sleep(delay)
 
     def _truncation_error(self) -> ModelOutputTruncatedError:
         return ModelOutputTruncatedError(

@@ -2,21 +2,40 @@
 
 [implementation]
 # Frontend and backend use the same limits. Each requirement counts each gate
-# separately for an implementation pass. Initial validation consumes no repair
+# separately across all visits in this stage invocation. Contract/layout changes do
+# not reset the counters. Initial validation consumes no repair
 # rounds. Set a repair budget to 0 to validate without automatic repairs.
 
 # TypeScript and build repairs, including failures introduced by another gate's repair.
-# Backend final build recovery uses the selected requirement's remaining build budget.
-build_repair_iterations = 10
+# Startup failures use the build counter too. Backend final build recovery uses
+# the selected requirement's remaining build budget.
+build_repair_iterations = 5
 
 # Repairs for source-code obligation failures. The current TODO gates pass by default.
-obligation_repair_iterations = 10
+obligation_repair_iterations = 5
 
 # Repairs after backend HTTP or frontend E2E failures. Confirmed defects in generated
 # backend tests consume an independent test-authoring counter with this same limit.
-test_repair_iterations = 10
+test_repair_iterations = 5
 
-# Model/tool rounds per agent invocation for initial implementation, repairs, backend
+# Model/tool rounds per agent invocation for design, implementation, repairs, backend
 # test authoring and integration recovery. One model response can batch multiple tools.
 # This limit applies anew to each invocation, including when a conversation resumes.
 agent_max_turns = 40
+
+[design]
+# Extra repair responses after an initial design attempt. Shared by database,
+# backend declarations/contracts, UI structure, bindings, and triggers.
+# A rejected tool batch or invalid proposal consumes one repair. Zero disables
+# repairs. Native design agents also respect agent_max_turns, including repair turns.
+# Backend test authoring accepts at most 1 + this many submissions per invocation.
+design_repair_iterations = 5
+
+[model]
+# Retries of the identical request after connection/timeout, incomplete stream,
+# rate-limit or transient server errors. Applied once at the transport boundary,
+# independently of design/implementation budgets. Authentication errors fail fast.
+# Backoff is 1, 2, 4 ... seconds, capped at 30 seconds. SDK retries are disabled.
+model_request_retries = 3
+# Timeout for each HTTP attempt (also applies to reads while streaming).
+model_request_timeout_seconds = 180

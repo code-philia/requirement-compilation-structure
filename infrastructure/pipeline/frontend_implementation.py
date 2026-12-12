@@ -289,6 +289,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         return verify_frontend_build(output_dir / "frontend", console)
 
     order, visits, invalidated = list(tree.leaves), {}, set()
+    repair_counts = {}
     change_cursor = 0
     for idx, rid in enumerate(order, 1):
         visits[rid] = visits.get(rid, 0) + 1
@@ -440,7 +441,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     entry["agent_handoff"] = {"status": result["status"], "reason": result["error"]}
                     console.show(f'Frontend Implementation | {rid} - Validating retained edits',
                                  result["error"])
-                repairs = entry["repair_iterations"] = dict.fromkeys(budgets, 0)
+                repairs = entry["repair_iterations"] = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
                 changed_paths = set(result.get("changed_paths", []))
                 session_exhausted = False
                 backend_blocked = False

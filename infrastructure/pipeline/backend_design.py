@@ -12,6 +12,7 @@ Result: API and DB Access primitives with complete data-flow and control-flow ob
 
 from pathlib import Path
 
+from infrastructure.config import load_compiler_config
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks, route
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
@@ -314,7 +315,7 @@ def declare_primitives(
                               "for each affected ID. Redeclaring an ID replaces that record. Use finish_declaration's "
                               "remove_primitive_ids only for an intentional removal during repair.",
             is_finished=lambda: agent.finished,
-            reset=lambda: setattr(agent, "finished", False), max_turns=30, review=review,
+            reset=lambda: setattr(agent, "finished", False), max_turns=load_compiler_config().agent_max_turns, review=review,
             on_repair=lambda: setattr(agent, "repairing", True),
         )
     except DesignRepairExhausted as error:
@@ -393,7 +394,7 @@ def complete_primitives(
                               "When available, use update_related_primitive for evidence-backed changes to existing "
                               "declarations, then complete the affected IDs.",
             is_finished=lambda: agent.finished,
-            reset=lambda: setattr(agent, "finished", False), max_turns=30, review=review, diagnostics=diagnostics,
+            reset=lambda: setattr(agent, "finished", False), max_turns=load_compiler_config().agent_max_turns, review=review, diagnostics=diagnostics,
         )
     except DesignRepairExhausted as error:
         return {"status": "INCOMPLETE", "phase": "phase2", "error": str(error),
