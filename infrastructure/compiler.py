@@ -7,6 +7,8 @@ from infrastructure.pipeline.project_initialization import project_initializatio
 from infrastructure.pipeline.database_build import build_database
 from infrastructure.pipeline.backend_design import design_backend
 from infrastructure.config import load_compiler_config
+from infrastructure.shared.project.recovery import ApplicationRecovery
+from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.pipeline.backend_implementation import implement_backend
 from infrastructure.pipeline.frontend_design import design_frontend
 from infrastructure.pipeline.frontend_implementation import implement_frontend
@@ -130,6 +132,26 @@ class Compiler:
             missing.append("Current input requirements could not be initialized")
         return missing
 
+    def _invalidate_restored_acceptance(self, runtime):
+        # Source restoration can cross stages. Keep historical results but require revalidation.
+        from infrastructure.utils.files import read_artifact
+        for filename in ("backend_implementation.json", "frontend_implementation.json"):
+            if not (self.arc_dir / filename).is_file():
+                continue
+            report = read_artifact(self.arc_dir, filename)
+            for entry in report.get("requirements", {}).values():
+                if entry.get("status") == "COMPLETE":
+                    entry.update(status="REVALIDATION_REQUIRED", prior_status="COMPLETE")
+            report["runtime_recovery"] = runtime
+            report["status"] = "COMPLETED_WITH_FAILURES"
+            if "summary" in report:
+                report["summary"]["completed"] = 0
+                report["summary"]["failed"] = report["summary"]["total"] - report["summary"].get("skipped", 0)
+            save_json(self.arc_dir / filename, report)
+            stage = "implement_backend" if filename.startswith("backend") else "implement_frontend"
+            if stage in self.report["stages"]:
+                self.report["stages"][stage]["status"] = "COMPLETED_WITH_FAILURES"
+
     def _ensure_optional_artifacts(self):
         """Absent design is explicit incomplete input, allowing requirement-driven work."""
         if not (self.arc_dir / "requirements.json").is_file():
@@ -215,6 +237,19 @@ class Compiler:
                     result = self._run(name, function, self.arc_dir, pause=self.pause)
                 else:
                     result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
+                if name in {"project_initialization", "build_database", "implement_backend", "implement_frontend"}:
+                    try:
+                        install_dependencies(self.output_dir)
+                        runtime = ApplicationRecovery(self.output_dir).checkpoint(name)
+                    except Exception as error:
+                        runtime = {"status": "FAILED", "diagnostics": str(error)}
+                    self.report["stages"][name]["runtime"] = runtime
+                    self.report["runtime"] = runtime
+                    if (runtime.get("restored") or runtime["status"] != "PASSED") and not (
+                            name == "project_initialization" and self.report["stages"][name]["status"] == "FAILED"):
+                        self.report["stages"][name]["status"] = "COMPLETED_WITH_FAILURES"
+                    if runtime.get("restored"):
+                        self._invalidate_restored_acceptance(runtime)
             self.current_stage = None
             incomplete = [name for name, result in self.report["stages"].items()
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED"}]

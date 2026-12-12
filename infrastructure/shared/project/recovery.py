@@ -1,0 +1,138 @@
+"""Retain the latest buildable, startable application while recording rejected edits."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from urllib.request import urlopen
+
+from infrastructure.shared.agent.files import EXCLUDED
+from infrastructure.shared.project.dependencies import install_dependencies
+from infrastructure.utils.files import read_artifact, save_json
+from infrastructure.utils.processes import capture_process, npm_command, start_process, stop_process
+
+
+def application_files(output):
+    paths = set()
+    for root in ("backend", "frontend"):
+        for directory, folders, files in os.walk(output / root):
+            folders[:] = [name for name in folders if name not in EXCLUDED | {"tests", "data", "test-results", "playwright-report"}
+                          and not name.startswith(".") and not (Path(directory) / name).is_symlink()]
+            for name in files:
+                path = Path(directory) / name
+                if not name.startswith(".") and not path.is_symlink():
+                    paths.add(path.relative_to(output).as_posix())
+    paths.update(name for name in ("package.json", "package-lock.json", "tsconfig.json") if (output / name).is_file())
+    return sorted(paths)
+
+
+def verify_application(output):
+    """Build and probe the actual server on a disposable database and ephemeral port."""
+    try:
+        build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=180)
+        if build["returncode"]:
+            return {"status": "FAILED", "phase": "build", "diagnostics": build["output"]}
+        with TemporaryDirectory(prefix="runtime-", dir=output / ".arc") as temporary:
+            directory = Path(temporary)
+            database = directory / "app.db"
+            existing = Path(os.environ.get("DATABASE_URL", str(output / "backend/data/app.db")))
+            if not existing.is_absolute():
+                existing = output / existing
+            if existing.is_file():
+                with sqlite3.connect(existing.resolve().as_uri() + "?mode=ro", uri=True) as source:
+                    with sqlite3.connect(database) as target:
+                        source.backup(target)
+            log = directory / "server.log"
+            with log.open("wb") as stream:
+                process = start_process(["node", "backend/dist/server.js"], cwd=output,
+                    env={"DATABASE_URL": str(database), "PORT": "0"},
+                    stdout=stream, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 30
+                    while time.monotonic() < deadline and process.poll() is None:
+                        message = log.read_text(encoding="utf-8", errors="replace")
+                        match = re.search(r"Application listening at http://localhost:(\d+)", message)
+                        if match:
+                            base = f"http://127.0.0.1:{match[1]}"
+                            with urlopen(base + "/api/health", timeout=3) as response:
+                                if response.status != 200:
+                                    raise ValueError("Health endpoint did not return 200")
+                            with urlopen(base + "/", timeout=3) as response:
+                                if response.status != 200 or "text/html" not in response.headers.get("Content-Type", ""):
+                                    raise ValueError("Application homepage is unavailable")
+                            return {"status": "PASSED", "build": "PASSED", "startup": "PASSED"}
+                        time.sleep(0.1)
+                    return {"status": "FAILED", "phase": "startup", "diagnostics": log.read_text(errors="replace")[-8000:]}
+                finally:
+                    stop_process(process)
+    except Exception as error:
+        return {"status": "FAILED", "diagnostics": str(error)}
+
+
+class ApplicationRecovery:
+    def __init__(self, output):
+        self.output = Path(output)
+        self.directory = self.output / ".arc/runtime_recovery"
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.snapshot = self.directory / "accepted"
+        previous = self.directory / "previous"
+        if not self.snapshot.exists() and previous.exists():
+            previous.rename(self.snapshot)
+
+    def checkpoint(self, label, *, restore=True):
+        result = verify_application(self.output)
+        manifest = self.snapshot / "manifest.json"
+        if result["status"] == "PASSED":
+            with TemporaryDirectory(dir=self.directory) as temporary:
+                pending = Path(temporary) / "accepted"
+                paths = application_files(self.output)
+                for relative in paths:
+                    target = pending / "files" / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(self.output / relative, target)
+                save_json(pending / "manifest.json", {"label": label, "files": paths})
+                previous = self.directory / "previous"
+                if previous.exists():
+                    shutil.rmtree(previous)
+                if self.snapshot.exists():
+                    self.snapshot.rename(previous)
+                try:
+                    pending.rename(self.snapshot)
+                except BaseException:
+                    if previous.exists():
+                        previous.rename(self.snapshot)
+                    raise
+                if previous.exists():
+                    shutil.rmtree(previous)
+            return result
+        if not restore or not manifest.is_file():
+            return result
+        accepted = read_artifact(self.snapshot, "manifest.json")
+        rejected = self.directory / f"rejected-{time.time_ns()}"
+        current = application_files(self.output)
+        for relative in current:
+            target = rejected / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.output / relative, target)
+        save_json(rejected / "failure.json", {"label": label, "verification": result})
+        for relative in set(current) - set(accepted["files"]):
+            (self.output / relative).unlink()
+        for relative in accepted["files"]:
+            target = self.output / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.snapshot / "files" / relative, target)
+        for relative in ("backend/dist", "frontend/dist"):
+            directory = self.output / relative
+            if directory.is_dir() and not directory.is_symlink():
+                shutil.rmtree(directory)
+        try:
+            install_dependencies(self.output)
+            verified = verify_application(self.output)
+        except Exception as error:
+            verified = {"status": "FAILED", "diagnostics": str(error)}
+        return {**verified, "restored": True, "restored_from": accepted["label"],
+                "rejected_sources": str(rejected), "failed_candidate": result}

@@ -14,6 +14,7 @@ from infrastructure.stages.backend.obligation_verifier import verify_all_obligat
 from infrastructure.stages.backend.check_cache import BackendCheckCache
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.agent.feedback import CheckFailure
+from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
 from infrastructure.config import CompilerConfig, load_compiler_config
 from infrastructure.shared.project.authentication import LOCAL_CREDENTIALS
 from infrastructure.shared.project.dependencies import install_dependencies
@@ -150,6 +151,13 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         entry["status"] = "TEST_GENERATION_FAILED"
         return False
 
+    def runtime_failure(entry):
+        entry["runtime_validation"] = result = verify_application(output)
+        if result["status"] != "PASSED":
+            return "build", "RUNTIME_FAILED", {"type": "build_error", "diagnostics": result,
+                "instruction": "Repair build/startup while preserving accepted APIs and read-only tests."}
+        return None
+
     def validation_failure(rid, agent, primitives, entry):
         entry["checks"] = {}
         entry.pop("verification", None)
@@ -171,7 +179,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 "instruction": "Complete the requirement's HTTP tests using the accepted contracts or source requirement."}
         if not suite["files"]:
             entry["checks"]["test"] = {"status": "NO_APIS"}
-            return None
+            return runtime_failure(entry)
         result = checks.tests(suite["files"], accounts=accounts)
         entry["checks"]["test"] = result
         expected = {case["id"] for case in suite["cases"]}
@@ -200,7 +208,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 "instruction": "Exercise each missing API with a successful real contract request and business assertions.",
             }
         result["status"] = "PASSED"
-        return None
+        return runtime_failure(entry)
 
     def make_agent(rid, primitives, *, max_turns, correct_contracts=True):
         sources = BackendApiSources(output)
@@ -314,6 +322,15 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             entry["status"] = "ERROR"
             entry["error"] = str(error)
             console.show(f"Backend Implementation | {rid} - ERROR", str(error))
+
+        try:
+            runtime = ApplicationRecovery(output).checkpoint(f"{STAGE}/{rid}")
+            entry["runtime"] = runtime
+            if runtime.get("restored") or runtime["status"] != "PASSED":
+                entry["status"] = "RUNTIME_FAILED"
+        except Exception as error:
+            entry["runtime"] = {"status": "FAILED", "diagnostics": str(error)}
+            entry["status"] = "RUNTIME_FAILED"
 
         # Contract corrections revisit previously implemented consumers within this stage.
         changes = design.get("changes", [])[change_cursor:]

@@ -9,6 +9,7 @@ import subprocess
 import traceback
 from pathlib import Path
 
+from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
 from infrastructure.config import CompilerConfig, load_compiler_config
 from infrastructure.stages.frontend.primitive_links import FrontendLinks, frontend_consumers
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
@@ -428,6 +429,17 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         layer, status = "build", "BUILD_FAILED"
                         feedback = _build_feedback(build)
                     else:
+                        runtime = entry["runtime_validation"] = verify_application(output_dir)
+                        if runtime["status"] != "PASSED":
+                            entry["status"] = "RUNTIME_FAILED"
+                            if repairs["build"] >= budgets["build"]:
+                                break
+                            repairs["build"] += 1
+                            fix = agent.run({"type": "build_error", "diagnostics": runtime,
+                                             "iteration": repairs["build"]},
+                                            console=console, max_turns=max_turns, resume=True)
+                            changed_paths.update(fix.get("changed_paths", []))
+                            continue
                         entry["obligation"] = obligation = verify_frontend_obligations()
                         if not obligation["satisfied"]:
                             layer, status = "obligation", "OBLIGATION_FAILED"
@@ -547,6 +559,15 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             console.show(f'Frontend Implementation | {rid} - ERROR',
                         str(error)[:100])
         
+        try:
+            runtime = ApplicationRecovery(output_dir).checkpoint(f"{STAGE}/{rid}")
+            entry["runtime"] = runtime
+            if runtime.get("restored") or runtime["status"] != "PASSED":
+                entry["status"] = "RUNTIME_FAILED"
+        except Exception as error:
+            entry["runtime"] = {"status": "FAILED", "diagnostics": str(error)}
+            entry["status"] = "RUNTIME_FAILED"
+
         report["requirements"][rid] = entry
         if app_shell and shell_sources() != shell_before:
             recheck_after_layout.update(owner for owner in layout_consumers - {rid}
