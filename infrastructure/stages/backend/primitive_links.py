@@ -91,7 +91,7 @@ class PrimitiveLinks:
     def recall_records(self):
         requirements = self.design.get("requirements", {})
         return [row for row in self.records()
-                if requirements[row["requirement_id"]].get("status") in {None, "PRIMITIVES_DECLARED", "COMPLETE"}]
+                if requirements[row["requirement_id"]].get("status") in {None, "PRIMITIVES_DECLARED", "COMPLETE", "PARTIAL"}]
 
     def _business_effects(self, primitive):
         read, write = effects(primitive)

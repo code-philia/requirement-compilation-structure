@@ -21,7 +21,7 @@ from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.shared.project.authorization_matrix import MATRIX_FILES, publish_authorization_matrix
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
-from infrastructure.pipeline.backend_design import load_backend_design, get_requirement_primitives
+from infrastructure.pipeline.backend_design import load_backend_design
 
 
 STAGE = 'implement_backend'
@@ -66,7 +66,11 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     order = list(tree.leaves)
 
     # Install dependencies
-    install_dependencies(output)
+    dependency_error = None
+    try:
+        install_dependencies(output)
+    except Exception as error:
+        dependency_error = str(error)
 
     # Initialize checks
     checks = BackendChecks(output)
@@ -85,6 +89,10 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         context["related_implementation"] = sources.context(related)
         if authorization:
             context["authorization_matrix"] = authorization_context(tree, rid)
+        if design["requirements"].get(rid, {}).get("status") != "COMPLETE":
+            context["design_fallback"] = "Implement directly from this requirement and its scenarios. " \
+                "Use supplied HTTP contracts/tests where available and inspect existing APIs before adding routes. " \
+                "Record unresolved requirements honestly; missing design does not remove business obligations."
         return context
 
     budgets = settings.repair_budgets()
@@ -102,17 +110,36 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     def generate_tests(rid, primitives, entry, *, feedback=None):
         entry.pop("checks", None)
         entry.pop("verification", None)
-        if api_primitives(primitives):
+        if api_primitives(primitives) or entry.get("design_fallback"):
             if rid not in test_agents:
+                sources = BackendApiSources(output)
                 test_agents[rid] = BackendTestGenerationAgent(output, schema, rid, checks,
-                                                              model=TextModel(json_mode=False))
+                    model=TextModel(json_mode=False), recover_design=bool(entry.get("design_fallback")),
+                    links=PrimitiveLinks(design, tree, schema, source_lookup=sources.locate_primitive))
             generator = test_agents[rid]
             action = "Revising HTTP tests in their original session" if generator.messages else "Authoring HTTP tests"
             console.show(f"Backend Tests | {rid}", action)
-            tests = generator.run(requirement_context(tree, rid), primitives, accounts, feedback=feedback,
-                                  attempts=max_test_generation_attempts, max_turns=max_turns)
+            try:
+                tests = generator.run(requirement_context(tree, rid), primitives, accounts, feedback=feedback,
+                                      attempts=max_test_generation_attempts, max_turns=max_turns)
+            except Exception as error:
+                tests = {"status": "FAILED", "files": [], "diagnostics": str(error)}
+            if tests["status"] == "READY" and generator.recover_design:
+                primitives[:] = tests["api_contracts"]
+                prior = design["requirements"].get(rid, {})
+                design["requirements"][rid] = {**prior, "status": "PARTIAL", "primitives": primitives,
+                    "recovery": "requirement_driven_tests", "design_verified": False,
+                    "no_api_reason": tests.get("no_api_reason")}
+                save_json(arc_dir / "backend_design.json", design)
+                generator.recover_design = False
+                generator.messages[0]["content"] = generator.build_system_prompt()
+                generator.messages.append({"role": "user", "content":
+                    "HTTP contract recovery is accepted. Contracts are now read-only. "
+                    "In subsequent test repairs, submit finish_tests with files only."})
+                generator.tools = {tool.name: tool for tool in generator.build_tools()}
         else:
             tests = {"status": "NO_APIS", "attempts": 0, "files": []}
+        entry["primitives_count"] = len(primitives)
         entry["test_generation"] = tests
         return tests["status"] != "FAILED"
 
@@ -138,6 +165,10 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         if not verification["satisfied"]:
             return "obligation", "OBLIGATION_FAILED", {"type": "obligation_error", "diagnostics": verification}
         suite = entry["test_generation"]
+        if suite["status"] == "FAILED":
+            return "test_authoring", "TEST_GENERATION_FAILED", {
+                "type": "generated_test_error", "diagnostics": suite.get("diagnostics"),
+                "instruction": "Complete the requirement's HTTP tests using the accepted contracts or source requirement."}
         if not suite["files"]:
             entry["checks"]["test"] = {"status": "NO_APIS"}
             return None
@@ -204,6 +235,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                      f"Found previous implementation with {len(previous.get('requirements', {}))} requirements")
 
     # Implement each requirement
+    report["dependency_error"] = dependency_error
     repair_counts = {}
     visits = {}
     change_cursor = len(design.get("changes", []))
@@ -215,89 +247,69 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             f'Implementing from primitives'
         )
 
-        # Check if requirement has design
-        req_design = design['requirements'].get(rid)
-        if not req_design or req_design.get('status') != 'COMPLETE':
-            report['requirements'][rid] = {
-                'status': 'SKIPPED',
-                'error': f"No complete design found for {rid}"
-            }
-            report['summary']['failed'] += 1
-            console.show(
-                f'Backend Implementation | {rid} - SKIPPED',
-                f"Design not complete"
-            )
-            continue
-
-        # Get primitives for this requirement
-        try:
-            primitives = get_requirement_primitives(design, rid)
-        except ValueError as error:
-            report['requirements'][rid] = {
-                'status': 'SKIPPED',
-                'error': str(error)
-            }
-            report['summary']['failed'] += 1
-            console.show(
-                f'Backend Implementation | {rid} - SKIPPED',
-                str(error)
-            )
-            continue
-
-        # Create implementation task
-        entry = report['requirements'][rid] = {
-            'status': 'IMPLEMENTING',
-            'primitives_count': len(primitives)
+        req_design = design["requirements"].get(rid, {})
+        fallback = req_design.get("status") not in {"COMPLETE", "PARTIAL"} or (
+            req_design.get("status") == "PARTIAL" and not req_design.get("primitives")
+            and not req_design.get("no_api_reason"))
+        primitives = req_design.get("primitives", []) if not fallback else []
+        entry = report["requirements"][rid] = {
+            "status": "IMPLEMENTING", "primitives_count": len(primitives),
+            **({"design_fallback": {"status": req_design.get("status", "MISSING"),
+                                   "diagnostics": req_design.get("diagnostics", req_design.get("error"))}}
+               if fallback else {}),
         }
 
         try:
+            generate_tests(rid, primitives, entry)
             checked_contracts = deepcopy(api_primitives(primitives))
-            if not generate_tests(rid, primitives, entry):
-                entry["status"] = "TEST_GENERATION_FAILED"
-            else:
-                agent = make_agent(rid, primitives, max_turns=max_turns)
-                suite = {"http_tests": entry["test_generation"]["files"]}
-                result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=max_turns)
-                entry.update(result)
-                if result["status"] == "COMPLETE":
-                    repairs = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
-                    entry["repair_iterations"] = repairs
-                    remaining = {layer: max(0, limit - repairs[layer]) for layer, limit in budgets.items()}
-                    while True:
-                        current = api_primitives(primitives)
-                        if current != checked_contracts:
-                            checked_contracts = deepcopy(current)
-                            if not generate_tests(rid, primitives, entry):
-                                entry["status"] = "TEST_GENERATION_FAILED"
-                                break
-                            suite = {"http_tests": entry["test_generation"]["files"]}
-                        failure = validation_failure(rid, agent, primitives, entry)
-                        if failure is None:
-                            entry["status"] = "COMPLETE"
-                            entry.pop("error", None)
-                            console.show(f"Backend Implementation | {rid} - COMPLETE", "All applicable checks passed")
+            agent = make_agent(rid, primitives, max_turns=max_turns)
+            suite = {"http_tests": entry["test_generation"]["files"]}
+            result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=max_turns)
+            entry.update(result)
+            if result["status"] in {"COMPLETE", "INCOMPLETE", "EXHAUSTED"}:
+                repairs = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
+                entry["repair_iterations"] = repairs
+                remaining = {layer: max(0, limit - repairs[layer]) for layer, limit in budgets.items()}
+                while True:
+                    current = api_primitives(primitives)
+                    if current != checked_contracts:
+                        checked_contracts = deepcopy(current)
+                        if not generate_tests(rid, primitives, entry):
+                            entry["status"] = "TEST_GENERATION_FAILED"
                             break
-                        layer, status, feedback = failure
-                        entry["status"] = status
-                        console.show(f"Backend Implementation | {rid} - {status}",
-                                     f"{remaining[layer]} remaining {layer} repairs")
-                        if remaining[layer] <= 0:
+                        suite = {"http_tests": entry["test_generation"]["files"]}
+                    failure = validation_failure(rid, agent, primitives, entry)
+                    if failure is None:
+                        entry["status"] = "COMPLETE"
+                        entry.pop("error", None)
+                        console.show(f"Backend Implementation | {rid} - COMPLETE", "All applicable checks passed")
+                        break
+                    layer, status, feedback = failure
+                    entry["status"] = status
+                    console.show(f"Backend Implementation | {rid} - {status}",
+                                 f"{remaining[layer]} remaining {layer} repairs")
+                    if remaining[layer] <= 0:
+                        break
+                    remaining[layer] -= 1
+                    entry["repair_iterations"][layer] += 1
+                    if layer == "test_authoring":
+                        if not repair_tests(rid, primitives, entry, feedback):
                             break
-                        remaining[layer] -= 1
-                        entry["repair_iterations"][layer] += 1
-                        if layer == "test_authoring":
-                            if not repair_tests(rid, primitives, entry, feedback):
-                                break
-                            suite = {"http_tests": entry["test_generation"]["files"]}
-                            continue
-                        result = agent.run({**suite, **feedback, "iteration": entry["repair_iterations"][layer]},
-                                           console=console, max_turns=max_turns, resume=True)
-                        entry["changed_files"] = sorted(set(entry.get("changed_files", []))
-                                                        | set(result.get("changed_files", [])))
-                        if result["status"] == "COMPLETE":
-                            entry.update({key: result[key] for key in ("summary", "code_files")})
-                        else:
-                            entry["last_repair"] = result
+                        suite = {"http_tests": entry["test_generation"]["files"]}
+                        if api_primitives(primitives) != checked_contracts:
+                            checked_contracts = deepcopy(api_primitives(primitives))
+                            agent.run({**suite, "recovered_api_contracts": checked_contracts,
+                                       "instruction": "Implement these newly recovered HTTP contracts."},
+                                      console=console, max_turns=max_turns, resume=True)
+                        continue
+                    result = agent.run({**suite, **feedback, "iteration": entry["repair_iterations"][layer]},
+                                       console=console, max_turns=max_turns, resume=True)
+                    entry["changed_files"] = sorted(set(entry.get("changed_files", []))
+                                                    | set(result.get("changed_files", [])))
+                    if result["status"] == "COMPLETE":
+                        entry.update({key: result[key] for key in ("summary", "code_files")})
+                    else:
+                        entry["last_repair"] = result
         except Exception as error:
             entry["status"] = "ERROR"
             entry["error"] = str(error)
@@ -338,7 +350,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         last_rid = next((rid for rid in reversed(order)
                          if report["requirements"].get(rid, {}).get("changed_files")), accepted[-1])
         entry = report["requirements"][last_rid]
-        primitives = get_requirement_primitives(design, last_rid)
+        primitives = design["requirements"].get(last_rid, {}).get("primitives", [])
         repairs = entry.setdefault("repair_iterations", dict.fromkeys(budgets, 0))
         agent = make_agent(last_rid, primitives, max_turns=max_turns, correct_contracts=False)
         for attempt in range(1, budgets["build"] - repairs["build"] + 1):
@@ -357,7 +369,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 # A build-only recovery cannot promote a requirement that failed HTTP validation.
                 for rid in accepted:
                     item = report["requirements"][rid]
-                    primitives = get_requirement_primitives(design, rid)
+                    primitives = design["requirements"].get(rid, {}).get("primitives", [])
                     while True:
                         failure = validation_failure(rid, agent, primitives, item)
                         item["status"] = failure[1] if failure else "COMPLETE"
@@ -415,7 +427,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         )
 
     report['check_cache'] = cached.stats
-    report['usable_artifacts'] = {'backend_build': all_passed and completed > 0}
+    report['usable_artifacts'] = {'backend_build': all_passed}
 
     save_json(arc_dir / 'backend_implementation.json', report)
 

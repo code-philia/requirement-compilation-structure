@@ -10,7 +10,7 @@ from infrastructure.shared.agent.files import source_paths
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.project.authentication import contract
 from infrastructure.shared.tools import create_file_tools_for_agent
-from infrastructure.stages.backend.primitive_links import fields
+from infrastructure.stages.backend.primitive_links import fields, route
 from infrastructure.utils.files import save_bytes, save_json
 
 
@@ -56,8 +56,13 @@ def api_primitives(primitives):
 class BackendTestGenerationAgent(BaseAgent):
     compact_history = True
 
-    def __init__(self, output, schema, requirement_id, checks, *, model):
+    def __init__(self, output, schema, requirement_id, checks, *, model, links=None, recover_design=False):
         super().__init__(model=model)
+        self.links = links
+        self.recover_design = recover_design
+        self.requirement_id = requirement_id
+        self.apis = []
+        self.no_api_reason = None
         self.output = output
         self.schema = schema
         self.checks = checks
@@ -72,23 +77,83 @@ class BackendTestGenerationAgent(BaseAgent):
         self.diagnostics = None
 
     def build_system_prompt(self):
-        return PROMPT
+        return PROMPT + ("""
+The requirement's backend design is unavailable. Establish its HTTP contract from the source
+requirement and scenarios while authoring tests. Inspect existing routes with search_backend_primitives
+and source files to reuse existing IDs, paths and contracts. Pass the complete api_contracts array to
+finish_tests with each API's id, signature (METHOD /path), request and response JSON schemas,
+precondition and postcondition. These contracts will constrain the implementation and its frontend.
+A partial rejected design is diagnostic evidence. Preserve accepted external contracts. Tests must
+exercise these real HTTP boundaries and business assertions using createContractTest.
+For a requirement with no HTTP behavior, submit api_contracts=[], files=[] and a
+source-backed no_api_reason. Do not invent an API solely to make a frontend-only requirement testable.
+""" if self.recover_design else "")
 
     def build_tools(self):
-        files = FileTools(self.output, [self.directory], stage="backend_tests",
+        files = FileTools(self.output, [self.directory, "backend/src"], stage="backend_tests",
                           files={SUPPORT_PATH, "backend/tests/support/helpers.ts"},
                           allow_write=lambda path: (
                               Path(path).parent.as_posix() == self.directory
                               and bool(re.fullmatch(r"[\w.-]+(?<!\.d)\.ts", Path(path).name))), discovery=True)
         self.files = files
         tools = create_file_tools_for_agent(files).get_agent_tools(["read_file", "edit_file", "list_files", "search_files"])
+        if self.links:
+            tools.extend(self.links.tools(self.requirement_id, allow_updates=False))
         tools.append(AgentTool("finish_tests", "Submit all runnable .test.ts files for this requirement.", {
-            "type": "object", "properties": {"files": {"type": "array", "items": {"type": "string"}}},
+            "type": "object", "properties": {
+                "files": {"type": "array", "items": {"type": "string"}},
+                **({"api_contracts": {"type": "array", "items": {"type": "object", "properties": {
+                        "id": {"type": "string"}, "signature": {"type": "string"},
+                        "request": {"type": "object"}, "response": {"type": "object"},
+                        "precondition": {"type": "string"}, "postcondition": {"type": "string"}},
+                        "required": ["id", "signature", "request", "response", "precondition", "postcondition"]},
+                     "description": "Complete HTTP contracts established from the requirement when design is unavailable."},
+                    "no_api_reason": {"type": "string", "description": "Source-backed reason for a frontend-only requirement."}}
+                   if self.recover_design else {}),
+            },
             "required": ["files"], "additionalProperties": False,
         }, self.finish))
         return tools
 
-    def finish(self, files):
+    def finish(self, files, api_contracts=None, no_api_reason=None):
+        if self.recover_design:
+            if api_contracts == [] and files == [] and isinstance(no_api_reason, str) and no_api_reason.strip():
+                self.apis = []
+                self.no_api_reason = no_api_reason
+                self.submission = []
+                return {"status": "READY", "files": [], "no_api_reason": no_api_reason}
+            if not isinstance(api_contracts, list) or not api_contracts:
+                raise ValueError("Supply the complete api_contracts array alongside the runnable tests")
+            apis = []
+            seen = set()
+            routes = set()
+            for item in api_contracts:
+                if not isinstance(item, dict):
+                    raise ValueError("Each API contract must be an object")
+                for key in ("id", "signature", "precondition", "postcondition"):
+                    if not isinstance(item.get(key), str) or not item[key].strip():
+                        raise ValueError(f"API contract needs a nonempty {key}")
+                if not re.fullmatch(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /(?!/)[^\s\\#]*", item["signature"]):
+                    raise ValueError("signature must be METHOD /path")
+                if item["signature"] in routes or item["id"] in seen or not all(isinstance(item.get(key), dict) for key in ("request", "response")):
+                    raise ValueError("Contracts need distinct IDs and request/response JSON schema objects")
+                seen.add(item["id"])
+                routes.add(item["signature"])
+                api = {key: item[key] for key in ("id", "signature", "request", "response", "precondition", "postcondition")}
+                api.update(type="api", data_obligation={"read": [], "write": []}, callees=[])
+                for row in self.links.recall_records() if self.links else []:
+                    existing = row["primitive"]
+                    if row["requirement_id"] == self.requirement_id or existing.get("type") != "api":
+                        continue
+                    if existing["id"] == api["id"] or route(existing) == route(api):
+                        if existing["id"] != api["id"] or route(existing) != route(api) or any(
+                                existing.get(key) != api.get(key) for key in ("request", "response")):
+                            raise ValueError(f"Reuse the accepted contract {row['requirement_id']}/{existing['id']}")
+                        api = dict(existing)
+                apis.append(api)
+            self.apis = apis
+        elif api_contracts is not None:
+            raise ValueError("Accepted API contracts are read-only during test repair")
         if (not isinstance(files, list) or not files or any(not isinstance(path, str) for path in files)
                 or len(files) != len(set(files))):
             raise ValueError("Submit a nonempty list of distinct test paths")
@@ -104,19 +169,23 @@ class BackendTestGenerationAgent(BaseAgent):
 
     def run(self, requirement, primitives, accounts, *, attempts, max_turns, feedback=None):
         apis = api_primitives(primitives)
-        contracts = {}
+        self.apis = apis
+        seen = set()
         for api in apis:
-            signature = api["signature"].split()
+            signature = api.get("signature", "").split()
             if (len(signature) != 2 or not re.fullmatch(r"[A-Z]+", signature[0])
-                    or not re.fullmatch(r"/(?!/)[^\s\\#]*", signature[1]) or api["id"] in contracts):
-                raise ValueError(f'Invalid or duplicate HTTP signature for {api["id"]}: {api["signature"]}')
-            contracts[api["id"]] = {"method": signature[0], "path": signature[1], "response": api["response"]}
+                    or not re.fullmatch(r"/(?!/)[^\s\\#]*", signature[1]) or api["id"] in seen):
+                raise ValueError(f"Invalid or duplicate HTTP signature for {api.get('id')}")
+            seen.add(api["id"])
         if self.messages:
             message = {"latest_host_feedback": feedback or {"type": "api_contract_changed"},
                        "accepted_api_primitives": apis, "instruction": "Edit the tests in this conversation and resubmit."}
             self.messages.append({"role": "user", "content": json.dumps(message, ensure_ascii=False)})
         else:
             entity_names = {symbol.split(".", 1)[0] for p in primitives for symbol in fields(p)}
+            entity_names.update(symbol.split(".", 1)[0]
+                                for mode in ("read", "write")
+                                for symbol in requirement.get("db_obligation", {}).get(mode, []))
             entity_names.update({"user", "user_session", "user_role", "record_access", "unit"})
             authentication = contract(self.output)
             self.start({"requirement": requirement, "accepted_api_primitives": apis, "test_directory": self.directory,
@@ -128,6 +197,7 @@ class BackendTestGenerationAgent(BaseAgent):
                         "authentication": {key: authentication[key] for key in ("enabled", "api", "response")
                                            if key in authentication}})
         self.submission = self.diagnostics = None
+        self.no_api_reason = None
         snapshot = {path: self.files.path(path).read_bytes() for path in source_paths(self.output, self.directory)
                     if self.files.can_write(path)}
         self.files.changed_paths.clear()
@@ -138,13 +208,19 @@ class BackendTestGenerationAgent(BaseAgent):
                 message = self.step()
                 results = self.execute_tools(message, design_completion_tool="finish_tests")
                 submitted += sum(call.function.name == "finish_tests" for call in message.tool_calls or [])
-                if self.submission:
+                if self.submission is not None:
+                    apis = self.apis
+                    contracts = {}
+                    for api in apis:
+                        method, path = api["signature"].split()
+                        contracts[api["id"]] = {"method": method, "path": path, "response": api["response"]}
                     save_json(self.output / self.directory / "contract.json", {
                         "apis": contracts, "files": [Path(path).name for path in self.submission],
                     })
                     accepted = True
                     return {"status": "READY", "attempts": submitted, "files": self.submission,
-                            "cases": [{"id": api["id"], "signature": api["signature"]} for api in apis]}
+                            "cases": [{"id": api["id"], "signature": api["signature"]} for api in apis],
+                            "api_contracts": apis, "no_api_reason": self.no_api_reason}
                 if submitted >= attempts:
                     break
                 if not results:
