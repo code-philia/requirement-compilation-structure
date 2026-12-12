@@ -101,7 +101,10 @@ class TriggerDesigner:
                 self.trigger_framework["steps"].update({sid: [] for sid in self.tree.own_steps[rid]})
                 continue
 
-            candidate, errors = self._design_with_retry(rid, element_ids)
+            try:
+                candidate, errors = self._design_with_retry(rid, element_ids)
+            except Exception as error:
+                candidate, errors = None, [str(error)]
             if errors:
                 failures.append({"type": "trigger_proposal_rejected" if candidate is None else "trigger_proposal_fallback",
                                  "requirement_id": rid,

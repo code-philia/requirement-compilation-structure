@@ -47,7 +47,8 @@ and shared components.
   evidence omitted from the initial brief.
   Keep dependent UI updates and navigation tied to the appropriate outcome of the call.
   If the contract is unavailable or ambiguous, identify the trigger and conflicting API
-  ID from the supplied evidence rather than inventing an endpoint.
+  ID from the supplied evidence. When design is missing, inspect backend/src to discover
+  existing routes and their request/response structures before wiring the UI.
 - Trace the scenario's Given/When/Then through the route and trigger. Implement the
   relevant loading, empty, success and error states. Keep the existing selectors, routes
   and shared navigation relied on by other requirements.
@@ -264,7 +265,7 @@ class FrontendImplementationAgent(BaseAgent):
     def build_tools(self) -> list:
         """Build tools including global analysis tools."""
         def can_write(path):
-            if path.startswith("frontend/tests/"):
+            if path.startswith(("frontend/tests/", "backend/")):
                 return False
             if self.shared_layout and path.startswith(SHELL_COMPONENT.removesuffix(".tsx") + "."):
                 return self.shared_layout["editable"]
@@ -273,7 +274,7 @@ class FrontendImplementationAgent(BaseAgent):
         # File tools
         self.file_tools = FileTools(
             output=self.output_dir,
-            scope=['frontend'],
+            scope=['frontend', 'backend/src'],
             files={"package.json", "package-lock.json"} | {
                    excerpt["path"] for implementation in self.api_implementations.values()
                    for excerpt in implementation["excerpts"]},

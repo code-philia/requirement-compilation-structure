@@ -141,8 +141,12 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     # Load inputs
     try:
         requirements = read_artifact(arc_dir, "requirements.json")
-        ui_primitives = read_artifact(arc_dir, "ui_primitives.json")
-        trigger_primitives = read_artifact(arc_dir, "trigger_primitives.json")
+        ui_primitives = (read_artifact(arc_dir, "ui_primitives.json")
+                         if (arc_dir / "ui_primitives.json").is_file() else
+                         {"pages": {}, "elements": {}, "requirements": {}})
+        trigger_primitives = (read_artifact(arc_dir, "trigger_primitives.json")
+                              if (arc_dir / "trigger_primitives.json").is_file() else
+                              {"triggers": {}, "requirements": {}, "steps": {}})
     except FileNotFoundError as e:
         console.show('Frontend Implementation | ERROR',
                     f'Required input file not found: {e}')
@@ -154,7 +158,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
 
     tree = RequirementTree(requirements)
     design = read_artifact(arc_dir, "frontend_design.json") if (arc_dir / "frontend_design.json").is_file() else {}
-    design_has_warnings = design.get("status") == "READY_WITH_WARNINGS"
+    design_has_warnings = design.get("status") not in {"COMPLETE", "GREEN"}
     design_warnings = {}
     if design_has_warnings:
         for issue in [
@@ -204,22 +208,6 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         'Frontend will be generated but APIs will not be available. '
                         'The application will not work at runtime.')
 
-            # Ask user whether to continue
-            import sys
-            if sys.stdin.isatty():
-                response = input("\nContinue with Frontend implementation despite Backend failure? (y/N): ")
-                if response.lower() not in ['y', 'yes']:
-                    return {
-                        "status": "BLOCKED",
-                        "error": f"Backend implementation failed - user chose to stop",
-                        "backend_status": backend_status,
-                        "backend_completed": f"{backend_completed}/{backend_total}",
-                        "requirements": {}
-                    }
-            else:
-                # Non-interactive mode: log warning and continue
-                console.show('Frontend Implementation | Non-interactive mode',
-                            'Continuing despite Backend failure (non-interactive)')
 
         elif backend_status == "PARTIAL":
             # Backend partially succeeded - warn but continue
@@ -255,16 +243,15 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     report["agent_max_turns"] = max_turns
 
     console.show('Frontend Implementation | Preparing tests', 'Setting up E2E test environment')
+    test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir, tree)
     try:
-        test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir, tree)
         report["test_preparation"] = test_manager.prepare_tests()
     except Exception as error:
-        report.update(status="FAILED", error=f"E2E preparation failed: {error}")
         report["test_preparation"] = {"status": "FAILED", "error": str(error)}
+        test_manager.preparation_error = str(error)
         save_json(arc_dir / 'frontend_implementation.json', report)
-        return report
     console.show('Frontend Implementation | Tests',
-                 f"{report['test_preparation']['test_count']} bound E2E spec files")
+                 f"{report['test_preparation'].get('test_count', 0)} bound E2E spec files")
 
     backend_sources = BackendApiSources(output_dir)
     recheck_after_repair = set()
@@ -317,26 +304,12 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         # Get UI elements for this requirement
         element_ids = ui_primitives.get("requirements", {}).get(rid, [])
         warnings = design_warnings.get(rid, [])
-        if failure := next((warning for warning in warnings if warning.get("type") == "ui_proposal_rejected"), None):
-            paths = test_manager.test_catalog.bindings[rid]
-            entry.update(status="UI_DESIGN_FAILED", error="UI design exhausted its local repair budget",
-                         design_failure=failure)
-            if paths:
-                entry["test_result"] = {"status": "NOT_RUN", "test_paths": paths}
-            report["requirements"][rid] = entry
-            report["summary"]["failed"] += 1
-            console.show(f'Frontend Implementation | {rid} - UI_DESIGN_FAILED', entry["error"])
-            continue
-        if not element_ids and not warnings:
-            paths = test_manager.test_catalog.bindings[rid]
-            entry["status"] = "TESTS_NOT_RUN" if paths else "SKIPPED"
-            entry["error"] = "No UI elements for this requirement"
-            if paths:
-                entry["test_result"] = {"status": "NOT_RUN", "test_paths": paths}
-            report["requirements"][rid] = entry
-            report["summary"]["failed" if paths else "skipped"] += 1
-            console.show(f'Frontend Implementation | {rid} - {entry["status"]}', entry["error"])
-            continue
+        if not element_ids or any(warning.get("type") == "ui_proposal_rejected" for warning in warnings):
+            entry["design_fallback"] = True
+            warnings = [*warnings, {"type": "requirement_driven_implementation",
+                "instruction": "Design is incomplete. Implement this requirement from its source, screenshots, "
+                               "scenarios and read-only acceptance tests. Inspect existing frontend and backend "
+                               "sources, reuse the application layout and routes, and preserve earlier features."}]
 
         # Get triggers for this requirement
         trigger_ids = trigger_primitives.get("requirements", {}).get(rid, [])
@@ -465,7 +438,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                             outcome = test_result["status"]
                             layer, status = "test", _e2e_status(test_result)
                             entry["status"] = status
-                            if outcome != "FAILED":
+                            if outcome in {"PASSED", "NO_TESTS"} or report["test_preparation"]["status"] == "FAILED":
                                 break
                             chain = inspect_chain(output_dir, contracts, test_result, changed_paths)
                             entry["integration_diagnostics"] = report_chain(chain)
@@ -550,7 +523,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             elif result["status"] == "NOT_IMPLEMENTED":
                 entry["note"] = result.get("note", "")
                 entry["error"] = result.get("error", "")
-                paths = test_manager.test_catalog.bindings[rid]
+                paths = test_manager.test_paths(rid)
                 if paths:
                     entry["test_result"] = {"status": "NOT_RUN", "test_paths": paths}
                 report["summary"]["failed" if paths else "skipped"] += 1

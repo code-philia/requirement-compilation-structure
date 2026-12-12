@@ -96,7 +96,11 @@ class UIObligationPropagator:
                 continue
 
             # Analyze with retry
-            obligation_analysis = self._analyze_with_retry(requirement, element_ids, rid)
+            try:
+                obligation_analysis = self._analyze_with_retry(requirement, element_ids, rid)
+            except Exception as error:
+                obligation_analysis = {"element_obligations": {}, "status": "FAILED",
+                                       "diagnostics": [str(error)], "repair_attempts": 0}
 
             # Fill element data fields
             self._apply_analysis(obligation_analysis)

@@ -10,11 +10,21 @@ class FrontendImplementationWithTests:
     def __init__(self, input_dir: Path, output_dir: Path, arc_dir: Path, tree):
         self.output_dir = output_dir
         self.arc_dir = arc_dir
-        self.test_catalog = SourceTests(input_dir, output_dir, tree.leaves)
+        self.preparation_error = None
+        try:
+            self.test_catalog = SourceTests(input_dir, output_dir, tree.leaves)
+        except Exception as error:
+            self.test_catalog = None
+            self.preparation_error = str(error)
         self.test_checks = None
+
+    def test_paths(self, requirement_id):
+        return self.test_catalog.bindings.get(requirement_id, []) if self.test_catalog else []
 
     def prepare_tests(self):
         """Install the frontend workspace once, with test dependencies when needed."""
+        if self.test_catalog is None:
+            raise ValueError(self.preparation_error)
         self.test_catalog.publish(self.arc_dir)
         matched = [paths for paths in self.test_catalog.bindings.values() if paths]
         count = sum(map(len, matched))
@@ -35,13 +45,21 @@ class FrontendImplementationWithTests:
 
     def run_requirement_tests(self, requirement_id: str):
         """Run a requirement's bound specs and distinguish execution from assertion failures."""
-        paths = self.test_catalog.bindings.get(requirement_id, [])
+        paths = self.test_paths(requirement_id)
+        if self.preparation_error:
+            return {"status": "EXECUTION_FAILED", "failed": 0, "total": 0,
+                    "test_paths": paths, "details": [self.preparation_error]}
         if not paths:
             return {"status": "NO_TESTS"}
         if self.test_checks is None:
-            raise RuntimeError("Prepare the E2E environment before running supplied specs")
+            return {"status": "EXECUTION_FAILED", "failed": 0, "total": 0,
+                    "test_paths": paths, "details": ["E2E preparation failed; supplied specs were not executed"]}
 
-        result = self.test_checks.tests(paths)
+        try:
+            result = self.test_checks.tests(paths)
+        except Exception as error:
+            return {"status": "EXECUTION_FAILED", "failed": 0, "total": 0,
+                    "test_paths": paths, "details": [str(error)]}
         cases = self.test_catalog.cases_for(result, paths)
         counts = {key: sum(case["status"] == outcome for case in cases) for key, outcome in
                   (("passed", "expected"), ("failed", "unexpected"), ("skipped", "skipped"), ("flaky", "flaky"))}
@@ -69,13 +87,17 @@ class FrontendImplementationWithTests:
 
     def prompt_specs(self, requirement_id: str) -> list[dict]:
         """Attach the bound specs as read-only acceptance evidence."""
-        paths = self.test_catalog.bindings.get(requirement_id, [])
-        if paths:
+        paths = self.test_paths(requirement_id)
+        if paths and not self.preparation_error:
             self.test_catalog.verify()
         remaining = 16000
         specs = []
         for path in paths:
-            source = (self.output_dir / path).read_text(encoding="utf-8-sig")
+            target = self.output_dir / path
+            if self.preparation_error:
+                from infrastructure.stages.frontend.source_tests import ROOT
+                target = self.test_catalog.source / Path(path).relative_to(ROOT)
+            source = target.read_text(encoding="utf-8-sig")
             if len(source) <= remaining:
                 specs.append({"path": path, "source": source})
                 remaining -= len(source)

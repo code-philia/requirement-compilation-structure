@@ -126,20 +126,24 @@ class Compiler:
             "implement_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/ui_primitives.json", ".arc/trigger_primitives.json"],
         }
         missing = [path for path in required.get(stage, []) if not (self.output_dir / path).is_file()]
-        names = [name for name, _, _ in PIPELINE]
-        index = names.index(stage)
-        previous = self.report['stages'].get(names[index - 1], {}) if index else {}
-        # Outputs of an unfinished upstream pass are stale even when the files exist.
-        # A built backend still lets the frontend progress while some requirements fail.
-        previous_status = previous.get('status')
-        usable = previous.get('usable_artifacts', {})
-        can_continue = previous_status == 'COMPLETED_WITH_FAILURES' and (
-            (stage == 'implement_backend' and usable.get('backend_primitives'))
-            or (stage == 'design_frontend' and usable.get('backend_build'))
-        )
-        if previous_status in {'FAILED', 'COMPLETED_WITH_FAILURES', 'BLOCKED'} and not can_continue:
-            missing.append('prerequisite stage ' + names[index - 1] + ' needs repair')
+        if stage != "project_initialization" and self.report["stages"].get("project_initialization", {}).get("status") == "FAILED":
+            missing.append("Current input requirements could not be initialized")
         return missing
+
+    def _ensure_optional_artifacts(self):
+        """Absent design is explicit incomplete input, allowing requirement-driven work."""
+        if not (self.arc_dir / "requirements.json").is_file():
+            return
+        defaults = {
+            "db_schema.json": {"entities": {}, "requirement_support": {}},
+            "backend_design.json": {"requirements": {}},
+            "ui_primitives.json": {"pages": {}, "elements": {}, "requirements": {}},
+            "trigger_primitives.json": {"triggers": {}, "requirements": {}, "steps": {}},
+        }
+        for filename, value in defaults.items():
+            if not (self.arc_dir / filename).is_file():
+                save_json(self.arc_dir / filename, {**value, "status": "PARTIAL",
+                    "diagnostics": ["Design unavailable; continue from source requirements"]})
 
     def _blocked(self, stage, missing):
         event = begin_stage(stage)
@@ -193,6 +197,7 @@ class Compiler:
         try:
             compiler_config = None
             for name, function, _ in passes:
+                self._ensure_optional_artifacts()
                 missing = self._missing_prerequisites(name)
                 if missing:
                     self._blocked(name, missing)

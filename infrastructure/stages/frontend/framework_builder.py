@@ -148,7 +148,11 @@ class UIFrameworkBuilder:
             # Retrieve relevant UI context
             context = self._retrieve_context(requirement, rid)
 
-            self._analyze_requirement(context, rid)
+            try:
+                self._analyze_requirement(context, rid)
+            except Exception as error:
+                self.framework["proposal_failures"][rid] = {"type": "ui_proposal_rejected",
+                    "requirement_id": rid, "diagnostics": [str(error)]}
 
             # Save intermediate result
             if arc_dir and idx % 10 == 0:
