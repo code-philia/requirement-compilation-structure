@@ -386,14 +386,28 @@ def implement_database(arc_dir, pause=False, max_turns=None):
 
 
 def build_database(input_dir, arc_dir, pause=False):
-    """One public stage: global design, SQL/seed implementation, final acceptance."""
-    build_er_schema(input_dir, arc_dir, pause=pause)
-    implemented = implement_database(arc_dir, pause=pause)
-    schema = read_artifact(arc_dir, 'db_schema.json')
-    report = {**implemented,'mode':'schema_and_insert_ir_then_implementation',
-        'insert_ir':'db_insert_ir.json',
-        'requirements_considered':len(schema['requirement_support']),
-        'requirement_support':'db_requirement_support.json',
-        'verification':{'database':{'status':'GREEN','result':read_artifact(arc_dir,'db_checks.json')['checks']}}}
-    save_json(arc_dir/'database_build.json',report)
+    """Attempt SQL implementation even when some design decisions remain unresolved."""
+    failures = []
+    try:
+        schema = build_er_schema(input_dir, arc_dir, pause=pause)
+        failures.extend(schema.get("design_failures", []))
+    except Exception as error:
+        failures.append({"phase": "design", "error": str(error)})
+    if not (arc_dir / "db_schema.json").is_file():
+        save_json(arc_dir / "db_schema.json", {"entities": {}, "requirement_support": {}, "status": "PARTIAL"})
+    schema = read_artifact(arc_dir, "db_schema.json")
+    if not (arc_dir / "db_insert_ir.json").is_file():
+        InsertIR(arc_dir, schema, read_artifact(arc_dir, "requirements.json")).save()
+    try:
+        implemented = implement_database(arc_dir, pause=pause)
+    except Exception as error:
+        implemented = {"status": "FAILED", "error": str(error)}
+        failures.append({"phase": "implementation", "error": str(error)})
+    report = {**implemented, "status": "PARTIAL" if failures else implemented["status"],
+        "mode": "schema_and_insert_ir_then_implementation", "failures": failures,
+        "insert_ir": "db_insert_ir.json", "requirement_support": "db_requirement_support.json",
+        "requirements_considered": len(schema.get("requirement_support", {}))}
+    if (arc_dir / "db_checks.json").is_file():
+        report["verification"] = {"database": read_artifact(arc_dir, "db_checks.json")}
+    save_json(arc_dir / "database_build.json", report)
     return report

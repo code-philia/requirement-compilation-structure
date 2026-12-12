@@ -276,9 +276,13 @@ def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir):
             persist=lambda: save_json(arc_dir / "db_schema.json", schema)
         )
 
-        agent.run({
-            "task": f"Review module '{module_name}' requirements and refine schema if needed"
-        }, max_turns=load_compiler_config().agent_max_turns)
+        try:
+            agent.run({
+                "task": f"Review module '{module_name}' requirements and refine schema if needed"
+            }, max_turns=load_compiler_config().agent_max_turns)
+        except Exception as error:
+            schema.setdefault("design_failures", []).append({"module": module["id"], "error": str(error)})
+        save_json(arc_dir / "db_schema.json", schema)
 
     schema["er_design"]["phase"] = "refined"
     return schema
@@ -528,6 +532,7 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
     if authentication["enabled"] and "request_session_read" not in schema:
         set_request_session_reads(schema, authentication["request_session_read"])
 
+    batches = [(module, [node]) for module, nodes in batches for node in nodes]
     for idx, (module, atomic_nodes) in enumerate(batches, 1):
         atomic_nodes = [node for node in atomic_nodes if node["id"] not in inserts.document["requirement_reviews"]]
         if not atomic_nodes:
@@ -548,9 +553,14 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
             persist=lambda: None  # No schema changes
         )
 
-        agent.run({
-            "task": f"Record obligations for module '{module_name}'"
-        }, max_turns=load_compiler_config().agent_max_turns)
+        try:
+            agent.run({
+                "task": f"Record obligations for module '{module_name}'"
+            }, max_turns=load_compiler_config().agent_max_turns)
+        except Exception as error:
+            schema.setdefault("design_failures", []).append({
+                "requirement_id": atomic_nodes[0]["id"], "error": str(error)})
+        inserts.save()
 
     return inserts
 
@@ -579,6 +589,7 @@ def sync_requirement_support(schema, inserts):
 
 def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
     """Build the locked schema, map startup evidence, and record requirement obligations."""
+    debug_session = get_debug_session()
     sources = er_sources(input_dir)
     raw = read_artifact(arc_dir, "requirements.json")
     from infrastructure.stages.backend.evidence import compile_evidence, scoped_evidence
@@ -690,7 +701,10 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
                      f"{len(inserts.document['requirement_reviews'])} completed reviews")
 
     console.show("Phase 4: Startup Data Mapping", "Map source data evidence into the locked schema")
-    map_startup_data(schema, inserts)
+    try:
+        map_startup_data(schema, inserts)
+    except Exception as error:
+        schema.setdefault("design_failures", []).append({"phase": "startup_mapping", "error": str(error)})
 
     console.show("Phase 5: Obligation Recording", "Record read/write and required startup resources")
 
@@ -708,12 +722,15 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
         authorization_by_requirement, workflow_by_requirement, authentication
     )
 
-    inserts.validate()
+    try:
+        inserts.validate()
+    except Exception as error:
+        schema.setdefault("design_failures", []).append({"phase": "insert_validation", "error": str(error)})
     inserts.save()
     sync_requirement_support(schema, inserts)
     save_json(arc_dir / "db_requirement_support.json", schema["requirement_support"])
 
-    schema["er_design"]["status"] = "GREEN"
+    schema["er_design"]["status"] = "PARTIAL" if schema.get("design_failures") else "GREEN"
     save_json(schema_path, schema)
     # Use debugging module checkpoint
     if debug_session:
