@@ -44,4 +44,3 @@ model_request_timeout_seconds = 180
 # audit records findings, repair also feeds confirmed violations to implementation,
 # off skips model review. Existing HTTP and E2E checks are independent.
 mode = "repair"
-max_turns = 8

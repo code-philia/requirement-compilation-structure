@@ -16,7 +16,6 @@ class CompilerConfig:
     model_request_timeout_seconds: int = 180
 
     verifier_mode: str = "audit"
-    verifier_max_turns: int = 8
 
     def repair_budgets(self) -> dict[str, int]:
         return {
@@ -53,9 +52,7 @@ def load_compiler_config() -> CompilerConfig:
     if not isinstance(verifier, dict):
         raise ValueError("[verifier] must be a table")
     mode = verifier.get("mode", "audit")
-    turns = verifier.get("max_turns", 8)
+    # Accept legacy max_turns in existing installations. Review is now single-pass.
     if verifier.keys() - {"mode", "max_turns"} or mode not in ("audit", "repair", "off"):
-        raise ValueError("Use [verifier] mode = audit, repair or off and max_turns")
-    if type(turns) is not int or turns < 1:
-        raise ValueError("[verifier] max_turns must be a positive integer")
-    return CompilerConfig(**values, verifier_mode=mode, verifier_max_turns=turns)
+        raise ValueError("Use [verifier] mode = audit, repair or off")
+    return CompilerConfig(**values, verifier_mode=mode)
