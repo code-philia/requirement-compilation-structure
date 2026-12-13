@@ -4,6 +4,7 @@ from copy import deepcopy
 import os
 from pathlib import Path
 
+from infrastructure.shared.project.build_cache import WorkspaceBuildCache
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.backend.context import authorization_context, load_context, requirement_context
@@ -48,12 +49,13 @@ def _test_accounts(output, raw):
 
 def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterations=None, *,
                       batch_size=1, max_test_generation_attempts=None, max_obligation_fix_iterations=None,
-                      max_test_fix_iterations=None, compiler_config: CompilerConfig | None = None):
+                      max_test_fix_iterations=None, compiler_config: CompilerConfig | None = None, builds=None):
     """Generate the HTTP suite before implementation and apply a separate repair budget per gate."""
     settings = compiler_config or load_compiler_config()
     max_turns = settings.agent_max_turns if max_turns is None else max_turns
     max_test_generation_attempts = settings.design_repair_iterations + 1 if max_test_generation_attempts is None else max_test_generation_attempts
     output = arc_dir.parent.resolve()
+    builds = builds or WorkspaceBuildCache(output)
     console = DemoConsole(pause)
 
     # Load context and design
@@ -78,7 +80,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     # Initialize checks
     checks = BackendChecks(output)
     verifier = ReviewGate(output, "backend", settings)
-    cached = BackendCheckCache(output, checks)
+    cached = BackendCheckCache(output, checks, builds=builds)
 
     def check_types():
         return cached.run('typecheck', [])
@@ -159,7 +161,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         return False
 
     def runtime_failure(entry):
-        entry["runtime_validation"] = result = verify_application(output)
+        entry["runtime_validation"] = result = verify_application(output, builds)
         if result["status"] != "PASSED":
             return "build", "RUNTIME_FAILED", {"type": "build_error", "diagnostics": result,
                 "instruction": "Repair build/startup while preserving accepted APIs and read-only tests."}
@@ -347,7 +349,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             console.show(f"Backend Implementation | {rid} - ERROR", str(error))
 
         try:
-            runtime = ApplicationRecovery(output).checkpoint(f"{STAGE}/{rid}")
+            runtime = ApplicationRecovery(output, builds).checkpoint(f"{STAGE}/{rid}")
             entry["runtime"] = runtime
             if runtime.get("restored") or runtime["status"] != "PASSED":
                 entry["status"] = "RUNTIME_FAILED"

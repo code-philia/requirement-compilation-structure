@@ -3,6 +3,7 @@
 from pathlib import Path
 import traceback
 
+from infrastructure.shared.project.build_cache import WorkspaceBuildCache
 from infrastructure.pipeline.project_initialization import project_initialization
 from infrastructure.pipeline.database_build import build_database
 from infrastructure.pipeline.backend_design import design_backend
@@ -202,6 +203,8 @@ class Compiler:
         show_panel("Requirement compiler | Pipeline",
             f"Input: {self.input_dir}\nOutput: {self.output_dir}\nPasses: {len(passes)}\nDetailed model logs: {'enabled' if self.model_log else 'disabled'}")
         run_token, run_id = begin_run(self.output_dir, self.input_dir, selected)
+        builds = WorkspaceBuildCache(self.output_dir)
+        self.report["build_cache"] = builds.stats
         self.report["selection"] = {"stage": stage, "from_stage": from_stage, "restored": restored}
         self.report.update(run_id=run_id, started_at=timestamp())
 
@@ -232,7 +235,7 @@ class Compiler:
                         compiler_config = load_compiler_config()
                     arguments = (self.input_dir, self.arc_dir) if function is implement_frontend else (self.arc_dir,)
                     result = self._run(name, function, *arguments, pause=self.pause,
-                                       compiler_config=compiler_config)
+                                       compiler_config=compiler_config, builds=builds)
                 elif function in (design_backend, design_frontend):
                     result = self._run(name, function, self.arc_dir, pause=self.pause)
                 else:
@@ -240,7 +243,7 @@ class Compiler:
                 if name in {"project_initialization", "build_database", "implement_backend", "implement_frontend"}:
                     try:
                         install_dependencies(self.output_dir)
-                        runtime = ApplicationRecovery(self.output_dir).checkpoint(name)
+                        runtime = ApplicationRecovery(self.output_dir, builds).checkpoint(name)
                     except Exception as error:
                         runtime = {"status": "FAILED", "diagnostics": str(error)}
                     self.report["stages"][name]["runtime"] = runtime

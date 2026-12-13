@@ -9,6 +9,7 @@ import subprocess
 import traceback
 from pathlib import Path
 
+from infrastructure.shared.project.build_cache import WorkspaceBuildCache
 from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
 from infrastructure.stages.obligations import field_evidence
 from infrastructure.shared.agent.repair import repair_once
@@ -52,35 +53,17 @@ def _build_feedback(result):
     }
 
 
-def verify_frontend_build(project_dir: Path, console: DemoConsole) -> dict:
-    """Verify the build from the frontend directory or the workspace root.
-
-    Args:
-        project_dir: Directory containing the build script
-        console: Console for logging
-
-    Returns:
-        Dict with status and optional error message
-    """
+def verify_frontend_build(project_dir: Path, console: DemoConsole, *, builds=None) -> dict:
+    """Check a frontend or the full workspace with the same per-run build records."""
     try:
-        result = subprocess.run(
-            ['npm', 'run', 'build'],
-            cwd=project_dir,
-            capture_output=True,
-            text=True,
-            timeout=180  # 3 minutes timeout
-        )
-
-        if result.returncode == 0:
-            return {"status": "PASSED"}
-        else:
-            error_msg = "\n".join(output.strip()[-2000:]
-                                  for output in (result.stdout, result.stderr) if output.strip())
-            return {
-                "status": "FAILED",
-                "error": "Build compilation failed",
-                "stderr": error_msg
-            }
+        frontend = project_dir.name == "frontend" if builds is None else project_dir != builds.root
+        builds = builds or WorkspaceBuildCache(project_dir.parent if frontend else project_dir)
+        result = builds.build("frontend" if frontend else None)
+        if result["returncode"] == 0:
+            return {"status": "PASSED", "reused": result["reused"]}
+        error_msg = "\n".join(output.strip()[-2000:] for output in
+                              (result["stdout"], result["stderr"]) if output.strip())
+        return {"status": "FAILED", "error": "Build compilation failed", "stderr": error_msg}
 
     except subprocess.TimeoutExpired:
         return {
@@ -102,7 +85,7 @@ def _e2e_status(result):
 def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_turns: int | None = None,
                        max_test_iterations: int | None = None, *, max_build_iterations: int | None = None,
                        max_obligation_iterations: int | None = None, previous_requirements: dict | None = None,
-                       compiler_config: CompilerConfig | None = None):
+                       compiler_config: CompilerConfig | None = None, builds=None):
     """Frontend implementation stage: Generate code from UI and Trigger primitives with testing.
 
     This stage:
@@ -132,6 +115,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     settings = compiler_config or load_compiler_config()
     max_turns = settings.agent_max_turns if max_turns is None else max_turns
     output_dir = arc_dir.parent.resolve()
+    builds = builds or WorkspaceBuildCache(output_dir)
     console = DemoConsole(pause)
 
     console.show('Frontend Implementation | Starting',
@@ -302,7 +286,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 return {"status": "FAILED", "error": "Wire Application through app-layout.generated in the app entry."}
             if require_layout and not shell_path.is_file():
                 return {"status": "FAILED", "error": f"Implement the shared AppShell export in {SHELL_COMPONENT}."}
-        return verify_frontend_build(output_dir / "frontend", console)
+        return verify_frontend_build(output_dir / "frontend", console, builds=builds)
 
     order, visits, invalidated = list(tree.leaves), {}, set()
     repair_counts = {}
@@ -463,7 +447,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         layer, status = "build", "BUILD_FAILED"
                         feedback = _build_feedback(build)
                     else:
-                        runtime = entry["runtime_validation"] = verify_application(output_dir)
+                        runtime = entry["runtime_validation"] = verify_application(output_dir, builds)
                         if runtime["status"] != "PASSED":
                             entry["status"] = "RUNTIME_FAILED"
                             if repairs["build"] >= budgets["build"]:
@@ -603,7 +587,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         str(error)[:100])
         
         try:
-            runtime = ApplicationRecovery(output_dir).checkpoint(f"{STAGE}/{rid}")
+            runtime = ApplicationRecovery(output_dir, builds).checkpoint(f"{STAGE}/{rid}")
             entry["runtime"] = runtime
             if runtime.get("restored") or runtime["status"] != "PASSED":
                 entry["status"] = "RUNTIME_FAILED"
@@ -666,7 +650,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
 
     workspace_build_failed = False
     if design_has_warnings:
-        build = verify_frontend_build(output_dir, console)
+        build = verify_frontend_build(output_dir, console, builds=builds)
         report["verification"] = {"workspace_build": build}
         workspace_build_failed = build["status"] != "PASSED"
         console.show("Frontend Implementation | Workspace build",

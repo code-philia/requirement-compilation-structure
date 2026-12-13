@@ -9,7 +9,8 @@ from infrastructure.shared.agent.files import source_paths
 class BackendCheckCache:
     """In-memory per-run cache; failed checks and prior runs are never reused."""
 
-    def __init__(self, output, checks):
+    def __init__(self, output, checks, *, builds=None):
+        self.builds = builds
         self.output, self.checks = Path(output), checks
         self.results = {}
         self.stats = {'executed': 0, 'reused': 0}
@@ -37,6 +38,10 @@ class BackendCheckCache:
 
     def build(self):
         """Reuse the latest successful build only when its inputs and emitted files match."""
+        if self.builds is not None:
+            result = self.builds.build("backend")
+            self.stats["reused" if result["reused"] else "executed"] += 1
+            return result
         inputs = self.fingerprint(include_handoff=True)
         dist = self.output / "backend/dist"
 

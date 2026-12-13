@@ -10,10 +10,11 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.request import urlopen
 
+from infrastructure.shared.project.build_cache import WorkspaceBuildCache
 from infrastructure.shared.agent.files import EXCLUDED
 from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.utils.files import read_artifact, save_json
-from infrastructure.utils.processes import capture_process, npm_command, start_process, stop_process
+from infrastructure.utils.processes import start_process, stop_process
 
 
 def application_files(output):
@@ -30,10 +31,10 @@ def application_files(output):
     return sorted(paths)
 
 
-def verify_application(output):
+def verify_application(output, builds=None):
     """Build and probe the actual server on a disposable database and ephemeral port."""
     try:
-        build = capture_process([*npm_command(), "run", "build"], cwd=output, timeout=180)
+        build = (builds or WorkspaceBuildCache(output)).build()
         if build["returncode"]:
             return {"status": "FAILED", "phase": "build", "diagnostics": build["output"]}
         with TemporaryDirectory(prefix="runtime-", dir=output / ".arc") as temporary:
@@ -64,7 +65,8 @@ def verify_application(output):
                             with urlopen(base + "/", timeout=3) as response:
                                 if response.status != 200 or "text/html" not in response.headers.get("Content-Type", ""):
                                     raise ValueError("Application homepage is unavailable")
-                            return {"status": "PASSED", "build": "PASSED", "startup": "PASSED"}
+                            return {"status": "PASSED", "build": "PASSED", "startup": "PASSED",
+                                    "build_reused": build["reused"]}
                         time.sleep(0.1)
                     return {"status": "FAILED", "phase": "startup", "diagnostics": log.read_text(errors="replace")[-8000:]}
                 finally:
@@ -74,7 +76,8 @@ def verify_application(output):
 
 
 class ApplicationRecovery:
-    def __init__(self, output):
+    def __init__(self, output, builds=None):
+        self.builds = builds or WorkspaceBuildCache(output)
         self.output = Path(output)
         self.directory = self.output / ".arc/runtime_recovery"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -84,7 +87,7 @@ class ApplicationRecovery:
             previous.rename(self.snapshot)
 
     def checkpoint(self, label, *, restore=True):
-        result = verify_application(self.output)
+        result = verify_application(self.output, self.builds)
         manifest = self.snapshot / "manifest.json"
         if result["status"] == "PASSED":
             with TemporaryDirectory(dir=self.directory) as temporary:
@@ -131,7 +134,7 @@ class ApplicationRecovery:
                 shutil.rmtree(directory)
         try:
             install_dependencies(self.output)
-            verified = verify_application(self.output)
+            verified = verify_application(self.output, self.builds)
         except Exception as error:
             verified = {"status": "FAILED", "diagnostics": str(error)}
         return {**verified, "restored": True, "restored_from": accepted["label"],
