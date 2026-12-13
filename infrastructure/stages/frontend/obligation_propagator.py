@@ -145,6 +145,8 @@ class UIObligationPropagator:
                    "backend_apis": backend_apis, "database_schema": db_schema,
                    "related_consumers": frontend_consumers(self.tree, self.ui_primitives, {}, rid),
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
+        if inherited := self.backend.get("inherited_obligations", {}).get(rid):
+            payload["inherited_obligations"] = inherited
         if rid in self.backend.get("step_obligations", {}):
             payload["step_db_obligations"] = self.backend["step_obligations"][rid]
         feedback = {}

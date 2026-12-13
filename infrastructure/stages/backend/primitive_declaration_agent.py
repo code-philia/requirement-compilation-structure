@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 import re
 from .primitive_links import LINK_INSTRUCTION
-from infrastructure.stages.obligations import BACKEND_RULES
+from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
 from infrastructure.stages.database.obligations.records import check_symbols
@@ -132,24 +132,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
                 **({"obligation": step_obl} if step_id in step_obligations else {}),
             })
 
-        # Build schema inventory
-        schema_inventory = {}
-        for name, entity in self.schema["entities"].items():
-            fields_detail = {}
-            for field_name, field_def in entity["fields"].items():
-                fields_detail[field_name] = {
-                    "type": field_def["type"],
-                    "nullable": field_def["nullable"],
-                    "references": field_def.get("references")
-                }
-            schema_inventory[name] = {
-                "description": entity["description"],
-                "fields": fields_detail
-            }
-
-        # Requirement obligation
         req_obligation = self.requirement.get("db_obligation", {})
-
         prompt = {
             "task": "Declare API and DB Access primitives with signatures and obligations",
             "requirement": {
@@ -163,7 +146,8 @@ class PrimitiveDeclarationAgent(BaseAgent):
                 "write": req_obligation.get("write", [])
             },
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
-            "database_schema": schema_inventory,
+            "inherited_obligations": self.requirement.get("inherited_obligations", {}),
+            "database_schema": schema_inventory(self.schema, self.requirement),
             "instructions": [
                 "1. Analyze each step (Given/When/Then) and its obligations",
                 "2. Declare API primitives with HTTP method + path",

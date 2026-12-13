@@ -15,7 +15,7 @@ reviewed and empty. Missing evidence is unknown. Never invent effects to pass a 
 """
 
 BACKEND_RULES = DATA_RULES + """
-For each direction the union of API effects must cover the requirement, including
+For each direction the union of API effects must cover direct requirement effects, including
 all its steps. Keep additional effects justified by other consumers or implementation
 needs. Each API's effects must equal the union of its DB access callees. A field
 read internally need not be exposed on the wire. Preserve existing consumer contracts.
@@ -27,3 +27,43 @@ A search input may cause only a DB read. Trigger read/write name UI state variab
 not DB fields. Trigger control obligations are the API IDs called by ordered actions.
 Keep input/output paths consistent with the contract. Preserve earlier consumers.
 """
+
+EVIDENCE_RULES = """
+Resolve evidence in this order: explicit source requirements and scenarios, canonical
+schema constraints and source data values, accepted contracts and pre/postconditions,
+inferred obligations, then current implementation. Preserve exact spelling, codes,
+units and enum literals across layers. Flag conflicts explicitly rather than copying
+a lower-priority mistake. A shared guard or provider may fulfill an inherited effect
+once. Preserve the business outcome without duplicating checks at every call site.
+"""
+
+BACKEND_RULES += EVIDENCE_RULES + """
+Declare direct effects on API and DB access primitives. The host tracks
+inherited_obligations separately. Do not redeclare guard-only reads as business
+callees. Keep direct reads even when a guard uses the same field.
+"""
+UI_RULES += EVIDENCE_RULES
+
+
+def field_evidence(schema, *effects):
+    """Only expand columns participating in this task. Keep enum values verbatim."""
+    fields = {field for effect in effects for mode in ("read", "write")
+              for field in (effect or {}).get(mode, [])}
+    result = {}
+    for field in sorted(fields):
+        table, _, name = field.partition(".")
+        column = schema.get("entities", {}).get(table, {}).get("fields", {}).get(name, {})
+        result[field] = {k: column[k] for k in ("type", "nullable", "description", "constraints",
+                                                  "default", "unique", "primary_key", "references", "enum")
+                         if k in column and column[k] is not None}
+    return result
+
+
+def schema_inventory(schema, requirement, primitives=()):
+    """Keep the full name/type inventory for discovery and enrich obligation fields."""
+    relevant = field_evidence(schema, requirement.get("db_obligation", requirement.get("obligation")),
+                              *requirement.get("inherited_obligations", {}).values(),
+                              *(p.get("data_obligation") for p in primitives))
+    return {name: {"description": table.get("description", ""), "fields": {
+        field: relevant.get(f"{name}.{field}", {k: col[k] for k in ("type", "nullable", "references") if k in col})
+        for field, col in table["fields"].items()}} for name, table in schema["entities"].items()}

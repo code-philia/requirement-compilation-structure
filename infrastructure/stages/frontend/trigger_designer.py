@@ -2,7 +2,7 @@
 
 import json
 
-from infrastructure.stages.obligations import UI_RULES
+from infrastructure.stages.obligations import UI_RULES, field_evidence
 from infrastructure.stages.frontend.primitive_links import frontend_consumers
 from infrastructure.stages.frontend.ui_primitives import page_candidates
 from infrastructure.stages.requirements.tree import RequirementTree
@@ -170,8 +170,11 @@ class TriggerDesigner:
                    "required_apis": required_apis, "existing_triggers": existing,
                    "related_consumers": consumers,
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
+        payload["canonical_fields"] = field_evidence(self.schema, *(api.get("data_obligation") for api in backend_apis.values()))
         feedback = {}
         errors = []
+        if inherited := self.backend.get("inherited_obligations", {}).get(rid):
+            payload["inherited_obligations"] = inherited
         if rid in self.backend.get("step_obligations", {}):
             payload["step_db_obligations"] = self.backend["step_obligations"][rid]
             payload["api_writes"] = {aid: api["data_obligation"]["write"] for aid, api in backend_apis.items()

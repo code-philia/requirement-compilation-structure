@@ -56,8 +56,22 @@ def database_design(schema, requirement_ids, step_ids=None):
             continue
         try:
             check_symbols([obligation], schema)
+            direct = entry.get("direct_obligation", obligation)
+            inherited = entry.get("inherited_obligations", {})
+            if not isinstance(inherited, dict):
+                raise ValueError("inherited_obligations must be an object")
+            if "direct_obligation" in entry or "inherited_obligations" in entry:
+                expected = ({"request_session": {"read": schema.get("request_session_read", []), "write": []}}
+                            if entry.get("uses_request_session") else {})
+                if "direct_obligation" not in entry or inherited != expected:
+                    raise ValueError("Inherited effects must match the shared request session policy")
+            check_symbols([direct, *inherited.values()], schema)
+            for mode in ("read", "write"):
+                combined = set(direct[mode]).union(*(effect[mode] for effect in inherited.values()))
+                if combined != set(obligation[mode]):
+                    raise ValueError(f"Direct and shared {mode} effects do not cover the published obligation")
             if "step_obligations" in entry and step_ids is not None:
-                normalize_inference({"requirement": obligation, "steps": entry["step_obligations"]}, step_ids[rid])
+                normalize_inference({"requirement": direct, "steps": entry["step_obligations"]}, step_ids[rid])
         except ValueError as error:
             errors[rid] = f"{rid}: invalid reviewed database obligation: {error}"
         else:
@@ -68,10 +82,12 @@ def database_design(schema, requirement_ids, step_ids=None):
 
 def requirement_context(tree, rid: str) -> dict:
     """Return one requirement with its own structured steps and their concatenated teaching/model context."""
+    review = getattr(tree, "database_designs", {}).get(rid, {})
     steps = getattr(tree, "db_obligations", {}).get("steps", {})
     return {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
         "source_description": tree.raw[rid].get("description", ""),
-        "db_obligation": getattr(tree, "db_obligations", {}).get("requirements", {}).get(rid, {}),
+        "db_obligation": review.get("direct_obligation", getattr(tree, "db_obligations", {}).get("requirements", {}).get(rid, {})),
+        "inherited_obligations": review.get("inherited_obligations", {}),
         "db_assumptions": getattr(tree, "database_designs", {}).get(rid, {}).get("assumptions", []),
         "step_db_obligations": {sid: steps[sid] for sid in tree.own_steps[rid] if sid in steps},
         "validation_data": data_context(getattr(tree,"validation_data",{}),rid),

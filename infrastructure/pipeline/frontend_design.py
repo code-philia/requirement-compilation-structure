@@ -47,6 +47,8 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         # Convert backend_design to the format expected by frontend stages
         backend = {
             "apis": {},
+            "inherited_obligations": {rid: review.get("inherited_obligations", {})
+                                      for rid, review in schema.get("requirement_support", {}).items()},
             "step_obligations": {rid: review["step_obligations"]
                                  for rid, review in schema.get("requirement_support", {}).items()
                                  if "step_obligations" in review},

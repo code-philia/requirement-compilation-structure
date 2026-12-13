@@ -6,7 +6,7 @@ from difflib import get_close_matches
 from pathlib import Path
 import re
 
-from infrastructure.stages.obligations import DATA_RULES
+from infrastructure.stages.obligations import DATA_RULES, EVIDENCE_RULES
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool
 from infrastructure.shared.debugging_integration import get_debug_session
@@ -434,7 +434,7 @@ class ObligationRecordingAgent(DatabaseDesignAgent):
         self.cursor = 0
 
     def build_system_prompt(self):
-        return DATA_RULES + INSERT_RULES + f"""
+        return DATA_RULES + EVIDENCE_RULES + INSERT_RULES + f"""
 OBLIGATION RECORDING - SCHEMA LOCKED
 
 Schema is LOCKED. Record read/write obligations for {len(self.batch_nodes)} requirements.
@@ -444,6 +444,8 @@ no DB access. Assign actual effects of the action and its resulting display, exc
 Given setup. Requirement read/write include the union of steps plus effects required
 by the description outside the scenarios. Explain these in reason. Mark uses_request_session
 explicitly. The compiler adds shared guard reads once at requirement scope.
+Do not copy inherited guard reads into step or handler lists. Preserve independent
+business effects on the same columns, e.g. login, logout or a role lookup.
 For each requirement:
 1. Analyze description and scenarios
 2. Identify table.field symbols READ (existing values needed)
@@ -594,9 +596,13 @@ def sync_requirement_support(schema, inserts):
                                     inserts.step_ids[rid])["steps"]
         session_reads = schema.get("request_session_read", []) if review.get("uses_request_session") else []
         entities = sorted(set(review["entities"]) | {symbol.split(".", 1)[0] for symbol in session_reads})
+        direct = dict(obligation)
         obligation["read"] = sorted(set(obligation["read"]) | set(session_reads))
         support[rid] = {"entities": entities, "reason": review["reason"],
             "startup_rows": review["rows"], "obligation": obligation,
+            "direct_obligation": direct,
+            "inherited_obligations": ({"request_session": {"read": session_reads, "write": []}}
+                                      if review.get("uses_request_session") else {}),
             "step_obligations": steps,
             "assumptions": review.get("assumptions", []),
             "requirement_only": {mode: sorted(set(obligation[mode]).difference(*(s[mode] for s in steps.values())))
@@ -644,7 +650,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
 
     # Check cache
     signature = source_fingerprint({
-        "version": "schema_insert_ir_v14_step_obligations",
+        "version": "schema_insert_ir_v15_shared_obligations",
         "evidence": design_input,
         "requirements": nodes,
         "er": sources,

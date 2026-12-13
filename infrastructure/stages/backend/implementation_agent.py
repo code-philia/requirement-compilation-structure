@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from infrastructure.stages.obligations import BACKEND_RULES
+from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
 from infrastructure.shared.agent.context import implementation_sources
@@ -10,7 +10,6 @@ from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WOR
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.project.authentication import protected_api_contract
-from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
 from infrastructure.shared.tools import (
     create_file_tools_for_agent,
     ToolDefinition,
@@ -88,7 +87,6 @@ class BackendImplementationAgent(BaseAgent):
         self.defer_checks = defer_checks
 
         self.implementation_complete = False
-        self.verification = None
         self.code_files = {}
         self.tool_adapter = None
 
@@ -97,21 +95,6 @@ class BackendImplementationAgent(BaseAgent):
 
     def build_user_prompt(self, task: dict) -> dict:
         """Build implementation task prompt."""
-        # Build schema inventory for reference
-        schema_inventory = {}
-        for name, entity in self.schema["entities"].items():
-            fields_detail = {}
-            for field_name, field_def in entity["fields"].items():
-                fields_detail[field_name] = {
-                    "type": field_def["type"],
-                    "nullable": field_def["nullable"],
-                    "references": field_def.get("references")
-                }
-            schema_inventory[name] = {
-                "description": entity["description"],
-                "fields": fields_detail
-            }
-
         file_scope = self.file_tools.scope_state()
         existing_files = file_scope.pop("existing_files")
         prompt = {
@@ -119,7 +102,7 @@ class BackendImplementationAgent(BaseAgent):
             "requirement_id": self.requirement_id,
             "requirement_source": self.source_context,
             "primitives": self.primitives,
-            "database_schema": schema_inventory,
+            "database_schema": schema_inventory(self.schema, self.source_context, self.primitives),
             "file_scope": file_scope,
             "existing_files": {path: {"writable": self.file_tools.can_write(path)}
                                for path in existing_files},
@@ -180,23 +163,12 @@ class BackendImplementationAgent(BaseAgent):
             # Collect all written code files
             self.code_files = self.collect_code_files()
 
-            verification = None if self.defer_checks else verify_all_obligations(
-                self.code_files, self.primitives, self.schema)
-            if verification is not None and not verification["satisfied"]:
-                raise ValueError(
-                    f"Obligation verification failed:\n"
-                    f"{json.dumps(verification, indent=2)}\n"
-                    f"Fix the implementation to satisfy all obligations."
-                )
-
-            self.verification = verification
             self.submission_summary = summary
             self.implementation_complete = True
             return {
                 "status": "complete",
                 "summary": summary,
                 "primitives_implemented": len(self.primitives),
-                "verification": verification
             }
 
         finish_tool_def = ToolDefinition(
@@ -277,13 +249,12 @@ class BackendImplementationAgent(BaseAgent):
             resume: Append host validation feedback and continue the current conversation
 
         Returns:
-            Implementation result with status and verification
+            Implementation status and changed files for host validation
         """
         if max_turns is None:
             max_turns = self.max_turns
         self.implementation_complete = False
         self.code_files = {}
-        self.verification = None
         self.last_diagnostics = ""
 
         if console:
@@ -310,7 +281,6 @@ class BackendImplementationAgent(BaseAgent):
             "code_files": list(self.code_files.keys()),
             "changed_files": sorted(self.file_tools.changed_paths),
             "summary": self.submission_summary,
-            "verification": self.verification,
         }
 
         if console:

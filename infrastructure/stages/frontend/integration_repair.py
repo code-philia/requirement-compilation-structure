@@ -8,6 +8,7 @@ from infrastructure.stages.backend.implementation_agent import BackendImplementa
 from infrastructure.stages.backend.testing import BackendChecks
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
+from infrastructure.stages.verifier import ReviewGate, review_task
 from infrastructure.utils.files import read_source, read_artifact
 
 
@@ -108,7 +109,7 @@ def confirmed_backend_failure(chain):
     return any(link["issue"] == "backend_http_failure" for link in chain["apis"])
 
 
-def repair_backend(output, arc_dir, rid, contracts, chain, feedback, *, max_turns, console):
+def repair_backend(output, arc_dir, rid, contracts, chain, feedback, *, max_turns, console, settings):
     """Run a bounded backend repair using only app-owned files implicated by the evidence."""
     candidates = [link for link in chain["apis"] if link["issue"] == "backend_http_failure"]
     if not candidates:
@@ -159,6 +160,12 @@ def repair_backend(output, arc_dir, rid, contracts, chain, feedback, *, max_turn
             report["verification"] = {"build_passed": build["returncode"] == 0}
             if build["returncode"] == 0:
                 report["status"] = "BACKEND_REPAIRED"
+                def repaired_api_task():
+                    return {**review_task(tree, schema, rid, apis),
+                            "check_ids": list(dict.fromkeys(api["id"] for api in apis))}
+
+                report["obligation_review"] = ReviewGate(output, "backend", settings).check(
+                    report, repaired_api_task, report["changed_files"], can_repair=False)
             else:
                 report["verification"]["build_error"] = build["output"][-3000:]
     except (ValueError, RuntimeError, OSError) as error:

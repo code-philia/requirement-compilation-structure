@@ -15,6 +15,9 @@ class CompilerConfig:
     model_request_retries: int = 3
     model_request_timeout_seconds: int = 180
 
+    verifier_mode: str = "audit"
+    verifier_max_turns: int = 8
+
     def repair_budgets(self) -> dict[str, int]:
         return {
             "build": self.build_repair_iterations,
@@ -46,4 +49,13 @@ def load_compiler_config() -> CompilerConfig:
             if type(value) is not int or value < minimum:
                 raise ValueError(f"[{section}] {name} must be an integer >= {minimum}")
             values[name] = value
-    return CompilerConfig(**values)
+    verifier = config.get("verifier", {})
+    if not isinstance(verifier, dict):
+        raise ValueError("[verifier] must be a table")
+    mode = verifier.get("mode", "audit")
+    turns = verifier.get("max_turns", 8)
+    if verifier.keys() - {"mode", "max_turns"} or mode not in ("audit", "repair", "off"):
+        raise ValueError("Use [verifier] mode = audit, repair or off and max_turns")
+    if type(turns) is not int or turns < 1:
+        raise ValueError("[verifier] max_turns must be a positive integer")
+    return CompilerConfig(**values, verifier_mode=mode, verifier_max_turns=turns)

@@ -88,7 +88,8 @@ class FrontendImplementationAgent(BaseAgent):
                  pages: dict, output_dir: Path, arc_dir: Path = None,
                  requirement: dict = None, *, max_turns: int | None = None, scenario_steps=None,
                  api_contracts=None, api_implementations=None, design_warnings=None, image_records=None,
-                 acceptance_specs=None, related_consumers=None, design_links=None, shared_layout=None, **options):
+                 acceptance_specs=None, related_consumers=None, design_links=None, shared_layout=None,
+                 canonical_fields=None, inherited_obligations=None, **options):
         """Initialize frontend implementation agent.
 
         Args:
@@ -115,6 +116,8 @@ class FrontendImplementationAgent(BaseAgent):
         self.requirement = requirement or {}
         self.scenario_steps = scenario_steps or []
         self.api_contracts = api_contracts or {}
+        self.canonical_fields = canonical_fields or {}
+        self.inherited_obligations = inherited_obligations or {}
         self.api_implementations = api_implementations or {}
         self.design_warnings = design_warnings or []
         self.acceptance_specs = acceptance_specs or []
@@ -167,6 +170,8 @@ class FrontendImplementationAgent(BaseAgent):
                               ("id", "source", "event", "guard", "read", "action", "write", "control_flow_obligations")
                               if trigger.get(key)}
                              for trigger in self.triggers.values()],
+                "canonical_fields": self.canonical_fields,
+                "inherited_obligations": self.inherited_obligations,
                 "api_contracts": {api_id: self._contract_brief(contracts)
                                   for api_id, contracts in self.api_contracts.items()},
             },

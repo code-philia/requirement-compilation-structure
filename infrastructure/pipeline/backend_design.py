@@ -204,7 +204,8 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
     for rid, entry in report['requirements'].items():
         if entry.get('status') == 'COMPLETE':
             entry['obligation_verification'] = verify_primitive_obligations(
-                tree.db_obligations['requirements'].get(rid, {}), entry['primitives'])
+                tree.database_designs[rid].get("direct_obligation", tree.db_obligations["requirements"][rid]),
+                entry["primitives"])
             if not entry['obligation_verification']['passed']:
                 report.setdefault('propagation_warnings', []).append({"requirement": rid,
                     "error": "Incremental design has unresolved obligation differences",

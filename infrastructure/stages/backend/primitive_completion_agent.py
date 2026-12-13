@@ -5,7 +5,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from .primitive_links import CONTRACT_FIELDS, LINK_INSTRUCTION
-from infrastructure.stages.obligations import BACKEND_RULES
+from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -173,19 +173,6 @@ class PrimitiveCompletionAgent(BaseAgent):
             })
 
         # Build schema inventory
-        schema_inventory = {}
-        for name, entity in self.schema["entities"].items():
-            fields_detail = {}
-            for field_name, field_def in entity["fields"].items():
-                fields_detail[field_name] = {
-                    "type": field_def["type"],
-                    "nullable": field_def["nullable"]
-                }
-            schema_inventory[name] = {
-                "description": entity["description"],
-                "fields": fields_detail
-            }
-
         prompt = {
             "task": "Complete primitives with Request/Response and Pre/Post conditions",
             "requirement": {
@@ -195,7 +182,8 @@ class PrimitiveCompletionAgent(BaseAgent):
                 "steps": steps_detail
             },
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
-            "database_schema": schema_inventory,
+            "inherited_obligations": self.requirement.get("inherited_obligations", {}),
+            "database_schema": schema_inventory(self.schema, self.requirement, self.declared_primitives),
             "declared_primitives": self.declared_primitives,
             "instructions": [
                 "1. For each Declaration Stage primitive, add:",

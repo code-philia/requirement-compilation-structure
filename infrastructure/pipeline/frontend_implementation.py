@@ -10,6 +10,8 @@ import traceback
 from pathlib import Path
 
 from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
+from infrastructure.stages.obligations import field_evidence
+from infrastructure.stages.verifier import ReviewGate, review_task, review_summary, repair_feedback as review_feedback
 from infrastructure.config import CompilerConfig, load_compiler_config
 from infrastructure.stages.frontend.primitive_links import FrontendLinks, frontend_consumers
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
@@ -89,11 +91,6 @@ def verify_frontend_build(project_dir: Path, console: DemoConsole) -> dict:
             "status": "FAILED",
             "error": f"Build error: {type(e).__name__}: {str(e)}"
         }
-
-
-def verify_frontend_obligations() -> dict:
-    # TODO: Check UI data bindings and trigger obligations against the implemented source.
-    return {"status": "TODO", "satisfied": True}
 
 
 def _e2e_status(result):
@@ -236,6 +233,31 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         "requirements": {},
         "summary": {"total": len(tree.leaves), "completed": 0, "failed": 0, "skipped": 0},
     }
+    schema = read_artifact(arc_dir, "db_schema.json") if (arc_dir / "db_schema.json").is_file() else {}
+    verifier = ReviewGate(output_dir, "frontend", settings)
+
+    def frontend_review_task(rid):
+        ids = set(apis_by_requirement.get(rid, ()))
+        for tid in trigger_primitives["requirements"].get(rid, []):
+            trigger = trigger_primitives["triggers"].get(tid, {})
+            ids.update(trigger.get("control_flow_obligations", []))
+            ids.update(a["api"] for a in trigger.get("action", []) if a.get("kind") == "api" and a.get("api"))
+        primitives = []
+        for aid in sorted(ids):
+            for contract in api_contracts.get(aid, []):
+                if contract["primitive"] not in primitives:
+                    primitives.append(contract["primitive"])
+        task = review_task(tree, schema, rid, primitives, ui=ui_primitives, triggers=trigger_primitives)
+        task["design_warnings"] = design_warnings.get(rid, [])
+        return task
+
+    def verify_frontend_obligations(rid, entry, changed, *, can_repair):
+        verdict = verifier.check(entry, lambda: frontend_review_task(rid), changed,
+                                 tree=tree, consumers=report["requirements"],
+                                 can_repair=can_repair)
+        console.show(f"Frontend review | {rid}", f"{verdict['mode']} / {verdict['status']}")
+        return verdict
+
     previous_requirements = previous_requirements or {}
     reused = []
     budgets = settings.repair_budgets()
@@ -387,7 +409,13 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     entry["layout"] = app_shell["root"]
                     publish_shared_layout(output_dir, ui_primitives)
             contracts = {api_id: api_contracts.get(api_id, []) for api_id in sorted(api_ids)}
+            support = schema.get("requirement_support", {}).get(rid, {})
             agent = FrontendImplementationAgent(
+                canonical_fields=field_evidence(
+                    schema, support.get("obligation"),
+                    *(variant["primitive"].get("data_obligation")
+                      for variants in contracts.values() for variant in variants)),
+                inherited_obligations=support.get("inherited_obligations"),
                 requirement_id=rid,
                 ui_elements=ui_elements,
                 triggers=triggers,
@@ -445,10 +473,12 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                             console=console, max_turns=max_turns, resume=True)
                             changed_paths.update(fix.get("changed_paths", []))
                             continue
-                        entry["obligation"] = obligation = verify_frontend_obligations()
-                        if not obligation["satisfied"]:
+                        entry["changed_files"] = sorted(changed_paths)
+                        entry["obligation"] = obligation = verify_frontend_obligations(
+                            rid, entry, changed_paths, can_repair=repairs["obligation"] < budgets["obligation"])
+                        if obligation["repair"]:
                             layer, status = "obligation", "OBLIGATION_FAILED"
-                            feedback = {"type": "obligation_error", "diagnostics": obligation}
+                            feedback = review_feedback(obligation)
                         else:
                             test_result = test_manager.run_requirement_tests(rid)
                             entry["test_result"] = test_result
@@ -484,7 +514,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         backend_blocked = layer == "test" and confirmed_backend_failure(chain)
                         entry["last_repair"] = {"layer": layer, "status": fix["status"],
                                                 "reason": fix.get("error", "No implementation files changed")}
-                        if fix["status"] == "ERROR" or backend_blocked:
+                        if (fix["status"] == "ERROR" and layer != "obligation") or backend_blocked:
                             break
 
                 entry["build_iterations"] = repairs["build"]
@@ -501,7 +531,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     entry["backend_handoff_reason"] = reason
                     recovery = repair_backend(output_dir, arc_dir, rid, contracts, chain,
                                               test_manager.get_test_feedback(test_result),
-                                              max_turns=max_turns, console=console)
+                                              max_turns=max_turns, console=console, settings=settings)
                     recovery["initial_failure"] = {"failed": test_result["failed"],
                                                    "chain": entry["integration_diagnostics"]}
                     entry["backend_repair"] = recovery
@@ -591,6 +621,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 report["requirements"][owner]["status"] = "DESIGN_UPDATE_PENDING"
                 report["requirements"][owner]["error"] = "Design changed after the bounded consumer repair pass"
         entry["implementation_passes"] = visits[rid]
+        report["verifier"] = review_summary(report, settings)
         # Save checkpoint
         save_json(arc_dir / 'frontend_implementation.json', report)
     
@@ -605,12 +636,10 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             entry["build"] = build
             entry.pop("obligation", None)
             if build["status"] == "PASSED":
-                entry["obligation"] = verify_frontend_obligations()
+                entry["obligation"] = verify_frontend_obligations(
+                    rid, entry, entry.get("changed_files", []), can_repair=False)
             if build["status"] == "FAILED":
                 entry["status"] = "BUILD_FAILED"
-                entry.pop("test_result", None)
-            elif not entry["obligation"]["satisfied"]:
-                entry["status"] = "OBLIGATION_FAILED"
                 entry.pop("test_result", None)
             else:
                 try:
@@ -638,6 +667,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     report["summary"]["completed"] = sum(item.get("status") == "COMPLETE" for item in report["requirements"].values())
     report["summary"]["skipped"] = sum(item.get("status") == "SKIPPED" for item in report["requirements"].values())
     report["summary"]["failed"] = report["summary"]["total"] - report["summary"]["completed"] - report["summary"]["skipped"]
+    report["verifier"] = review_summary(report, settings)
     if report["summary"]["failed"] or workspace_build_failed:
         report["status"] = "COMPLETED_WITH_FAILURES"
     else:

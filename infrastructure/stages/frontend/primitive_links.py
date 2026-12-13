@@ -16,12 +16,16 @@ def refresh_ui_flows(ui, backend):
         elements = {eid: ui["elements"][eid] for eid in ui["requirements"].get(owner, []) if eid in ui["elements"]}
         # Implementation-time edits may supply only the API inventory. Retain
         # unbound calls (session guards etc.) when refreshing a binding snapshot.
-        previous_calls = analysis.get("requirement_data_flow", {}).get("api_calls", {})
+        previous = analysis.get("requirement_data_flow", {})
+        previous_calls = previous.get("api_calls", {})
         api_ids = set(backend.get("requirements", {}).get(owner, previous_calls))
         api_ids.update(parse_api_binding(mapping)[0] for element in elements.values()
                        for mapping in element.get("api_mapping", {}).values())
         apis = {aid: backend["apis"][aid] for aid in api_ids if aid in backend["apis"]}
         analysis["requirement_data_flow"] = UIObligationPropagator._summarize_flow(elements.values(), apis)
+        inherited = backend.get("inherited_obligations", {}).get(owner, previous.get("inherited_obligations"))
+        if inherited:
+            analysis["requirement_data_flow"]["inherited_obligations"] = deepcopy(inherited)
         analysis["element_obligations"] = {
             eid: {key: deepcopy(element.get(key, {} if key.endswith("mapping") else []))
                   for key in ("data", "user_read", "user_write", "api_mapping", "db_mapping")}

@@ -11,6 +11,7 @@ from infrastructure.stages.backend.implementation_agent import BackendImplementa
 from infrastructure.stages.backend.testing import BackendChecks, diagnose_test_defects, require_green
 from infrastructure.stages.backend.test_generation_agent import BackendTestGenerationAgent, api_primitives
 from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
+from infrastructure.stages.verifier import ReviewGate, repair_feedback, review_summary
 from infrastructure.stages.backend.check_cache import BackendCheckCache
 from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.agent.feedback import CheckFailure
@@ -75,6 +76,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
 
     # Initialize checks
     checks = BackendChecks(output)
+    verifier = ReviewGate(output, "backend", settings)
     cached = BackendCheckCache(output, checks)
 
     def check_types():
@@ -83,7 +85,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     def source_context(rid, links, sources):
         review = tree.database_designs.get(rid, {})
         context = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
-                **{key: review[key] for key in ("obligation", "step_obligations", "assumptions", "authorization", "workflow", "business_prerequisites")
+                **{key: review[key] for key in ("direct_obligation", "inherited_obligations", "obligation", "step_obligations", "assumptions", "authorization", "workflow", "business_prerequisites")
                    if key in review}}
         related = links.related(rid)
         context["related_design"] = links.context(rid, related=related)
@@ -158,7 +160,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 "instruction": "Repair build/startup while preserving accepted APIs and read-only tests."}
         return None
 
-    def validation_failure(rid, agent, primitives, entry):
+    def validation_failure(rid, primitives, entry, *, allow_repair=True):
         entry["checks"] = {}
         entry.pop("verification", None)
         for name, check in (("typecheck", check_types), ("build", cached.build)):
@@ -167,11 +169,14 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             if result["returncode"]:
                 return "build", "COMPILE_FAILED" if name == "typecheck" else "BUILD_FAILED", {
                     "type": f"{name}_error", "diagnostics": result["output"][-8000:]}
-        verification = verify_all_obligations(agent.collect_code_files(), primitives, schema)
+        verification = verify_all_obligations(
+            verifier, tree, schema, rid, primitives, entry, report,
+            can_repair=allow_repair and entry["repair_iterations"]["obligation"] < budgets["obligation"])
         entry["verification"] = verification
-        entry["checks"]["obligation"] = {"passed": verification["satisfied"]}
-        if not verification["satisfied"]:
-            return "obligation", "OBLIGATION_FAILED", {"type": "obligation_error", "diagnostics": verification}
+        entry["checks"]["obligation"] = {"status": verification["status"], "mode": verification["mode"]}
+        console.show(f"Backend review | {rid}", f"{verification['mode']} / {verification['status']}")
+        if verification["repair"]:
+            return "obligation", "OBLIGATION_FAILED", repair_feedback(verification)
         suite = entry["test_generation"]
         if suite["status"] == "FAILED":
             return "test_authoring", "TEST_GENERATION_FAILED", {
@@ -286,7 +291,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                             entry["status"] = "TEST_GENERATION_FAILED"
                             break
                         suite = {"http_tests": entry["test_generation"]["files"]}
-                    failure = validation_failure(rid, agent, primitives, entry)
+                    failure = validation_failure(rid, primitives, entry)
                     if failure is None:
                         entry["status"] = "COMPLETE"
                         entry.pop("error", None)
@@ -347,6 +352,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         entry["implementation_passes"] = visits[rid]
         if changes:
             save_json(arc_dir / 'backend_design.json', design)
+        report["verifier"] = review_summary(report, settings)
         report['summary']['completed'] = sum(item.get('status') == 'COMPLETE' for item in report['requirements'].values())
         report['summary']['failed'] = sum(item.get('status') != 'COMPLETE' for item in report['requirements'].values())
         # Save checkpoint after each requirement
@@ -388,7 +394,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                     item = report["requirements"][rid]
                     primitives = design["requirements"].get(rid, {}).get("primitives", [])
                     while True:
-                        failure = validation_failure(rid, agent, primitives, item)
+                        failure = validation_failure(rid, primitives, item, allow_repair=False)
                         item["status"] = failure[1] if failure else "COMPLETE"
                         if not failure or failure[0] != "test_authoring":
                             break
@@ -400,6 +406,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                             break
                 break
 
+    report["verifier"] = review_summary(report, settings)
     report['summary']['completed'] = sum(entry.get('status') == 'COMPLETE' for entry in report['requirements'].values())
     report['summary']['failed'] = report['summary']['total'] - report['summary']['completed']
     # Determine final status based on implementation results and verification
