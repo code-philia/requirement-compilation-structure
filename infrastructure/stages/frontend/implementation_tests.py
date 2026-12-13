@@ -43,7 +43,7 @@ class FrontendImplementationWithTests:
             "unmatched_tests": self.test_catalog.unmatched,
         }
 
-    def run_requirement_tests(self, requirement_id: str):
+    def run_requirement_tests(self, requirement_id: str, *, fail_fast=False):
         """Run a requirement's bound specs and distinguish execution from assertion failures."""
         paths = self.test_paths(requirement_id)
         if self.preparation_error:
@@ -55,8 +55,10 @@ class FrontendImplementationWithTests:
             return {"status": "EXECUTION_FAILED", "failed": 0, "total": 0,
                     "test_paths": paths, "details": ["E2E preparation failed; supplied specs were not executed"]}
 
+        # Keep all bound files selected, even when probing an intermediate repair.
+        fail_fast = fail_fast and len(paths) == 1
         try:
-            result = self.test_checks.tests(paths)
+            result = self.test_checks.tests(paths, fail_fast=True) if fail_fast else self.test_checks.tests(paths)
         except Exception as error:
             return {"status": "EXECUTION_FAILED", "failed": 0, "total": 0,
                     "test_paths": paths, "details": [str(error)]}
@@ -66,12 +68,19 @@ class FrontendImplementationWithTests:
         coverage = self.test_catalog.coverage(result, paths)
         missing = coverage["unexecuted_test_files"]
         details = result.get("failures", [])
-        if result.get("errors"):
+        errors = result.get("errors", [])
+        if fail_fast and counts["failed"]:
+            # Only Playwright's expected stop message is harmless. Preserve runner errors.
+            errors = [error for error in errors if "Testing stopped early after 1 maximum allowed failures"
+                      not in str(error)]
+        if errors:
             status = "EXECUTION_FAILED"
-            details = [*result.get("errors", []), *details]
+            details = [*errors, *details]
         elif (counts["failed"] or counts["flaky"]) and not missing:
             status = "FAILED"
-        elif counts["passed"] and not missing and not counts["skipped"] and not result["returncode"] and not result.get("expected_failures"):
+        elif (cases and counts["passed"] == len(cases) and not missing
+              and all(case.get("ran", True) for case in cases)
+              and not result["returncode"] and not result.get("expected_failures")):
             status = "PASSED"
         else:
             status = "EXECUTION_FAILED"
@@ -79,6 +88,7 @@ class FrontendImplementationWithTests:
             details = [*details, "No cases ran in: " + ", ".join(missing)]
         return {
             "status": status, **counts, "total": sum(counts.values()), "details": details,
+            "fail_fast": fail_fast,
             "returncode": result["returncode"], "test_paths": paths,
             "stderr": result.get("stderr", "")[-1000:],
             "failure_network": result.get("failure_network", []),

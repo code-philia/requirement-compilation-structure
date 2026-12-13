@@ -436,11 +436,11 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 repairs = entry["repair_iterations"] = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
                 changed_paths = set(result.get("changed_paths", []))
                 session_exhausted = False
-                backend_blocked = False
                 test_result = chain = None
                 while True:
                     entry.pop("obligation", None)
                     entry.pop("test_result", None)
+                    entry.pop("runtime_validation", None)
                     test_result = None
                     entry["build"] = build = check_build(requires_layout)
                     if build["status"] != "PASSED":
@@ -459,23 +459,28 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                             changed_paths.update(fix.get("changed_paths", []))
                             continue
                         entry["changed_files"] = sorted(changed_paths)
-                        entry["obligation"] = obligation = verify_frontend_obligations(
-                            rid, entry, changed_paths, can_repair=repairs["obligation"] < budgets["obligation"])
-                        if obligation["repair"]:
+                        # The first, last and post-handoff runs always collect all failures.
+                        probing = (0 < repairs["test"] < budgets["test"] and not session_exhausted
+                                   and "backend_repair" not in entry)
+                        test_result = test_manager.run_requirement_tests(rid, fail_fast=probing)
+                        entry["test_result"] = test_result
+                        outcome = test_result["status"]
+                        if "backend_repair" in entry:
+                            entry["backend_repair"]["e2e_status"] = outcome
+                        if outcome in {"PASSED", "NO_TESTS"}:
+                            entry["obligation"] = obligation = verify_frontend_obligations(
+                                rid, entry, changed_paths, can_repair=repairs["obligation"] < budgets["obligation"])
+                            if not obligation["repair"]:
+                                break
                             layer, status = "obligation", "OBLIGATION_FAILED"
                             feedback = review_feedback(obligation)
                         else:
-                            test_result = test_manager.run_requirement_tests(rid)
-                            entry["test_result"] = test_result
-                            outcome = test_result["status"]
                             layer, status = "test", _e2e_status(test_result)
                             entry["status"] = status
-                            if outcome in {"PASSED", "NO_TESTS"} or report["test_preparation"]["status"] == "FAILED":
+                            if report["test_preparation"]["status"] == "FAILED":
                                 break
                             chain = inspect_chain(output_dir, contracts, test_result, changed_paths)
                             entry["integration_diagnostics"] = report_chain(chain)
-                            if session_exhausted and confirmed_backend_failure(chain):
-                                break
                             feedback = {
                                 "type": "test_failure",
                                 "feedback": test_manager.get_test_feedback(test_result),
@@ -485,35 +490,36 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                                "preserve the supplied acceptance tests.",
                             }
                     entry["status"] = status
-                    if repairs[layer] >= budgets[layer]:
-                        break
-                    # A second attempt can use the same evidence without rerunning build or E2E.
-                    for attempt in range(2):
-                        repairs[layer] += 1
-                        feedback["iteration"] = repairs[layer]
-                        console.show(f'Frontend Implementation | {rid} - {status}',
-                                     f'{layer} repair {repairs[layer]}/{budgets[layer]}')
-                        fix, changed = repair_once(agent, feedback, root=output_dir, layer="frontend",
-                                                   design_changes=links.changes, console=console,
-                                                   max_turns=max_turns, retry=bool(attempt))
-                        changed_paths.update(fix.get("changed_paths", []))
-                        if layer == "test":
-                            session_exhausted = fix["status"] == "EXHAUSTED"
-                        if changed or layer == "obligation":
-                            break
-                        backend_blocked = layer == "test" and confirmed_backend_failure(chain)
-                        if backend_blocked or session_exhausted or repairs[layer] >= budgets[layer]:
-                            break
-                    if layer != "obligation" and (not changed or (fix["status"] == "ERROR" and not _has_changes(fix))):
+                    backend_blocked = layer == "test" and session_exhausted and confirmed_backend_failure(chain)
+                    if repairs[layer] < budgets[layer] and not backend_blocked:
+                        # A second attempt can use the same evidence without rerunning build or E2E.
+                        for attempt in range(2):
+                            repairs[layer] += 1
+                            feedback["iteration"] = repairs[layer]
+                            console.show(f'Frontend Implementation | {rid} - {status}',
+                                         f'{layer} repair {repairs[layer]}/{budgets[layer]}')
+                            fix, changed = repair_once(agent, feedback, root=output_dir, layer="frontend",
+                                                       design_changes=links.changes, console=console,
+                                                       max_turns=max_turns, retry=bool(attempt))
+                            changed_paths.update(fix.get("changed_paths", []))
+                            if layer == "test":
+                                session_exhausted = fix["status"] == "EXHAUSTED"
+                            if changed:
+                                break
+                            backend_blocked = layer == "test" and confirmed_backend_failure(chain)
+                            if backend_blocked or session_exhausted or repairs[layer] >= budgets[layer]:
+                                break
+                        if layer == "obligation" or (changed and (fix["status"] != "ERROR" or _has_changes(fix))):
+                            continue
                         entry["last_repair"] = {"layer": layer, "status": fix["status"],
                                                 "reason": fix.get("error", "No net change after repair")}
-                        break
 
-                entry["build_iterations"] = repairs["build"]
-                entry["test_iterations"] = test_iteration = repairs["test"]
-                reached_limit = test_iteration >= budgets["test"] or session_exhausted
-                if (budgets["test"] > 0 and test_result and test_result["status"] == "FAILED"
-                        and (reached_limit or backend_blocked)):
+                    # A successful backend handoff returns to the same checks and repair
+                    # budgets. Never hand off the same requirement twice.
+                    reached_limit = repairs["test"] >= budgets["test"] or session_exhausted
+                    if (layer != "test" or not budgets["test"] or outcome != "FAILED"
+                            or "backend_repair" in entry or not (reached_limit or backend_blocked)):
+                        break
                     if session_exhausted:
                         reason = "MODEL_TURN_LIMIT"
                     elif reached_limit:
@@ -542,13 +548,12 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                                   for contract in api_contracts[api_id]}
                             if shared or signatures & earlier_signatures:
                                 recheck_after_repair.add(earlier)
-                        test_result = test_manager.run_requirement_tests(rid)
-                        entry["test_result"] = test_result
-                        recovery["e2e_status"] = test_result["status"]
-                        if test_result["status"] == "FAILED":
-                            remaining = inspect_chain(output_dir, contracts, test_result, changed_paths)
-                            entry["integration_diagnostics"] = report_chain(remaining)
+                        session_exhausted = False
+                        continue
+                    break
 
+                entry["build_iterations"] = repairs["build"]
+                entry["test_iterations"] = repairs["test"]
                 if test_result is not None:
                     outcome = test_result["status"]
                     if outcome == "NO_TESTS" and "agent_handoff" in entry:
@@ -627,9 +632,6 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             was_complete = entry["status"] == "COMPLETE"
             entry["build"] = build
             entry.pop("obligation", None)
-            if build["status"] == "PASSED":
-                entry["obligation"] = verify_frontend_obligations(
-                    rid, entry, entry.get("changed_files", []), can_repair=False)
             if build["status"] == "FAILED":
                 entry["status"] = "BUILD_FAILED"
                 entry.pop("test_result", None)
@@ -640,6 +642,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     result = {"status": "EXECUTION_FAILED", "details": [str(error)]}
                 entry["test_result"] = result
                 entry["status"] = _e2e_status(result)
+                if entry["status"] == "COMPLETE":
+                    entry["obligation"] = verify_frontend_obligations(
+                        rid, entry, entry.get("changed_files", []), can_repair=False)
             if rid in recheck_after_repair:
                 entry["rechecked_after_backend_repair"] = True
             if rid in recheck_after_layout:

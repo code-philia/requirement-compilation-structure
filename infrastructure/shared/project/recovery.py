@@ -71,8 +71,12 @@ def verify_application(output, builds=None):
                                 "Sec-Fetch-Mode": "navigate",
                             })
                             with urlopen(homepage, timeout=3) as response:
-                                if response.status != 200 or "text/html" not in response.headers.get("Content-Type", ""):
-                                    raise ValueError("Application homepage is unavailable")
+                                media = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                                if response.status != 200 or media != "text/html":
+                                    raise ValueError(
+                                        f"GET / with Accept: text/html returned HTTP {response.status}, "
+                                        f"Content-Type {media or '(missing)'}. Expected HTTP 200 HTML. "
+                                        "Check whether a JSON handler intercepts navigation before the SPA fallback.")
                             return {"status": "PASSED", "build": "PASSED", "startup": "PASSED",
                                     "build_reused": build["reused"]}
                         time.sleep(0.1)

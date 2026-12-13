@@ -25,7 +25,7 @@ class E2EChecks(FrontendChecks):
     def test_filters(self, files):
         return files
 
-    def tests(self, files):
+    def tests(self, files, *, fail_fast=False):
         """Run selected E2E specs and keep startup/runner failures available for repair."""
         if not files:
             raise ValueError("Do not run empty E2E suites")
@@ -38,7 +38,10 @@ class E2EChecks(FrontendChecks):
             env = {**os.environ, "ARC_E2E_TEMP_ROOT": temporary}
             print("Playwright E2E | real backend + isolated database | " + ", ".join(files), flush=True)
             try:
-                result = self.execute([RUNNER, *self.test_filters(files)], env=env)
+                args = [RUNNER, *self.test_filters(files)]
+                if fail_fast:
+                    args.append("--max-failures=1")
+                result = self.execute(args, env=env)
             except (ValueError, RuntimeError, OSError) as error:
                 return {"returncode": 1, "output": str(error), "errors": [str(error)],
                     "passed": 0, "failed": 0, "files": {}}

@@ -5,7 +5,7 @@ from pathlib import Path
 from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
-from infrastructure.shared.agent.context import implementation_sources
+from infrastructure.shared.agent.context import implementation_sources, inline_sources
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
@@ -46,7 +46,8 @@ reads and writes aligned with each primitive's obligations and wire its declared
 - Read the schema and database client as evidence. Put new query helpers in writable API
   or service modules. Leave database-owned SQL, frontend code and workspace build configuration
   to their respective stages.
-- Read the supplied http_tests when present for concrete request fixtures and expectations.
+- Use http_test_sources for request fixtures and expectations. Read any remaining http_tests
+  by path. If a test was revised during repair, read the updated file.
   Test files and compiler-owned test helpers remain read-only across implementation rounds.
   Preserve their files and imports.
 - Submit the current edits with finish_implementation for host validation. In a
@@ -109,13 +110,16 @@ class BackendImplementationAgent(BaseAgent):
             "current_sources": implementation_sources(self.file_tools, (
                 "backend/src/api/register.ts", "backend/src/api/endpoint.ts",
                 "backend/src/api/types.ts", "backend/src/api/protected.ts",
-                "backend/src/app.ts", "backend/src/auth-extensions.ts",
+                "backend/src/app.ts", "backend/src/server.ts", "backend/src/auth-extensions.ts",
                 "backend/src/db/client.ts", "backend/src/auth/authorization-matrix.generated.ts",
             ), task),
         }
 
         if task:
             prompt["implementation_task"] = task
+            if task.get("http_tests"):
+                prompt["http_test_sources"] = inline_sources(
+                    self.file_tools, task["http_tests"], field="http_test_sources", limit=16000)
         if self.source_context.get("authorization_matrix"):
             helper = protected_api_contract(self.output_dir)["enabled"]
             prompt["authorization_integration"] = (
@@ -373,6 +377,11 @@ class BackendImplementationAgent(BaseAgent):
                     else:
                         content = source.read(remaining + 1)
             except (OSError, UnicodeError):
+                continue
+            # Keep precise failure excerpts. An unchanged complete suite is already
+            # available in the initial task, even after history compaction.
+            if not line and len(content) <= remaining and self.file_tools.supplied_contents.get(relative) == content:
+                message += f"\nUnchanged test source already supplied in http_test_sources[{relative}]."
                 continue
             location = f"{relative}:{line}, excerpt" if line else relative
             message += f"\n\nRead-only HTTP test source ({location}):\n{content[:remaining]}"

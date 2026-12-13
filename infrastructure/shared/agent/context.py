@@ -9,6 +9,24 @@ from infrastructure.utils.files import read_artifact, read_source, save_json
 FILE_LINKS = "requirement_files.json"
 
 
+def inline_sources(files, paths, *, field, limit):
+    """Include complete readable files only. Larger files remain available through read_file."""
+    sources = {}
+    for path in dict.fromkeys(paths):
+        if path not in files.available_paths or not files.can_read(path):
+            continue
+        target = files.path(path)
+        if not target.is_file() or target.stat().st_size > 4 * limit:
+            continue
+        content = read_source(target)
+        if len(content) <= limit:
+            sources[path] = content
+            files.supplied_contents[path] = content
+            files.supplied_content_references[path] = f"{field}[{path}]"
+            limit -= len(content)
+    return sources
+
+
 def implementation_sources(files, entry_points, feedback):
     """Pin fresh local code near compiler diagnostics and likely edit points."""
     directory = files.scope[0]

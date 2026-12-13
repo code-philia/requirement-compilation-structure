@@ -19,6 +19,15 @@ def repair_inputs(root, layer, design_changes):
 def repair_once(agent, feedback, *, root, layer, design_changes, console, max_turns, retry=False):
     """Compare actual bytes, including edits that were undone in the same round."""
     before = repair_inputs(root, layer, design_changes)
+    # Detect returns to an earlier failing implementation even after intervening edits.
+    # Keep the repair budget intact and let the agent choose a different correction.
+    key = (feedback.get("type"), before)
+    history = vars(agent).get("_repair_history", [])
+    if key in history and not retry:
+        feedback = {**feedback, "progress": "This source and design state already failed the same kind of "
+                    "check. Compare the intervening changes and resolve both constraints together. "
+                    "Avoid undoing a valid correction."}
+    agent._repair_history = [*history[-5:], key]
     if retry:
         feedback = {**feedback, "progress": "No net change since the same failure. Identify a new "
                     "hypothesis and make a minimal correction. Avoid repeating the previous edit."}

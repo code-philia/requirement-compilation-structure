@@ -36,7 +36,8 @@ and shared components.
   existing Arco usage for additional properties.
 - Use the element tree and each element's data, user_read and user_write to wire the flow.
   Trace user input into the declared state, and map API response fields back to the
-  state that drives the required visible result. Keep data bindings distinct from static props.
+  state that drives the required visible result. When a shared display has multiple API sources,
+  use the binding for the current flow. Keep data bindings distinct from static props.
 - For each trigger, wire its source and event, enforce the guard, read the declared
   state, execute actions in order and write the resulting state. For API actions use
   the supplied backend_implementation beside the API contract brief. Check the real
@@ -165,10 +166,13 @@ class FrontendImplementationAgent(BaseAgent):
         image_records = image_records or []
         self.images = attach_images(read_compressed(arc_dir), image_records) if arc_dir else []
         attached = {image["reference"] for image in self.images}
-        self.image_references = [{key: record[key] for key in ("id", "reference", "name", "page", "description")
-                                  if record.get(key)}
-                                 for record in image_records if isinstance(record, dict)
-                                 and record.get("reference") in attached]
+        self.image_references = []
+        for record in image_records:
+            if isinstance(record, dict) and record.get("reference") in attached:
+                info = {key: record[key] for key in ("id", "reference", "name", "page", "description")
+                        if record.get(key)}
+                if info not in self.image_references:
+                    self.image_references.append(info)
 
     def build_system_prompt(self) -> str:
         return FRONTEND_IMPLEMENTATION_PROMPT
@@ -181,6 +185,7 @@ class FrontendImplementationAgent(BaseAgent):
                 "id": self.requirement_id,
                 "name": self.requirement.get("name", ""),
                 "description": self.requirement.get("description", ""),
+                "ancestor_context": self.requirement.get("ancestor_context", []),
                 "scenario_steps": self.scenario_steps,
                 "visual_references": self.image_references,
             },
@@ -202,11 +207,11 @@ class FrontendImplementationAgent(BaseAgent):
         }
         if self.file_tools:
             prompt["current_sources"] = implementation_sources(self.file_tools, (
-                "frontend/src/App.tsx", "frontend/src/application.tsx",
+                "frontend/src/App.tsx", "frontend/src/main.tsx", "frontend/src/application.tsx",
                 "frontend/src/navigation.ts", "frontend/src/frame-routing.tsx",
                 "frontend/src/auth/SessionProvider.tsx", "frontend/src/auth/client.ts",
                 "frontend/src/api/client.ts", "frontend/src/ui-api.ts",
-            ) + ((SHELL_COMPONENT,) if self.shared_layout and self.shared_layout.get("editable") else ()), task)
+            ) + ((SHELL_COMPONENT,) if self.shared_layout else ()), task)
             prompt["existing_source_paths"] = sorted(path for path in self.file_tools.available_paths
                                                      if path.startswith("frontend/src/"))
             inline_specs = {spec["path"]: spec["source"] for spec in self.acceptance_specs if "source" in spec}

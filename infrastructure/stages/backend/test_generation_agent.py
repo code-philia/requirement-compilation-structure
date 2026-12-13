@@ -7,11 +7,12 @@ import re
 
 from infrastructure.stages.obligations import BACKEND_RULES
 from infrastructure.shared.agent import AgentTool, BaseAgent
+from infrastructure.shared.agent.context import inline_sources
 from infrastructure.shared.agent.files import source_paths
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.project.authentication import contract
 from infrastructure.shared.tools import create_file_tools_for_agent
-from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS, fields, route
+from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS, ROUTE_RULES, check_host_route, fields, route
 from infrastructure.utils.files import save_bytes, save_json
 
 
@@ -49,7 +50,11 @@ authentication.enabled indicates the starter only. Disabled does not rule out ap
 Keep fixtures independent and avoid relying on a separate test's changes. Do not import implementation,
 reset the database, contact external origins, spawn processes, mock responses, or embed credentials.
 
-Submit by calling finish_tests last with all runnable test files for this requirement. The host checks
+Use supplied_sources for the actual test harness and relevant table definitions. Read additional
+files only for missing facts. The host compiles strict TypeScript and runs node:test. Skip broad
+exploration of manifests, boot scripts, seed files and route implementations. Check a specific
+fixture or dependency only when its details matter. Batch independent reads. Batch related edits and
+call finish_tests last in that response with all runnable files for this requirement. The host checks
 TypeScript and runs the submitted suite on the real backend. In a repair turn, edit the diagnosed tests
 and resubmit the complete suite. Preserve the accepted contract and other scenarios.
 """
@@ -62,6 +67,8 @@ SUPPORT_PATH = "backend/tests/support/contract.ts"
 HELPERS_PATH = "backend/tests/support/helpers.ts"
 HELPER_PURPOSES = {
     "loginSession": "POST /api/auth/login, requires cookie and csrfToken",
+    "sessionIdentity": "GET /api/auth/me for the active session",
+    "sessionRequest": "send an authenticated request with session cookies and CSRF",
     "insertGiven": "insert a new fixture",
     "findGiven": "find one unambiguous fixture or undefined",
     "ensureGiven": "reuse or insert by non-null PK/UNIQUE, reject conflicting values",
@@ -77,7 +84,9 @@ def helper_index(output):
     if not path.is_file() or path.is_symlink():
         return {}
     signatures = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    source = path.read_text(encoding="utf-8")
+    # The session helper splits its parameter list across lines.
+    for line in re.sub(r",\n[ \t]+", ", ", source).splitlines():
         match = re.match(r"export (?:async )?function (\w+)", line)
         if match and match[1] in HELPER_PURPOSES and line.endswith(" {"):
             signatures[line.removeprefix("export ").removesuffix(" {")] = HELPER_PURPOSES[match[1]]
@@ -134,7 +143,7 @@ class BackendTestGenerationAgent(BaseAgent):
         self.diagnostics = None
 
     def build_system_prompt(self):
-        return PROMPT + ("""
+        return PROMPT + (ROUTE_RULES + """
 The requirement's backend design is unavailable. Establish its HTTP contract from the source
 requirement and scenarios while authoring tests. Inspect existing routes with search_backend_primitives
 and source files to reuse existing IDs, paths and contracts. Pass the complete api_contracts array to
@@ -145,6 +154,11 @@ exercise these real HTTP boundaries and business assertions using createContract
 For a requirement with no HTTP behavior, submit api_contracts=[], files=[] and a
 source-backed no_api_reason. Do not invent an API solely to make a frontend-only requirement testable.
 """ if self.recover_design else "")
+
+    def build_user_prompt(self, task):
+        tables = [f"backend/src/db/tables/{name}.sql" for name in task["database_entities"]]
+        sources = inline_sources(self.files, [SUPPORT_PATH, *tables], field="supplied_sources", limit=14000)
+        return {**task, "supplied_sources": sources}
 
     def build_tools(self):
         examples = {path for row in self.examples for path in row["files"]}
@@ -193,6 +207,7 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                         raise ValueError(f"API contract needs a nonempty {key}")
                 if not re.fullmatch(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /(?!/)[^\s\\#]*", item["signature"]):
                     raise ValueError("signature must be METHOD /path")
+                check_host_route(item["signature"])
                 if item["signature"] in routes or item["id"] in seen or not all(isinstance(item.get(key), dict) for key in ("request", "response")):
                     raise ValueError("Contracts need distinct IDs and request/response JSON schema objects")
                 seen.add(item["id"])

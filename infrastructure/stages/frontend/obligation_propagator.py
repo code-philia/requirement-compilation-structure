@@ -41,7 +41,10 @@ Report missing sources as unresolved. Do not invent response fields or silently
 substitute constants. Omit a binding only for static decoration or existing data.
 Omit elements whose accepted bindings already support this requirement. For a changed
 element, return its complete binding list including bindings needed by related_consumers.
-Preserve their required fields and semantics when extending a shared element.
+Each var is unique within one element. Keep accepted var-to-API and var-to-DB
+pairs unchanged. If another flow populates the same display from a different API,
+add a separate, distinctly named user_read variable for the new source. Keep both
+bindings and use the source appropriate to each flow. Report unsupported paths as unresolved.
 
 Return a JSON object with only nonempty element records:
 {
@@ -190,7 +193,7 @@ class UIObligationPropagator:
                 errors = [{"type": "invalid_obligation_analysis", "error": str(error)}]
 
             if attempt < max_repairs:
-                feedback = proposal_feedback(attempt + 1, errors, proposed,
+                feedback = proposal_feedback(attempt + 1, errors, proposed, prior=feedback,
                     target={"artifact": "ui_data_bindings", "requirement_id": rid},
                     response_contract="Return element_obligations for the entire current proposal and optional "
                                       "unresolved entries. Each included element needs its complete data array. "
@@ -248,7 +251,8 @@ class UIObligationPropagator:
                     raise ValueError(f"{eid}.data[{index}]: unknown data keys {sorted(unknown)}. {DATA_RULE}")
                 var = item["var"]
                 if var in variables:
-                    raise ValueError(f"{eid}: variable {var} is declared more than once")
+                    raise ValueError(f"{eid}: variable {var} is declared more than once. Keep the accepted "
+                                     "binding and use a distinct var for each additional source.")
                 variables.add(var)
                 default_access = [key for key, names in legacy_access.items() if var in names]
                 if not legacy_access and len(mode) == 1:
@@ -324,7 +328,8 @@ class UIObligationPropagator:
             for key in ("api_mapping", "db_mapping"):
                 for var, path in previous.get(key, {}).items():
                     if obligation[key].get(var) != path:
-                        raise ValueError(f"{eid}: preserve accepted shared binding {var} -> {path}")
+                        raise ValueError(f"{eid}: preserve accepted shared binding {var} -> {path}. "
+                                         "For another source append a binding with a distinct var and its access.")
             obligations[eid] = obligation
         return {"element_obligations": obligations, "unresolved": unresolved}
 

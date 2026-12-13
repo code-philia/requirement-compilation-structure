@@ -55,6 +55,27 @@ def _install_state(output_dir, command):
         return None
 
 
+def _locked_workspace(root):
+    """Prefer npm's local tarballs only for a matching generated workspace lock."""
+    if (root / "npm-shrinkwrap.json").exists() or (root / ".npmrc").exists():
+        return False
+    if any(key.lower() in {"npm_config_prefer_online", "npm_config_prefer_offline", "npm_config_package_lock"}
+           for key in os.environ):
+        return False
+    try:
+        packages = json.loads((root / "package-lock.json").read_bytes())["packages"]
+        for workspace in ("", "backend", "frontend"):
+            manifest = json.loads((root / workspace / "package.json").read_bytes())
+            locked = packages[workspace]
+            if not workspace and manifest.get("workspaces") != ["backend", "frontend"]:
+                return False
+            if any(manifest.get(field) != locked.get(field) for field in (*DEPENDENCY_FIELDS, "workspaces")):
+                return False
+        return True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def install_dependencies(output_dir: Path, *, force=False) -> None:
     """Install from the workspace root, reusing an unchanged successful install in this process."""
     output_dir = Path(output_dir).resolve()
@@ -67,10 +88,13 @@ def install_dependencies(output_dir: Path, *, force=False) -> None:
             print(f"Reusing verified npm install in {output_dir}", flush=True)
             return
     _verified_installs.pop(output_dir, None)
-    print(f"Installing dependencies in {output_dir}: npm install --include=dev --no-audit --no-fund", flush=True)
+    args = ["install", "--include=dev", "--no-audit", "--no-fund"]
+    if not force and _locked_workspace(output_dir):
+        args.append("--prefer-offline")
+    print(f"Installing dependencies in {output_dir}: npm {' '.join(args)}", flush=True)
     tail = deque(maxlen=15)
     with start_process(
-        [*command, "install", "--include=dev", "--no-audit", "--no-fund"],
+        [*command, *args],
         cwd=output_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", bufsize=1,
     ) as process:

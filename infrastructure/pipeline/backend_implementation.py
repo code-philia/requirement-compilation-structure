@@ -173,12 +173,18 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     def validation_failure(rid, primitives, entry, *, allow_repair=True):
         entry["checks"] = {}
         entry.pop("verification", None)
+        entry.pop("runtime_validation", None)
         for name, check in (("typecheck", check_types), ("build", cached.build)):
             result = check()
             entry["checks"][name] = {"passed": result["returncode"] == 0, "output": result["output"][-8000:]}
             if result["returncode"]:
                 return "build", "COMPILE_FAILED" if name == "typecheck" else "BUILD_FAILED", {
                     "type": f"{name}_error", "diagnostics": result["output"][-8000:]}
+        if failure := runtime_failure(entry):
+            return failure
+        if failure := http_failure(rid, primitives, entry):
+            return failure
+        # Only spend a model call on a candidate that can run and pass its HTTP suite.
         verification = verify_all_obligations(
             verifier, tree, schema, rid, primitives, entry, report,
             can_repair=allow_repair and entry["repair_iterations"]["obligation"] < budgets["obligation"])
@@ -187,6 +193,9 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         console.show(f"Backend review | {rid}", f"{verification['mode']} / {verification['status']}")
         if verification["repair"]:
             return "obligation", "OBLIGATION_FAILED", repair_feedback(verification)
+        return None
+
+    def http_failure(rid, primitives, entry):
         suite = entry["test_generation"]
         if suite["status"] == "FAILED":
             return "test_authoring", "TEST_GENERATION_FAILED", {
@@ -194,7 +203,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 "instruction": "Complete the requirement's HTTP tests using the accepted contracts or source requirement."}
         if not suite["files"]:
             entry["checks"]["test"] = {"status": "NO_APIS"}
-            return runtime_failure(entry)
+            return None
         result = checks.tests(suite["files"], accounts=accounts)
         entry["checks"]["test"] = result
         expected = {case["id"] for case in suite["cases"]}
@@ -224,7 +233,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 "instruction": "Exercise each missing API with a successful real contract request and business assertions.",
             }
         result["status"] = "PASSED"
-        return runtime_failure(entry)
+        return None
 
     def make_agent(rid, primitives, *, max_turns, correct_contracts=True):
         sources = BackendApiSources(output)
@@ -332,6 +341,9 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                         "iteration": entry["repair_iterations"][layer]}, root=output, layer="backend",
                         design_changes=design.setdefault("changes", []), console=console, max_turns=max_turns,
                         retry=pending is not None)
+                    if not changed and layer == "obligation" and not pending and remaining[layer]:
+                        pending = failure
+                        continue
                     if not changed and layer != "obligation":
                         if pending or not remaining[layer]:
                             entry["last_repair"] = {"layer": layer, "reason": "No net change after repair",

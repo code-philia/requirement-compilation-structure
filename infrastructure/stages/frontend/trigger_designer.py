@@ -48,7 +48,8 @@ Include every scenario step ID in step_triggers. Use [] for a step without a tri
 such as a pure observation. For a requirement with no steps, return an empty step_triggers
 object. A guard is the enabling condition before the
 action runs. Read variables come from the supplied bindings in the relevant UI context.
-Write variables are the state actually changed by the action.
+Write variables are the state actually changed by the action. If one display has several
+API bindings, select the variable mapped to the API used in this flow.
 
 Describe the data sources for API inputs and how the UI handles success and failure.
 """ + ACTION_RULE + """ Order validation before mutations.
@@ -220,7 +221,7 @@ class TriggerDesigner:
                     fallback = usable
                     fallback_errors = errors
             if attempt < max_repairs:
-                feedback = proposal_feedback(attempt + 1, errors, response,
+                feedback = proposal_feedback(attempt + 1, errors, response, prior=feedback,
                     target={"artifact": "ui_triggers", "requirement_id": rid},
                     response_contract="Return step_triggers for every step of this requirement and all required "
                                       "trigger definitions or their accepted reuse IDs. For an updated trigger, "

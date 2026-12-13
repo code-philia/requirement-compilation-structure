@@ -10,7 +10,12 @@ from infrastructure.shared.models.streaming import IncompleteModelStreamError
 MAX_DESIGN_REPAIRS = load_compiler_config().design_repair_iterations
 
 
-def proposal_feedback(round_number, errors, previous, *, target, response_contract):
+def _diagnostic(errors):
+    """One small reminder per rejected submission, without nesting old proposals."""
+    return json.dumps(errors, sort_keys=True, ensure_ascii=False, default=str)[:600]
+
+
+def proposal_feedback(round_number, errors, previous, *, target, response_contract, prior=None):
     """Describe the JSON resubmission without changing the stage's proposal schema."""
     repair = {
         "round": round_number,
@@ -22,6 +27,14 @@ def proposal_feedback(round_number, errors, previous, *, target, response_contra
                        "Use the rejected proposal only as evidence. The host validates this response on its own "
                        "against the accepted design. Submit the complete proposal without a repair wrapper or patch.",
     }
+    last = (prior or {}).get("repair")
+    if last:
+        history = list(dict.fromkeys([*last.get("previous_errors", []), _diagnostic(last["errors"])]))
+        current = _diagnostic(errors)
+        repair["previous_errors"] = [item for item in history if item != current][-3:]
+        if current in history:
+            repair["instruction"] += (" This diagnostic recurred. Resolve these constraints together. "
+                                      "Do not revert to an earlier rejected proposal.")
     if previous is not None:
         repair["rejected_proposal"] = previous
     return {"repair": repair}

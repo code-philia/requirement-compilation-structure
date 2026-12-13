@@ -35,6 +35,22 @@ Search hits are candidates. Preserve failure and cancellation behavior.
 """
 
 
+ROUTE_RULES = """
+Browser navigation and JSON requests use distinct routes in this SPA. Keep GET /
+for the HTML document and GET /api/health for the host. Use /api/... for new
+JSON endpoints, including any session or home data needed when the browser opens /.
+A page URL in a scenario is not a request for a JSON API at the same path.
+"""
+
+
+def check_host_route(signature):
+    """Reject collisions with endpoints owned by the application scaffold."""
+    method, path = signature.strip().split(maxsplit=1)
+    path = path.partition("?")[0].rstrip("/").lower() or "/"
+    if method in {"GET", "HEAD"} and path in {"/", "/api/health"}:
+        raise ValueError(f"{signature} conflicts with the host route. {ROUTE_RULES.strip()}")
+
+
 def effects(primitive):
     obligation = primitive.get("data_obligation", primitive.get("obligation", primitive))
     return set(obligation.get("read", [])), set(obligation.get("write", []))

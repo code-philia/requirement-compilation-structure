@@ -3,7 +3,7 @@
 import json
 from copy import deepcopy
 import re
-from .primitive_links import LINK_INSTRUCTION
+from .primitive_links import LINK_INSTRUCTION, ROUTE_RULES, check_host_route
 from .design_evidence import visual_tools
 from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
@@ -97,8 +97,10 @@ class PrimitiveDeclarationAgent(BaseAgent):
             raise ValueError("A primitive ID must be a nonempty string")
         if not isinstance(signature, str) or not signature.strip():
             raise ValueError(f"{identity}: supply a nonempty signature")
-        if primitive["type"] == "api" and not re.fullmatch(r"[A-Z]+\s+/(?!/)[^\s\\#]*", signature.strip()):
-            raise ValueError(f"{identity}: API signature must contain an HTTP method and full path")
+        if primitive["type"] == "api":
+            if not re.fullmatch(r"[A-Z]+\s+/(?!/)[^\s\\#]*", signature.strip()):
+                raise ValueError(f"{identity}: API signature must contain an HTTP method and full path")
+            check_host_route(signature)
         refs = primitive["callees"] if primitive["type"] == "api" else primitive["callers"]
         if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
             raise ValueError(f"{identity}: caller/callee references must be an array of primitive IDs")
@@ -111,7 +113,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
         return {"status": "declared", "primitive_id": primitive["id"]}
 
     def build_system_prompt(self) -> str:
-        return BACKEND_RULES + PRIMITIVE_DECLARATION_PROMPT + LINK_INSTRUCTION
+        return BACKEND_RULES + PRIMITIVE_DECLARATION_PROMPT + ROUTE_RULES + LINK_INSTRUCTION
 
     def build_user_prompt(self, task: dict) -> str:
         """Build Declaration Stage task prompt."""

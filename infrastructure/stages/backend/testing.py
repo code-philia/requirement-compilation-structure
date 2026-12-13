@@ -60,8 +60,11 @@ class BackendChecks:
 
     def typecheck(self, files: list[str] | None = None, *, include_source=True) -> dict:
         """Compile selected backend tests with TypeScript, using and cleaning a temporary test configuration."""
+        scope = "all" if files is None else ("source" if include_source else "contracts")
+        command = ["node_modules/typescript/bin/tsc", "--noEmit", "--noCheck", "false", "--strict", "true",
+                   "--incremental", "--tsBuildInfoFile", f"node_modules/.cache/arc/backend-{scope}.tsbuildinfo"]
         if files is None:
-            return self.execute(["node_modules/typescript/bin/tsc", "--noEmit", "--noCheck", "false", "--strict", "true", "-p", "backend/tsconfig.test.json"])
+            return self.execute([*command, "-p", "backend/tsconfig.test.json"])
         # Compile the complete real-server source tree and only the selected suites.
         includes = ["src/**/*.ts"] if include_source else []
         for relative in dict.fromkeys(files):
@@ -73,7 +76,7 @@ class BackendChecks:
             temporary = Path(config.name)
             json.dump({"extends": "./tsconfig.test.json", "compilerOptions": {"forceConsistentCasingInFileNames": True}, "files": [], "include": includes}, config)
         try:
-            return self.execute(["node_modules/typescript/bin/tsc", "--noEmit", "--noCheck", "false", "--strict", "true", "-p", str(temporary)])
+            return self.execute([*command, "-p", str(temporary)])
         finally:
             temporary.unlink(missing_ok=True)
 

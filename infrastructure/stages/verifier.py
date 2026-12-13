@@ -140,6 +140,8 @@ def review_task(tree, schema, rid, primitives, *, ui=None, triggers=None):
             "database": {k: support[k] for k in ("direct_obligation", "inherited_obligations", "step_obligations",
                          "authorization", "workflow", "business_prerequisites", "assumptions", "reason") if k in support},
             "canonical_fields": field_evidence(schema, *effects), "primitives": primitives}
+    if hasattr(tree, "ancestor_context") and (ancestors := tree.ancestor_context(rid)):
+        task["ancestor_context"] = ancestors
     if policy := authorization_context(tree, rid):
         task["authorization_matrix"] = policy
     if "direct_obligation" not in support:
@@ -166,6 +168,7 @@ class ReviewGate:
         self.root, self.layer, self.settings = Path(output), layer, settings
         self.model = model
         self.cache = {}
+        self.confirmed = {}
         self.subjects = {}
 
     def check(self, entry, task, changed, *, tree=None, consumers=None, can_repair=True):
@@ -192,18 +195,24 @@ class ReviewGate:
             task = {**task, "accepted_consumers": related}
             task["changed_paths"] = sorted(set(changed).intersection(files))
             digest = sha256(json.dumps([task, files], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            previous = history[-1] if history else {}
             cached = self.cache.get(rid)
-            if cached and cached["digest"] == digest:
+            if not cached or cached["digest"] != digest:
+                # A rollback can bring back a fully reviewed candidate. Only reuse an
+                # exact match within this gate, including all consumers and check IDs.
+                cached = None if previous.get("findings") else self.confirmed.get(digest)
+            if cached:
                 result = cached
             else:
-                previous = history[-1] if history else {}
                 context = {**task, "previous_findings": previous.get("findings", [])}
                 if files:
                     result = ImplementationVerifier(self.layer, files, model=self.model).review(context)
                 else:
                     result = {"status": "UNKNOWN", "reason": "empty_source_scope", "findings": []}
                 result = {**result, "digest": digest}
-                self.cache[rid] = result
+                if result["status"] == "SATISFIED":
+                    self.confirmed[digest] = result
+            self.cache[rid] = result
         except Exception as error:
             # Review outages must not suppress the independent execution tests.
             result = {"status": "UNKNOWN", "reason": type(error).__name__, "findings": []}

@@ -289,7 +289,7 @@ class UIFrameworkBuilder:
                                   f"Repair rounds used: {attempt}/{MAX_DESIGN_REPAIRS}\n"
                                   + json.dumps(errors, ensure_ascii=False))
             if attempt < MAX_DESIGN_REPAIRS:
-                feedback = proposal_feedback(attempt + 1, errors, response,
+                feedback = proposal_feedback(attempt + 1, errors, response, prior=feedback,
                     target={"artifact": "ui_framework_proposal", "requirement_id": rid},
                     response_contract="Return the complete local proposal for this requirement, with all required "
                                       "new_pages, new_elements and reuse associations. update_elements applies "

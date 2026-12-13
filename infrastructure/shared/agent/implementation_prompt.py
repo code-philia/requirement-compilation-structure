@@ -31,7 +31,7 @@ Working with files
 - An edit rejection applies to that call. Keep successful edits, correct only the rejected
   path or span, and avoid repeating the same read or write without new evidence. If a repair
   requires a change outside this stage's scope, identify the exact contract or file that blocks it.
-- Use the actual diagnostic to choose the next repair. Put finish_implementation last after
-  the intended edits are ready.
-  A prose status update does not submit an implementation.
+- Use the actual diagnostic to choose the next repair. When the edits are ready, include
+  finish_implementation as the last call in that same response. Skip progress narration.
+  Keep the summary to one sentence plus any unresolved conflicts and supporting evidence.
 """

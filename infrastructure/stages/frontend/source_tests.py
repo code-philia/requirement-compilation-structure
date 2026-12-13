@@ -187,13 +187,13 @@ class SourceE2EChecks(E2EChecks):
         # on external test helpers; only production frontend sources are compiled here.
         return super().typecheck([], full_source=full_source, test_roots=test_roots, source_files=source_files)
 
-    def tests(self, files):
+    def tests(self, files, *, fail_fast=False):
         self.catalog.verify()
         selected = set(files)
         included = [set(project["files"]) for project in self.catalog.projects.values() if selected.intersection(project["files"])]
         if not selected or set().union(*included) != selected:
             raise ValueError('Select all bound source specs for each requested requirement')
-        return super().tests(files)
+        return super().tests(files, fail_fast=fail_fast)
 
     def test_filters(self, files):
         """Select only the projects bound to the requested requirement specs."""
