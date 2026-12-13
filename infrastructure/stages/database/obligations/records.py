@@ -2,12 +2,13 @@
 
 
 def normalize_record(record):
-    if not isinstance(record, dict):
+    if not isinstance(record, dict) or not {'read', 'write'} <= record.keys():
         raise ValueError('An obligation record must explicitly contain read and write arrays')
     result = {}
     for mode in ('read', 'write'):
         values = record[mode]
-        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        if not isinstance(values, list) or any(not isinstance(v, str) or v != v.strip() or
+                                               v.count('.') != 1 or not all(v.split('.')) for v in values):
             raise ValueError(f'{mode} must be an array of qualified DB field strings')
         result[mode] = sorted(set(values))
     if 'observation_read' in record:
@@ -19,6 +20,14 @@ def normalize_record(record):
 
 
 def normalize_inference(result, step_ids):
+    steps = result.get("steps")
+    if not isinstance(steps, dict) or set(steps) != set(step_ids):
+        actual = set(steps) if isinstance(steps, dict) else set()
+        raise ValueError(f"step_obligations must map exact step IDs to read/write arrays. "
+                         f"Missing {sorted(set(step_ids)-actual)}, unknown {sorted(actual-set(step_ids))}")
+    for sid, record in steps.items():
+        if not isinstance(record, dict) or set(record) - {"read", "write", "observation_read"}:
+            raise ValueError(f"{sid}: expected read and write arrays")
     inferred = {'requirement': normalize_record(result['requirement']),
         'steps': {sid: normalize_record(result['steps'][sid]) for sid in step_ids}}
     for sid, step in inferred['steps'].items():

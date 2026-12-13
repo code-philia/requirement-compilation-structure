@@ -3,6 +3,7 @@
 from copy import deepcopy
 import re
 
+from infrastructure.stages.obligations import DATA_RULES
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.agent.design_repairs import run_design_tools
 
@@ -76,21 +77,9 @@ an administrator declared by source data/catalog. Do not put plaintext passwords
 schema defaults. Later seed implementation must be able to preserve all supplied facts.
 """
 
-OBLIGATION_RULES = """For requirement r, O(r)=(R(r),W(r)):
-R contains existing persistent values required by specified behavior, including displayed
-values, lookup/filter/join keys, existence checks, authentication and authorization data.
-W contains fields whose persisted values or record existence are created, changed or
-removed, including generated keys. Both sets cover possible specified branches, not
-mandatory SQL accesses on every invocation or an exhaustive access whitelist.
-Infer each step from its current When and Then. Given is pre-existing context, NOT writes
-performed by the current behavior. A returned newly generated ID is a write, not a read
-of a pre-existing value. Rejection/cancel/unchanged state has no writes unless specified.
-Hard deletion writes all removed fields including PK; soft deletion writes changed flags.
-Reload/opening reads persisted values even after an earlier create returned them.
-Local-only UI behavior can have empty sets. Do not inherit another requirement's effects
-merely through parent context, dependencies or reference links. For a parent requirement,
-analyze its own explicit behavior; child summaries do not require copying all child effects.
-Requirement sets cover all its own step sets and additional behavior in its description.
+OBLIGATION_RULES = DATA_RULES + """
+Infer each step from When and Then. Given describes existing context. Requirement
+sets cover all their step effects and additional behavior in the description.
 For a materialized aggregate initially absent, creation keys/required fields are possible
 writes; do not assume scenario fixtures or future data are system startup seeds.
 Acceptance-only DB inspections can go into observation_read, not business read.

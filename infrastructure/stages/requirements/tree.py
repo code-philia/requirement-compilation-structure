@@ -33,6 +33,8 @@ class RequirementTree:
         def visit(node):
             """Index one requirement and its own steps, recurse into children, then append its postorder ID."""
             rid = identifier(node, "requirement")
+            if rid in self.raw:
+                raise ValueError(f"Duplicate requirement ID {rid}")
             self.raw[rid] = node
             description = node.get("description", "")
             if isinstance(description, dict):
@@ -43,6 +45,8 @@ class RequirementTree:
                 sid = identifier(scenario, "scenario")
                 for step in items(scenario, "steps"):
                     step_id = identifier(step, "step")
+                    if step_id in self.steps:
+                        raise ValueError(f"Duplicate step ID {step_id} in {rid}")
                     record = {"id": step_id, "scenario": {"id": sid, "name": scenario.get("name", "")}}
                     for key in ("Given", "When", "Then"):
                         record[key] = step.get(key, step.get(key.lower(), ""))

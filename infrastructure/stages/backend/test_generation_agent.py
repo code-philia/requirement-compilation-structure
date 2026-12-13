@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 
+from infrastructure.stages.obligations import BACKEND_RULES
 from infrastructure.shared.agent import AgentTool, BaseAgent
 from infrastructure.shared.agent.files import source_paths
 from infrastructure.shared.agent.tools import FileTools
@@ -14,7 +15,7 @@ from infrastructure.stages.backend.primitive_links import fields, route
 from infrastructure.utils.files import save_bytes, save_json
 
 
-PROMPT = """
+PROMPT = BACKEND_RULES + """
 Author complete TypeScript node:test files in test_directory. Choose the filenames, test count,
 scenario grouping, fixtures and assertions. Cover each accepted API primitive with at least one
 successful real HTTP call. Use the requirement's Given/When/Then, pre/postconditions, input/output
@@ -140,7 +141,7 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                 seen.add(item["id"])
                 routes.add(item["signature"])
                 api = {key: item[key] for key in ("id", "signature", "request", "response", "precondition", "postcondition")}
-                api.update(type="api", data_obligation={"read": [], "write": []}, callees=[])
+                api.update(type="api", obligation_status="UNKNOWN")
                 for row in self.links.recall_records() if self.links else []:
                     existing = row["primitive"]
                     if row["requirement_id"] == self.requirement_id or existing.get("type") != "api":

@@ -14,7 +14,10 @@ def refresh_ui_flows(ui, backend):
 
     for owner, analysis in ui.get("obligations", {}).items():
         elements = {eid: ui["elements"][eid] for eid in ui["requirements"].get(owner, []) if eid in ui["elements"]}
-        api_ids = set(backend.get("requirements", {}).get(owner, []))
+        # Implementation-time edits may supply only the API inventory. Retain
+        # unbound calls (session guards etc.) when refreshing a binding snapshot.
+        previous_calls = analysis.get("requirement_data_flow", {}).get("api_calls", {})
+        api_ids = set(backend.get("requirements", {}).get(owner, previous_calls))
         api_ids.update(parse_api_binding(mapping)[0] for element in elements.values()
                        for mapping in element.get("api_mapping", {}).values())
         apis = {aid: backend["apis"][aid] for aid in api_ids if aid in backend["apis"]}

@@ -2,11 +2,13 @@
 
 import json
 
+from infrastructure.stages.obligations import UI_RULES
 from infrastructure.stages.frontend.primitive_links import frontend_consumers
 from infrastructure.stages.frontend.ui_primitives import page_candidates
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
     is_id_list,
+    verify_obligation_conservation,
     validate_trigger,
     validate_trigger_framework,
     extract_control_flow_obligations,
@@ -18,7 +20,7 @@ from infrastructure.utils.files import save_json
 
 
 # Trigger Design Prompt (with retry support)
-TRIGGER_DESIGN_PROMPT_BASE = """Design ordered trigger actions for the requirement and its steps using the supplied UI,
+TRIGGER_DESIGN_PROMPT_BASE = UI_RULES + """Design ordered trigger actions for the requirement and its steps using the supplied UI,
 pages and APIs. Cover every required API. Reuse accepted triggers by ID where applicable.
 Start from requirement_description and each ordered Given/When/Then in scenarios.
 Treat references as context for the step. Use ui_elements and backend_apis to connect
@@ -33,7 +35,12 @@ action runs. Read variables come from the supplied bindings in the relevant UI c
 Write variables are the state actually changed by the action.
 
 Describe the data sources for API inputs and how the UI handles success and failure.
-Order validation before mutations. Make conditional UI changes and navigation explicit,
+Allowed action kinds are api, ui and navigation only. Express validation through
+guard and action descriptions, including behavior on failure. Order validation before mutations.
+Each persistent step write needs its real API action linked to that step. Missing
+api_writes entries are unknown. Do not add mutations to read-only or negative paths.
+Use unresolved_bindings as open questions. Preserve supported local derivations.
+Do not call extra APIs for a pure observation or repeat an earlier mutation. Make conditional UI changes and navigation explicit,
 including when the user stays on the current page after failure. Preserve the source
 behavior and accepted action order when reusing a shared trigger.
 
@@ -165,6 +172,13 @@ class TriggerDesigner:
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
         feedback = {}
         errors = []
+        if rid in self.backend.get("step_obligations", {}):
+            payload["step_db_obligations"] = self.backend["step_obligations"][rid]
+            payload["api_writes"] = {aid: api["data_obligation"]["write"] for aid, api in backend_apis.items()
+                                     if "write" in api.get("data_obligation", {})}
+        analysis = self.ui_primitives.get("obligations", {}).get(rid, {})
+        if analysis.get("unresolved"):
+            payload["unresolved_bindings"] = analysis["unresolved"]
         fallback = None
         fallback_errors = []
         for attempt in range(max_repairs + 1):
@@ -175,7 +189,12 @@ class TriggerDesigner:
                 proposal = self._normalize_proposal(response)
                 candidate = self._candidate(rid, proposal, ui_elements, backend_apis, existing)
                 validation = validate_trigger_framework(candidate, self.ui_primitives, self.backend)
-                errors = validation["errors"]
+                # Check current owner and previously accepted consumers of edited triggers.
+                affected = {rid} | {owner for owner, ids in self.trigger_framework["requirements"].items()
+                                    if set(ids).intersection(proposal["triggers"])}
+                coverage = verify_obligation_conservation(candidate, self.backend, self.tree, affected)
+                errors = validation["errors"] + [issue for issue in coverage["issues"]
+                                                  if issue["type"] != "missing_trigger_context"]
                 if not errors:
                     return candidate, []
             except ModelRequestError as error:

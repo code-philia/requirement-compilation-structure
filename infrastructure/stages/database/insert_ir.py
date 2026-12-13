@@ -63,6 +63,8 @@ def stored_value(field, value):
 
 class InsertIR:
     def __init__(self, arc_dir, schema, raw, document=None):
+        from infrastructure.stages.requirements.tree import RequirementTree
+        self.step_ids = RequirementTree(raw).own_steps
         self.arc_dir, self.schema = arc_dir, schema
         self.document = document if document is not None else {
             "version": 1, "rows": {}, "requirement_reviews": {}, "changes": []}

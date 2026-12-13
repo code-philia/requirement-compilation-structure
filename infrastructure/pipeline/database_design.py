@@ -6,12 +6,13 @@ from difflib import get_close_matches
 from pathlib import Path
 import re
 
+from infrastructure.stages.obligations import DATA_RULES
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool
 from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCHEMA_RULES, schema_issues
 from infrastructure.shared.project.authentication import contract, schema_entities
-from infrastructure.stages.database.obligations.records import check_symbols, normalize_record
+from infrastructure.stages.database.obligations.records import check_symbols, normalize_record, normalize_inference
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
 from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.stages.requirements.images import input_file, attach_images
@@ -314,6 +315,9 @@ WORKFLOW_FIELDS = {
 }
 
 REVIEW_FIELDS = {
+    "step_obligations": {"type": "object", "description": "Exact step ID -> local DB effects. Use {} for no steps.",
+        "additionalProperties": {"type": "object", "properties": {"read": STRINGS, "write": STRINGS},
+                                 "required": ["read", "write"], "additionalProperties": False}},
     "requirement_id": {**STRING, "description": "Exact requirement ID."},
     "entities": {**STRINGS, "description": "Canonical tables supporting this requirement, including startup-only tables when relevant."},
     "rows": {**STRINGS, "description": "IR row IDs satisfying startup prerequisites."},
@@ -351,6 +355,14 @@ def validate_review(schema, rid, review):
 
 def save_review(inserts, requirement_id, **review):
     previous = inserts.document["requirement_reviews"].get(requirement_id, {})
+    steps = review.get("step_obligations", previous.get("step_obligations"))
+    if requirement_id not in inserts.step_ids:
+        raise ValueError(f"Unknown requirement ID {requirement_id}")
+    if not isinstance(review.get("uses_request_session"), bool):
+        raise ValueError(f"{requirement_id}: uses_request_session must be a boolean")
+    ids = inserts.step_ids[requirement_id]
+    inference = normalize_inference({"requirement": review, "steps": {} if steps is None and not ids else steps}, ids)
+    review["step_obligations"] = inference["steps"]
     review.setdefault("data_actions", previous.get("data_actions", []))
     review.setdefault("business_prerequisites", previous.get("business_prerequisites", []))
     if "workflow" not in review and "workflow" in previous:
@@ -422,11 +434,16 @@ class ObligationRecordingAgent(DatabaseDesignAgent):
         self.cursor = 0
 
     def build_system_prompt(self):
-        return SCHEMA_RULES + INSERT_RULES + f"""
+        return DATA_RULES + INSERT_RULES + f"""
 OBLIGATION RECORDING - SCHEMA LOCKED
 
 Schema is LOCKED. Record read/write obligations for {len(self.batch_nodes)} requirements.
 
+Provide step_obligations for EVERY supplied step ID, including pure observations with
+no DB access. Assign actual effects of the action and its resulting display, excluding
+Given setup. Requirement read/write include the union of steps plus effects required
+by the description outside the scenarios. Explain these in reason. Mark uses_request_session
+explicitly. The compiler adds shared guard reads once at requirement scope.
 For each requirement:
 1. Analyze description and scenarios
 2. Identify table.field symbols READ (existing values needed)
@@ -436,7 +453,9 @@ For each requirement:
 
 Use ONLY existing schema entities: {list(self.schema['entities'].keys())}
 
-If requirement needs data not in schema, record in assumptions.
+Use retrieve_entity for field details and read_requirement_visuals for visual evidence. Do not change the locked schema. If a required
+effect has no canonical field, describe the gap in assumptions and reason. Keep
+all supported effects. Never record a guessed field or a seed as a runtime write.
 Call record_database_review for each requirement.
 After all requirements, call finish_batch_obligations.
 """
@@ -478,7 +497,7 @@ After all requirements, call finish_batch_obligations.
                 "record_database_review",
                 "Record obligation for current requirement",
                 {"type": "object", "properties": REVIEW_FIELDS,
-                 "required": ["requirement_id", "entities", "read", "write", "rows", "reason"],
+                 "required": ["requirement_id", "entities", "read", "write", "rows", "reason", "step_obligations", "uses_request_session"],
                  "additionalProperties": False},
                 self.record_review
             ),
@@ -571,11 +590,17 @@ def sync_requirement_support(schema, inserts):
     support = {}
     for rid, review in inserts.document["requirement_reviews"].items():
         obligation = validate_review(schema, rid, review)
+        steps = normalize_inference({"requirement": obligation, "steps": review.get("step_obligations", {})},
+                                    inserts.step_ids[rid])["steps"]
         session_reads = schema.get("request_session_read", []) if review.get("uses_request_session") else []
         entities = sorted(set(review["entities"]) | {symbol.split(".", 1)[0] for symbol in session_reads})
         obligation["read"] = sorted(set(obligation["read"]) | set(session_reads))
         support[rid] = {"entities": entities, "reason": review["reason"],
             "startup_rows": review["rows"], "obligation": obligation,
+            "step_obligations": steps,
+            "assumptions": review.get("assumptions", []),
+            "requirement_only": {mode: sorted(set(obligation[mode]).difference(*(s[mode] for s in steps.values())))
+                                 for mode in ("read", "write")},
             "authorization": review.get("authorization", {}),
             "data_actions": review.get("data_actions", [])}
         if review.get("business_prerequisites"):
@@ -619,7 +644,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
 
     # Check cache
     signature = source_fingerprint({
-        "version": "schema_insert_ir_v13_root_seed_only",
+        "version": "schema_insert_ir_v14_step_obligations",
         "evidence": design_input,
         "requirements": nodes,
         "er": sources,

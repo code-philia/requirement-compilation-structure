@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 
+from infrastructure.stages.obligations import UI_RULES
 from infrastructure.stages.frontend.primitive_links import frontend_consumers, refresh_ui_flows
 from infrastructure.stages.frontend.ui_primitives import parse_api_binding
 from infrastructure.stages.requirements.tree import RequirementTree
@@ -12,7 +13,7 @@ from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
 
 # Obligation Analysis Prompt
-OBLIGATION_ANALYSIS_PROMPT = """Bind the assigned UI elements to data needed by the requirement and its scenarios.
+OBLIGATION_ANALYSIS_PROMPT = UI_RULES + """Bind the assigned UI elements to data needed by the requirement and its scenarios.
 Read requirement_description and the ordered Given/When/Then in scenarios first.
 Use ui_elements, backend_apis and database_schema to realize the required behavior.
 Cover user-entered values, displayed results and state that must survive navigation or
@@ -26,7 +27,13 @@ API obligations establish that exact source or destination.
 
 Use local variables for genuinely local state or UI-derived values, such as a row number
 computed from list order. A derived value based on persisted data still needs its source
-API binding. Report a missing API field as unresolved with the affected control or column.
+API binding. For a derived value set api to the real source path,
+derivation to the calculation and dtype to the resulting type. Example for a complete
+unpaginated list: {"var":"draftCount","api":"api-list.output.items[].status",
+"derivation":"count draft rows","dtype":"integer"}. A client-side filter may use
+local state without a request field. Check completeness before local aggregation.
+Report missing sources as unresolved. Do not invent response fields or silently
+substitute constants. Omit a binding only for static decoration or existing data.
 Omit elements whose accepted bindings already support this requirement. For a changed
 element, return its complete binding list including bindings needed by related_consumers.
 Preserve their required fields and semantics when extending a shared element.
@@ -40,11 +47,11 @@ Return a JSON object with only nonempty element records:
 }
 
 Each variable gives var and, when bound to an API, api in the form API_ID.input.path
-or API_ID.output.path. Supply dtype only for local values or when the API contract
+or API_ID.output.path. Supply dtype for local and derived values or when the API contract
 does not specify a single type. Add constraints only for source-backed UI validation.
 When the element has one mode the compiler uses it. Add access on variables whose
 direction differs from that mode or whose element has zero or two modes. Use [] for
-an internal variable. Return {"data":[]} for an element whose bindings must be cleared.
+an internal variable. Never clear a binding used by an earlier consumer.
 
 Report unresolved semantic requirements as optional
 "unresolved":{"user_read":["variable"],"user_write":["variable"],"api_mapping":["variable.field"],"explanation":"..."}.
@@ -104,11 +111,6 @@ class UIObligationPropagator:
 
             # Fill element data fields
             self._apply_analysis(obligation_analysis)
-            scoped_elements = [self.ui_primitives["elements"][eid] for eid in element_ids
-                               if eid in self.ui_primitives["elements"]]
-            obligation_analysis["requirement_data_flow"] = self._summarize_flow(
-                scoped_elements, self._get_related_apis(rid))
-
             # Store obligation analysis
             self.ui_primitives["obligations"][rid] = obligation_analysis
 
@@ -116,7 +118,6 @@ class UIObligationPropagator:
                 save_json(arc_dir / "ui_primitives_intermediate.json", self.ui_primitives)
 
         refresh_ui_flows(self.ui_primitives, self.backend)
-        self.ui_primitives["obligation_verification"] = self._verify_obligations()
         self.ui_primitives["analysis_issues"] = [
             {"requirement": rid, "type": "obligation_analysis_failed", "diagnostics": analysis["diagnostics"],
              "repair_attempts": analysis["repair_attempts"]}
@@ -124,6 +125,7 @@ class UIObligationPropagator:
             if analysis.get("status") == "FAILED"
         ]
 
+        self.ui_primitives["obligation_verification"] = self._verify_obligations()
         if self.console:
             self.console.show("UI Obligation Propagator | Complete",
                               f"Analyzed {len(self.ui_primitives['obligations'])} requirements")
@@ -143,17 +145,38 @@ class UIObligationPropagator:
                    "backend_apis": backend_apis, "database_schema": db_schema,
                    "related_consumers": frontend_consumers(self.tree, self.ui_primitives, {}, rid),
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
+        if rid in self.backend.get("step_obligations", {}):
+            payload["step_db_obligations"] = self.backend["step_obligations"][rid]
         feedback = {}
+        pending = None
         for attempt in range(max_repairs + 1):
             proposed = None
             try:
                 proposed = self.model.generate_json(OBLIGATION_ANALYSIS_PROMPT, {**payload, **feedback})
-                return self._expand_analysis(proposed, ui_elements, backend_apis)
+                analysis = self._expand_analysis(proposed, ui_elements, backend_apis)
+                if pending is not None:
+                    # Do not let an empty retry erase valid bindings or open questions.
+                    for eid, old in pending["element_obligations"].items():
+                        analysis["element_obligations"].setdefault(eid, old)
+                    if not analysis["unresolved"] and analysis["element_obligations"] == pending["element_obligations"]:
+                        return pending
+                    return analysis
+                if not analysis["unresolved"] or attempt == max_repairs:
+                    return analysis
+                # Reconsider missing paths once within the existing repair budget.
+                pending = analysis
+                errors = [{"type": "unresolved_bindings", "details": analysis["unresolved"],
+                           "instruction": "Check existing API sources, local state and derivations. "
+                                          "Keep unsupported items unresolved and retain all valid bindings."}]
             except ModelRequestError as error:
+                if pending is not None:
+                    return pending
                 if not error.retryable:
                     raise
                 errors = [{"type": "model_request", "error": str(error)}]
             except (ValueError, IncompleteModelStreamError) as error:
+                if pending is not None:
+                    return pending
                 if isinstance(error, json.JSONDecodeError) and proposed is None:
                     proposed = error.doc
                 errors = [{"type": "invalid_obligation_analysis", "error": str(error)}]
@@ -163,14 +186,13 @@ class UIObligationPropagator:
                     target={"artifact": "ui_data_bindings", "requirement_id": rid},
                     response_contract="Return element_obligations for the entire current proposal and optional "
                                       "unresolved entries. Each included element needs its complete data array. "
-                                      "Omit elements whose accepted bindings can stay; use data: [] only for an "
-                                      "intentional clear.")
+                                      "Omit unchanged elements. Preserve accepted bindings for other consumers.")
             if self.console:
                 self.console.show(f"Obligation Propagator | {rid} | Proposal rejected",
                                   f"Repair rounds used: {attempt}/{max_repairs}\n"
                                   + json.dumps(errors, ensure_ascii=False))
 
-        return {"element_obligations": {}, "status": "FAILED", "diagnostics": errors,
+        return pending or {"element_obligations": {}, "status": "FAILED", "diagnostics": errors,
                 "repair_attempts": max_repairs}
 
     def _expand_analysis(self, analysis, ui_elements, backend_apis):
@@ -184,6 +206,13 @@ class UIObligationPropagator:
         if not isinstance(proposed, dict) or not isinstance(unresolved, dict):
             raise ValueError("element_obligations and unresolved must be objects")
 
+        if unresolved:
+            if not isinstance(unresolved.get("explanation"), str) or not unresolved["explanation"].strip():
+                raise ValueError("unresolved needs a concrete explanation")
+            for key, values in unresolved.items():
+                if key != "explanation" and (key not in {"user_read", "user_write", "api_mapping"}
+                        or not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values)):
+                    raise ValueError(f"unresolved.{key}: use arrays of variable or field names")
         obligations = {}
         for eid, record in proposed.items():
             if eid not in ui_elements:
@@ -207,6 +236,8 @@ class UIObligationPropagator:
             for item in declared:
                 if not isinstance(item, dict) or not isinstance(item.get("var"), str) or not item["var"].strip():
                     raise ValueError(f"{eid}: every data entry needs a variable name")
+                if unknown := item.keys() - {"var", "api", "db", "access", "constraints", "dtype", "derivation"}:
+                    raise ValueError(f"{eid}: unknown data keys {sorted(unknown)}")
                 var = item["var"]
                 if var in variables:
                     raise ValueError(f"{eid}: variable {var} is declared more than once")
@@ -225,6 +256,13 @@ class UIObligationPropagator:
                     raise ValueError(f"{eid}.{var}: constraints must be an array of strings")
                 mapping = item.get("api", old_mapping.get(var))
                 dtype = item.get("dtype")
+                derivation = item.get("derivation")
+                if derivation is not None and (not isinstance(derivation, str) or not derivation.strip()
+                        or not isinstance(dtype, str) or not dtype.strip() or not mapping):
+                    raise ValueError(f"{eid}.{var}: derivation needs a source api path, calculation and result dtype")
+                if dtype is not None and (not isinstance(dtype, str) or not dtype.strip()):
+                    raise ValueError(f"{eid}.{var}: dtype must be a nonempty string")
+                nullable = False
                 if mapping is not None:
                     if not isinstance(mapping, str):
                         raise ValueError(f"{eid}.{var}: api must be a contract field path")
@@ -233,9 +271,21 @@ class UIObligationPropagator:
                         raise ValueError(f"{eid}.{var}: invalid API binding {mapping!r}; use the supplied API "
                                          "ID and its input/output field path")
                     obligation["api_mapping"][var] = mapping
-                    wire_types = {schema_type for schema in self._api_field_schemas(mapping, backend_apis)
-                                  if isinstance(schema_type := schema.get("type"), str)}
-                    if len(wire_types) == 1:
+                    schemas = self._api_field_schemas(mapping, backend_apis)
+                    if not schemas:
+                        raise ValueError(f"{eid}.{var}: unknown contract path {mapping!r}. Use [] for array "
+                                         "items, bind a real source for derived values or report unresolved.")
+                    if derivation and parse_api_binding(mapping)[1] != "output":
+                        raise ValueError(f"{eid}.{var}: derive displayed values from an API output")
+                    wire_types = set()
+                    for schema in schemas:
+                        types = schema.get("type")
+                        for value in types if isinstance(types, list) else [types]:
+                            if isinstance(value, str):
+                                wire_types.add(value)
+                    nullable = "null" in wire_types
+                    wire_types.discard("null")
+                    if len(wire_types) == 1 and not derivation:
                         dtype = next(iter(wire_types))
                 db_field = item.get("db", old_db_mapping.get(var))
                 if db_field is not None:
@@ -244,8 +294,29 @@ class UIObligationPropagator:
                     entity, _, field = db_field.partition(".")
                     if field not in self.schema.get("entities", {}).get(entity, {}).get("fields", {}):
                         raise ValueError(f"{eid}.{var}: unknown database field {db_field!r}")
+                    if not mapping:
+                        raise ValueError(f"{eid}.{var}: DB field needs a supporting API field")
+                    effects = backend_apis[api_id].get("data_obligation", {})
+                    if db_field not in effects.get("read", []) + effects.get("write", []):
+                        raise ValueError(f"{eid}.{var}: {db_field} outside {api_id} effects; omit unsupported db mapping")
                     obligation["db_mapping"][var] = db_field
-                obligation["data"].append({"var": var, "dtype": dtype, "constraints": constraints})
+                if not dtype:
+                    raise ValueError(f"{eid}.{var}: supply dtype for a local or ambiguous value")
+                obligation["data"].append({"var": var, "dtype": dtype, "constraints": constraints,
+                                           **({"nullable": True} if nullable and not derivation else {}),
+                                           **({"derivation": derivation} if derivation else {})})
+            for names in (old_mapping, old_db_mapping, *legacy_access.values()):
+                if any(not isinstance(name, str) or name not in variables for name in names):
+                    raise ValueError(f"{eid}: mappings and user access must refer to declared variables")
+            previous = ui_elements[eid]
+            for key in ("user_read", "user_write"):
+                lost = set(previous.get(key, [])) - set(obligation[key])
+                if lost:
+                    raise ValueError(f"{eid}: preserve previously accepted {key} variables {sorted(lost)}")
+            for key in ("api_mapping", "db_mapping"):
+                for var, path in previous.get(key, {}).items():
+                    if obligation[key].get(var) != path:
+                        raise ValueError(f"{eid}: preserve accepted shared binding {var} -> {path}")
             obligations[eid] = obligation
         return {"element_obligations": obligations, "unresolved": unresolved}
 
@@ -340,7 +411,17 @@ class UIObligationPropagator:
         return {"entities": relevant_entities}
 
     def _verify_obligations(self):
-        # TODO: Verify UI data-flow obligations against the design.
-        return {"status": "TODO", "all_satisfied": True, "issues": [],
-                "satisfied_count": 0, "total_count": len(self.ui_primitives["obligations"]),
-                "satisfaction_rate": 0.0}
+        """Check construction and propagation only, without asserting runtime behavior."""
+        issues = list(self.ui_primitives["analysis_issues"])
+        for rid in self.tree.leaves:
+            analysis = self.ui_primitives["obligations"].get(rid)
+            if analysis is None:
+                issues.append({"requirement": rid, "type": "missing_ui_analysis"})
+            elif analysis.get("unresolved"):
+                issues.append({"requirement": rid, "type": "unresolved_bindings",
+                               "details": analysis["unresolved"]})
+        total = len(self.tree.leaves)
+        passed = total - len({item["requirement"] for item in issues})
+        return {"status": "PARTIAL" if issues else "GREEN", "scope": "design_propagation",
+                "all_satisfied": not issues, "issues": issues, "satisfied_count": passed,
+                "total_count": total, "satisfaction_rate": passed / total if total else 0.0}

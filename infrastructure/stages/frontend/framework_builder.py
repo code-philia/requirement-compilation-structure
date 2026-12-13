@@ -8,6 +8,7 @@ from copy import deepcopy
 from difflib import get_close_matches
 import json
 
+from infrastructure.stages.obligations import UI_RULES
 from infrastructure.stages.backend.primitive_links import fields
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.ui_primitives import (
@@ -29,7 +30,7 @@ from .screenshot_guidance import SCREENSHOT_GUIDANCE, shared_layout_image_record
 
 
 # Phase 1 Prompt: UI Framework Construction
-FRAMEWORK_ANALYSIS_PROMPT = """Design the UI structure needed to carry out the requirement's scenarios.
+FRAMEWORK_ANALYSIS_PROMPT = UI_RULES + """Design the UI structure needed to carry out the requirement's scenarios.
 Give users an entry to each required page or dialog and include the controls and feedback
 states needed to complete actions and see their results. Read requirement_description
 and the ordered Given/When/Then in scenarios. Use API responses to decide which

@@ -161,6 +161,11 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     design = read_artifact(arc_dir, "frontend_design.json") if (arc_dir / "frontend_design.json").is_file() else {}
     design_has_warnings = design.get("status") not in {"COMPLETE", "GREEN"}
     design_warnings = {}
+    for owner, analysis in ui_primitives.get("obligations", {}).items():
+        if analysis.get("unresolved"):
+            design_has_warnings = True
+            design_warnings[owner] = [{"requirement": owner, "type": "unresolved_bindings",
+                                       "details": analysis["unresolved"]}]
     if design_has_warnings:
         for issue in [
             *ui_primitives.get("analysis_issues", []),
@@ -170,7 +175,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             *design.get("trigger_verification", {}).get("issues", []),
         ]:
             rid = issue.get("requirement") or issue.get("requirement_id")
-            if rid:
+            if rid and issue not in design_warnings.get(rid, []):
                 design_warnings.setdefault(rid, []).append(issue)
     api_contracts = {}
     apis_by_requirement = {}

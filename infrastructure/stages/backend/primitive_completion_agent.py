@@ -5,6 +5,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from .primitive_links import CONTRACT_FIELDS, LINK_INSTRUCTION
+from infrastructure.stages.obligations import BACKEND_RULES
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -142,7 +143,7 @@ class PrimitiveCompletionAgent(BaseAgent):
         self.finished = False
 
     def build_system_prompt(self) -> str:
-        return PRIMITIVE_COMPLETION_PROMPT + LINK_INSTRUCTION
+        return BACKEND_RULES + PRIMITIVE_COMPLETION_PROMPT + LINK_INSTRUCTION
 
     def tool_error_feedback(self, call, error):
         result = super().tool_error_feedback(call, error)
@@ -158,10 +159,12 @@ class PrimitiveCompletionAgent(BaseAgent):
     def build_user_prompt(self, task: dict) -> dict:
         """Build Completion Stage task prompt."""
         # Extract step details
+        step_effects = self.requirement.get("step_db_obligations", {})
         steps_detail = []
         for step in self.requirement.get("steps", []):
             steps_detail.append({
                 "id": step["id"],
+                **({"obligation": step_effects[step["id"]]} if step["id"] in step_effects else {}),
                 "scenario": step.get("scenario", {}).get("name", ""),
                 "Given": step.get("Given", ""),
                 "When": step.get("When", ""),
@@ -191,6 +194,7 @@ class PrimitiveCompletionAgent(BaseAgent):
                 "description": self.requirement.get("source_description", self.requirement.get("description", "")),
                 "steps": steps_detail
             },
+            **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
             "database_schema": schema_inventory,
             "declared_primitives": self.declared_primitives,
             "instructions": [
@@ -220,7 +224,7 @@ class PrimitiveCompletionAgent(BaseAgent):
             return
         prompt = self.build_user_prompt(task)
         prompt.pop("instructions")
-        instructions = COMPLETION_PROPOSAL
+        instructions = BACKEND_RULES + COMPLETION_PROPOSAL
         if "authorization_matrix" in prompt:
             instructions += "\n" + AUTHORIZATION_INSTRUCTION
         try:

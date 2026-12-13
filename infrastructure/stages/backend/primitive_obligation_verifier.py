@@ -1,11 +1,13 @@
 """Obligation verification for Phase 1 primitives.
 
 Verifies:
-1. REQ.obligation = ∪(API.obligation) for all API primitives
+1. REQ.obligation ⊆ ∪(API.obligation) for all API primitives
 2. API.obligation = ∪(DBAccess.obligation) for each API's callees
 """
 
 from typing import Dict, List
+
+from infrastructure.stages.database.obligations.records import normalize_record
 
 
 def verify_primitive_obligations(
@@ -25,6 +27,10 @@ def verify_primitive_obligations(
             "api_checks": {...}
         }
     """
+    # Absence is not an empty effect. Keep partial contracts out of this gate.
+    normalize_record(requirement_obligation)
+    for primitive in primitives:
+        normalize_record(primitive.get("data_obligation"))
     # Separate API and DB Access primitives
     api_prims = [p for p in primitives if p.get("type") == "api"]
     db_prims = {p["id"]: p for p in primitives if p.get("type") == "db_access"}
@@ -35,7 +41,7 @@ def verify_primitive_obligations(
         "api_checks": {}
     }
 
-    # Check 1: REQ.obligation = ∪(API.obligation)
+    # Check 1: REQ.obligation ⊆ ∪(API.obligation)
     req_check = verify_requirement_obligation(requirement_obligation, api_prims)
     result["requirement_check"] = req_check
 
@@ -57,7 +63,7 @@ def verify_requirement_obligation(
     req_obligation: Dict[str, List[str]],
     api_primitives: List[dict]
 ) -> Dict:
-    """Verify REQ.obligation = ∪(API.obligation).
+    """Verify REQ.obligation ⊆ ∪(API.obligation).
 
     Returns:
         {
@@ -78,7 +84,7 @@ def verify_requirement_obligation(
         api_read_union.update(obl.get("read", []))
         api_write_union.update(obl.get("write", []))
 
-    # Check equality
+    # Reused APIs can have additional effects.
     missing_read = req_read - api_read_union
     missing_write = req_write - api_write_union
     extra_read = api_read_union - req_read
@@ -133,11 +139,13 @@ def verify_api_obligation(
     extra_read = callee_read_union - api_read
     extra_write = callee_write_union - api_write
 
-    passed = (not missing_read and not missing_write and
+    unknown = sorted(set(api_primitive.get("callees", [])) - db_primitives.keys())
+    passed = (not unknown and not missing_read and not missing_write and
               not extra_read and not extra_write)
 
     return {
         "passed": passed,
+        "unknown_callees": unknown,
         "missing_in_callees": {
             "read": sorted(missing_read),
             "write": sorted(missing_write)
@@ -201,6 +209,8 @@ def format_verification_report(verification: Dict) -> str:
             lines.append(f"\n### API: {api_id}")
             lines.append("Expected: API.obligation = ∪(DBAccess.obligation) for callees\n")
 
+            if check.get("unknown_callees"):
+                lines.append(f"Unknown DB access callees: {check['unknown_callees']}")
             missing = check["missing_in_callees"]
             if missing["read"] or missing["write"]:
                 lines.append("Missing in callees (must add to DB Access primitives):")

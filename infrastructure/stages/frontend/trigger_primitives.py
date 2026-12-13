@@ -163,7 +163,45 @@ def extract_control_flow_obligations(trigger: dict) -> list[str]:
     return api_ids
 
 
-def verify_obligation_conservation(trigger_framework: dict) -> dict:
-    # TODO: Verify frontend control-flow obligations against the backend design.
-    return {"status": "TODO", "all_satisfied": True, "issues": [],
-            "satisfied_count": 0, "total_count": len(trigger_framework.get("requirements", {}))}
+def verify_obligation_conservation(framework, backend, tree, owners=None):
+    """Check linked actions against declared API obligations, never against their own summary."""
+    issues = []
+    definitions = framework.get("triggers", {})
+    selected = tree.leaves if owners is None else sorted(owners)
+    for rid in selected:
+        linked = framework.get("requirements", {}).get(rid)
+        required = backend.get("requirements", {}).get(rid)
+        if required is None or linked is None:
+            issues.append({"type": "missing_trigger_context", "requirement": rid,
+                           "missing": "backend declaration" if required is None else "trigger associations"})
+            continue
+        calls = set()
+        for tid in linked:
+            trigger = definitions.get(tid, {})
+            actual = extract_control_flow_obligations(trigger)
+            if not trigger or actual != trigger.get("control_flow_obligations"):
+                issues.append({"type": "invalid_trigger_obligations", "requirement": rid, "trigger": tid})
+            calls.update(actual)
+        if missing := set(required) - calls:
+            issues.append({"type": "missing_api_actions", "requirement": rid, "apis": sorted(missing),
+                           "instruction": "Link existing triggers or supply missing actions on the correct event."})
+        for sid in tree.own_steps[rid]:
+            ids = framework.get("steps", {}).get(sid)
+            if not is_id_list(ids) or set(ids) - set(linked):
+                issues.append({"type": "invalid_step_triggers", "requirement": rid, "step": sid})
+                continue
+            # A view can use already loaded data. A persistent mutation needs an
+            # action reachable from this step, even if another step calls its API.
+            step = backend.get("step_obligations", {}).get(rid, {}).get(sid)
+            if step and step.get("write"):
+                apis = {aid for tid in ids for aid in extract_control_flow_obligations(definitions.get(tid, {}))}
+                writes = {field for aid in apis for field in
+                          backend["apis"].get(aid, {}).get("data_obligation", {}).get("write", [])}
+                if missing := set(step["write"]) - writes:
+                    issues.append({"type": "missing_step_writes", "requirement": rid, "step": sid,
+                                   "fields": sorted(missing), "linked_apis": sorted(apis),
+                                   "instruction": "Link the mutation event to this step. Do not invent API effects."})
+    passed = len(selected) - len({issue["requirement"] for issue in issues})
+    return {"status": "PARTIAL" if issues else "GREEN", "scope": "design_propagation",
+            "all_satisfied": not issues, "issues": issues, "satisfied_count": passed,
+            "total_count": len(selected)}

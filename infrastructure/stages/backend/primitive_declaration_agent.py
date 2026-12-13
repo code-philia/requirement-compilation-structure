@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 import re
 from .primitive_links import LINK_INSTRUCTION
+from infrastructure.stages.obligations import BACKEND_RULES
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
 from infrastructure.stages.database.obligations.records import check_symbols
@@ -20,7 +21,7 @@ You receive:
 - Requirement description (name, steps with Given/When/Then)
 - Database schema (tables, fields, types)
 - Data obligations (fields that must be read/written)
-- UI screenshots (if available)
+- Step effects when reviewed. If absent use requirement effects and the source steps.
 
 ## Output
 
@@ -53,7 +54,7 @@ Each DB Access primitive must have:
    - DB Access IDs: `db-{entity}-{action}` (e.g., `db-user-find-by-username`)
 
 3. **Completeness**:
-   - Every step's Given/When/Then must be covered by primitives
+   - Cover every persistent effect of When/Then. Given is context. UI-only steps need no API.
    - Every required field must appear in obligations
 
 4. **Field Format**:
@@ -109,7 +110,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
         return {"status": "declared", "primitive_id": primitive["id"]}
 
     def build_system_prompt(self) -> str:
-        return PRIMITIVE_DECLARATION_PROMPT + LINK_INSTRUCTION
+        return BACKEND_RULES + PRIMITIVE_DECLARATION_PROMPT + LINK_INSTRUCTION
 
     def build_user_prompt(self, task: dict) -> str:
         """Build Declaration Stage task prompt."""
@@ -127,10 +128,8 @@ class PrimitiveDeclarationAgent(BaseAgent):
                 "Given": step.get("Given", ""),
                 "When": step.get("When", ""),
                 "Then": step.get("Then", ""),
-                "obligation": {
-                    "read": step_obl.get("read", []),
-                    "write": step_obl.get("write", [])
-                }
+                **({"references": step["references"]} if step.get("references") else {}),
+                **({"obligation": step_obl} if step_id in step_obligations else {}),
             })
 
         # Build schema inventory
@@ -163,8 +162,8 @@ class PrimitiveDeclarationAgent(BaseAgent):
                 "read": req_obligation.get("read", []),
                 "write": req_obligation.get("write", [])
             },
+            **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
             "database_schema": schema_inventory,
-            "has_images": len(self.images) > 0,
             "instructions": [
                 "1. Analyze each step (Given/When/Then) and its obligations",
                 "2. Declare API primitives with HTTP method + path",

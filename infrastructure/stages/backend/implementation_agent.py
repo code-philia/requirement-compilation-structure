@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from infrastructure.stages.obligations import BACKEND_RULES
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
 from infrastructure.shared.agent.context import implementation_sources
@@ -17,7 +18,7 @@ from infrastructure.shared.tools import (
 )
 
 
-IMPLEMENTATION_PROMPT = """
+IMPLEMENTATION_PROMPT = BACKEND_RULES + """
 Implement the assigned backend primitives in the generated application. Follow their route
 signatures, request and response contracts, preconditions and postconditions. Keep database
 reads and writes aligned with each primitive's obligations and wire its declared callees.

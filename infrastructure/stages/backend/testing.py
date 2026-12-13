@@ -1,5 +1,6 @@
 """Execute actual backend compilation and tests without source/title policy gates."""
 
+from infrastructure.stages.obligations import BACKEND_RULES
 from infrastructure.shared.agent.feedback import CheckFailure
 from infrastructure.shared.models.text import ModelProtocolError, ModelRequestError
 
@@ -158,7 +159,7 @@ def diagnose_test_defects(output, report, *, requirement, apis, model):
                 excerpts[filename] = source.read(12000)
     candidates = [case for case in candidates if case["file"] in excerpts][:12]
     try:
-        diagnosis = model.generate_json("""
+        diagnosis = model.generate_json(BACKEND_RULES + """
 Classify defects in these failed generated HTTP tests against the accepted requirements and API
 primitives. Return {"test_defects":[{"file":"exact case file","title":"exact case title","line":1,
 "reason":"specific fault in the test with evidence from its source and the accepted contract"}]}.

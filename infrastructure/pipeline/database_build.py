@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 
+from infrastructure.stages.obligations import DATA_RULES
 from infrastructure.config import load_compiler_config
 from infrastructure.pipeline.database_design import REVIEW_FIELDS, set_request_session_reads, save_review, sync_requirement_support, build_er_schema
 from infrastructure.shared.agent import AgentTool, AgentLoopExhausted
@@ -131,7 +132,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         self.design = DatabaseDesignAgent(schema, {}, mode='implementation',
             persist=lambda: save_json(arc_dir / 'db_schema.json', schema))
         rules = self.authentication.get("policy", "")
-        super().__init__(rules + "\n" + IMPLEMENTATION_RULES, files, self.check_database, **options)
+        super().__init__(rules + DATA_RULES + IMPLEMENTATION_RULES, files, self.check_database, **options)
 
     def build_tools(self):
         tools = super().build_tools()
@@ -181,7 +182,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         if self.design_repair_allowed:
             tools.extend([
                 AgentTool('revise_database_review', 'Update a reviewed requirement when a SQL repair changes its persistence decisions or effects.',
-                    {'type':'object','properties':REVIEW_FIELDS,'required':[key for key in REVIEW_FIELDS if key != 'data_actions'],'additionalProperties':False},
+                    {'type':'object','properties':REVIEW_FIELDS,'required':[key for key in REVIEW_FIELDS if key not in {'data_actions', 'step_obligations'}],'additionalProperties':False},
                     self.revise_database_review),
                 AgentTool('revise_request_session_reads', 'Update the single shared guard projection if its canonical fields change during database repair.',
                     {'type':'object','properties':{'read':REVIEW_FIELDS['read']},'required':['read'],

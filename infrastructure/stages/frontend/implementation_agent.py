@@ -6,6 +6,7 @@ Provides comprehensive error analysis, global search, and batch fix capabilities
 import json
 import subprocess
 from pathlib import Path
+from infrastructure.stages.obligations import UI_RULES
 from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import BaseAgent, AgentTool
@@ -20,7 +21,7 @@ from .screenshot_guidance import SCREENSHOT_GUIDANCE
 from .shared_layout import SHELL_COMPONENT
 
 
-FRONTEND_IMPLEMENTATION_PROMPT = """
+FRONTEND_IMPLEMENTATION_PROMPT = UI_RULES + """
 Implement the user-facing feature and scope described in requirement. Start with its
 business rules and Given/When/Then flow. Use the design constraints to wire routes,
 controls, state and real backend calls. Preserve the existing app shell, navigation

@@ -83,7 +83,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     def source_context(rid, links, sources):
         review = tree.database_designs.get(rid, {})
         context = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
-                **{key: review[key] for key in ("obligation", "authorization", "workflow", "business_prerequisites")
+                **{key: review[key] for key in ("obligation", "step_obligations", "assumptions", "authorization", "workflow", "business_prerequisites")
                    if key in review}}
         related = links.related(rid)
         context["related_design"] = links.context(rid, related=related)

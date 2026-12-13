@@ -4,7 +4,7 @@ from pathlib import Path
 from infrastructure.stages.backend.evidence import load_evidence, scoped_evidence
 from infrastructure.shared.project.authorization_matrix import MATRIX_MODULE, catalog_global_roles
 
-from infrastructure.stages.database.obligations.records import check_symbols
+from infrastructure.stages.database.obligations.records import check_symbols, normalize_inference
 from infrastructure.utils.files import read_artifact
 
 from infrastructure.stages.requirements.tree import RequirementTree
@@ -29,12 +29,21 @@ def load_context(arc_dir: Path, *, validate_seeds=True):
     foundation_path = arc_dir / "backend_foundation.json"
     tree.backend_foundation = read_artifact(arc_dir, foundation_path.name) if foundation_path.is_file() else {"enabled":False}
     schema = read_artifact(arc_dir, "db_schema.json")
-    tree.database_designs, tree.database_design_errors = database_design(schema, tree.requirements)
+    tree.database_designs, tree.database_design_errors = database_design(schema, tree.leaves, tree.own_steps)
     tree.db_obligations = {"requirements": {rid: entry["obligation"] for rid, entry in tree.database_designs.items()}}
+    tree.db_obligations["steps"] = {sid: effect for entry in tree.database_designs.values()
+                                    for sid, effect in entry.get("step_obligations", {}).items()}
+    # Only aggregate complete subtrees. A missing leaf must never look like zero effects.
+    reqs = tree.db_obligations["requirements"]
+    for rid in tree.postorder:
+        children = tree.children[rid]
+        if children and all(child in reqs for child in children):
+            reqs[rid] = {mode: sorted({f for child in children for f in reqs[child][mode]})
+                         for mode in ("read", "write")}
     return tree, schema
 
 
-def database_design(schema, requirement_ids):
+def database_design(schema, requirement_ids, step_ids=None):
     support = schema.get("requirement_support")
     if not isinstance(support, dict):
         support = {}
@@ -47,6 +56,8 @@ def database_design(schema, requirement_ids):
             continue
         try:
             check_symbols([obligation], schema)
+            if "step_obligations" in entry and step_ids is not None:
+                normalize_inference({"requirement": obligation, "steps": entry["step_obligations"]}, step_ids[rid])
         except ValueError as error:
             errors[rid] = f"{rid}: invalid reviewed database obligation: {error}"
         else:
@@ -57,11 +68,12 @@ def database_design(schema, requirement_ids):
 
 def requirement_context(tree, rid: str) -> dict:
     """Return one requirement with its own structured steps and their concatenated teaching/model context."""
+    steps = getattr(tree, "db_obligations", {}).get("steps", {})
     return {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
         "source_description": tree.raw[rid].get("description", ""),
         "db_obligation": getattr(tree, "db_obligations", {}).get("requirements", {}).get(rid, {}),
-        "step_db_obligations": {sid: getattr(tree, "db_obligations", {}).get("steps", {}).get(sid, {})
-            for sid in tree.own_steps[rid]},
+        "db_assumptions": getattr(tree, "database_designs", {}).get(rid, {}).get("assumptions", []),
+        "step_db_obligations": {sid: steps[sid] for sid in tree.own_steps[rid] if sid in steps},
         "validation_data": data_context(getattr(tree,"validation_data",{}),rid),
         "independent_acceptance_findings": [item for item in getattr(tree,"acceptance_findings",[]) if rid in item["requirements"]],
         "backend_evidence": scoped_evidence(getattr(tree,"backend_evidence",{}),rid),

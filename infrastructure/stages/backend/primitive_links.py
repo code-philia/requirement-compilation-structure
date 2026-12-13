@@ -305,7 +305,8 @@ class PrimitiveLinks:
                 raise ValueError("Supply a source-backed reason and only contract, obligation or caller/callee changes")
             primitive = self.locate(requirement_id, primitive_id)
             candidate = {**primitive, **deepcopy(changes)}
-            check_symbols([candidate["data_obligation"]], self.schema)
+            if "data_obligation" in candidate:
+                check_symbols([candidate["data_obligation"]], self.schema)
             for key in changes.keys() & CONTRACT_FIELDS:
                 expected = str if key in {"precondition", "postcondition"} else dict
                 if not isinstance(changes[key], expected) or (expected is str and not changes[key].strip()):

@@ -21,9 +21,10 @@ from infrastructure.stages.requirements.tree import RequirementTree
 def design_frontend(arc_dir: Path, pause: bool = False):
     """Frontend design stage: Generate UI primitives with obligations.
 
-    This is a two-phase process:
+    This is a three-phase process:
     Phase 1: UI Framework Construction - Build global UI structure
     Phase 2: Obligation Propagation - Assign data-flow obligations
+    Phase 3: Trigger Design - Link ordered actions to APIs and steps
 
     Args:
         arc_dir: Arc directory containing design inputs and outputs
@@ -46,6 +47,9 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         # Convert backend_design to the format expected by frontend stages
         backend = {
             "apis": {},
+            "step_obligations": {rid: review["step_obligations"]
+                                 for rid, review in schema.get("requirement_support", {}).items()
+                                 if "step_obligations" in review},
             "requirements": {},
             "diagnostics": []
         }
@@ -53,6 +57,9 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         # Extract primitives from backend_design and build the apis dict
         for rid, design_entry in backend_design.get("requirements", {}).items():
             if design_entry.get("status") in ["COMPLETE", "PARTIAL"]:
+                if design_entry["status"] == "PARTIAL":
+                    backend["diagnostics"].append({"type": "partial_api_design", "requirement": rid,
+                        "error": "API effects may be unknown. Rely on confirmed contract fields only."})
                 primitives = design_entry.get("primitives", [])
                 api_ids = []
                 for primitive in primitives:
@@ -152,7 +159,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             for error in trigger_validation.get("errors", [])[:5]:
                 console.show("Trigger Validation Error", "  - " + str(error))
 
-        trigger_verification = verify_obligation_conservation(trigger_framework)
+        trigger_verification = verify_obligation_conservation(trigger_framework, backend, tree)
         console.show("Frontend Design | Trigger Obligation Verification",
                      trigger_verification["status"])
 
@@ -193,7 +200,8 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             for page in ui_primitives["pages"].values()
         )
         usable_framework = validation.get("valid") and has_requirement_route
-        passed = usable_framework and trigger_validation.get("valid") and not analysis_issues
+        passed = (usable_framework and trigger_validation.get("valid") and not analysis_issues
+                  and obligation_verification["all_satisfied"] and trigger_verification["all_satisfied"])
         if passed:
             status = "GREEN"
             console.show("Frontend Design | Complete", "Design artifacts passed validation")
