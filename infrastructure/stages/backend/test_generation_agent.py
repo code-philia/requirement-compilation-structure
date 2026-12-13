@@ -11,7 +11,7 @@ from infrastructure.shared.agent.files import source_paths
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.project.authentication import contract
 from infrastructure.shared.tools import create_file_tools_for_agent
-from infrastructure.stages.backend.primitive_links import fields, route
+from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS, fields, route
 from infrastructure.utils.files import save_bytes, save_json
 
 
@@ -20,7 +20,9 @@ Author complete TypeScript node:test files in test_directory. Choose the filenam
 scenario grouping, fixtures and assertions. Cover each accepted API primitive with at least one
 successful real HTTP call. Use the requirement's Given/When/Then, pre/postconditions, input/output
 schemas and canonical database facts to choose valid inputs and independently expected outcomes.
-Reuse the supplied support helpers and local fixture helpers. Preserve distinct scenario
+Use support_helpers directly for fixtures, session setup and response checks. Read prior_suites
+examples only for unfamiliar shared API patterns. Their case titles describe the suite as a whole.
+Never import another suite or count its coverage toward this requirement. Preserve distinct scenario
 assertions for shared API IDs. For documented input boundaries, authorization scope,
 and rejected mutations assert the exact outcome and absence of unwanted writes.
 After successful mutations verify persisted state through a fresh read where observable.
@@ -29,7 +31,9 @@ Import createContractTest from ../../support/contract.js in a direct child of te
 (adjust the relative import only if needed). In each test, call createContractTest(t, import.meta.url).
 Its request(apiId, {status, params?, query?, headers?, body?, rawBody?, session?}) sends the real
 request using the primitive's method and path, checks status and validates successful JSON responses
-against the accepted response schema. It returns {response, body}, with body typed as unknown.
+against the accepted response schema. Reuse those assertions. For read-only or rejected requests
+compare a scoped, ordered DB snapshot before and after with assert.deepStrictEqual. For inserts
+compare findGiven with independent expected values. request returns {response, body}, body is unknown.
 Choose the expected status from the contract and narrow body as needed for business assertions.
 Use the returned response for text, headers, redirects or downloads. Assert business values and
 side effects using observed data and the requirement. Never derive expectations from the actual
@@ -53,6 +57,52 @@ SUPPORT = (Path(__file__).resolve().parents[2]
 SUPPORT_PATH = "backend/tests/support/contract.ts"
 
 
+HELPERS_PATH = "backend/tests/support/helpers.ts"
+HELPER_PURPOSES = {
+    "loginSession": "POST /api/auth/login, requires cookie and csrfToken",
+    "insertGiven": "insert a new fixture",
+    "findGiven": "find one unambiguous fixture or undefined",
+    "ensureGiven": "reuse or insert by non-null PK/UNIQUE, reject conflicting values",
+    "ownGiven": "insert record_access for a fixture",
+    "prepareGiven": "label setup errors as fixture failures",
+    "readResponse": "read status, headers, text and parsed body once",
+}
+
+
+def helper_index(output):
+    """Only advertise helpers available in the actual project's support module."""
+    path = output / HELPERS_PATH
+    if not path.is_file() or path.is_symlink():
+        return {}
+    signatures = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"export (?:async )?function (\w+)", line)
+        if match and match[1] in HELPER_PURPOSES and line.endswith(" {"):
+            signatures[line.removeprefix("export ").removesuffix(" {")] = HELPER_PURPOSES[match[1]]
+    return signatures
+
+
+def shared_suites(prior, rid, apis):
+    """Select a bounded set of read-only examples with matching HTTP contracts."""
+    current = {api["id"]: api for api in apis}
+    examples = []
+    for owner, entry in prior.items():
+        checks = entry.get("checks", {}).get("test", {})
+        if owner == rid or entry.get("status") != "COMPLETE" or checks.get("status") != "PASSED":
+            continue
+        suite = entry.get("test_generation", {})
+        matches = []
+        for api in suite.get("api_contracts", []):
+            aid = api["id"]
+            if aid in current and aid in checks.get("covered_api_ids", []) and all(
+                    api.get(k) == current[aid].get(k) for k in CONTRACT_FIELDS | {"signature"}):
+                matches.append(aid)
+        if matches:
+            examples.append({"owner": owner, "shared_apis": matches, "files": suite["files"][:4],
+                             "suite_cases": [case["title"][:160] for case in checks.get("cases", [])[:6]]})
+    return sorted(examples, key=lambda row: -len(row["shared_apis"]))[:3]
+
+
 def api_primitives(primitives):
     return [primitive for primitive in primitives if primitive["type"] == "api"]
 
@@ -66,6 +116,7 @@ class BackendTestGenerationAgent(BaseAgent):
         self.recover_design = recover_design
         self.requirement_id = requirement_id
         self.apis = []
+        self.examples = []
         self.no_api_reason = None
         self.output = output
         self.schema = schema
@@ -94,8 +145,9 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
 """ if self.recover_design else "")
 
     def build_tools(self):
+        examples = {path for row in self.examples for path in row["files"]}
         files = FileTools(self.output, [self.directory, "backend/src"], stage="backend_tests",
-                          files={SUPPORT_PATH, "backend/tests/support/helpers.ts"},
+                          files={SUPPORT_PATH, HELPERS_PATH, *examples},
                           allow_write=lambda path: (
                               Path(path).parent.as_posix() == self.directory
                               and bool(re.fullmatch(r"[\w.-]+(?<!\.d)\.ts", Path(path).name))), discovery=True)
@@ -171,7 +223,7 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
         self.submission = sorted(files)
         return {"status": "READY", "files": self.submission}
 
-    def run(self, requirement, primitives, accounts, *, attempts, max_turns, feedback=None):
+    def run(self, requirement, primitives, accounts, *, attempts, max_turns, feedback=None, prior=None):
         apis = api_primitives(primitives)
         self.apis = apis
         seen = set()
@@ -192,7 +244,9 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                                 for symbol in requirement.get("db_obligation", {}).get(mode, []))
             entity_names.update({"user", "user_session", "user_role", "record_access", "unit"})
             authentication = contract(self.output)
-            self.start({"requirement": requirement, "accepted_api_primitives": apis, "test_directory": self.directory,
+            self.examples = shared_suites(prior or {}, self.requirement_id, apis)
+            self.start({"support_helpers": helper_index(self.output), "prior_suites": self.examples,
+                        "requirement": requirement, "accepted_api_primitives": apis, "test_directory": self.directory,
                         "database_entities": {name: self.schema["entities"][name] for name in sorted(entity_names)
                                               if name in self.schema["entities"]},
                         "source_accounts": [{"username": item["username"], "unit": item.get("unit")}

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
 from infrastructure.stages.obligations import field_evidence
+from infrastructure.shared.agent.repair import repair_once
 from infrastructure.stages.verifier import ReviewGate, review_task, review_summary, repair_feedback as review_feedback
 from infrastructure.config import CompilerConfig, load_compiler_config
 from infrastructure.stages.frontend.primitive_links import FrontendLinks, frontend_consumers
@@ -502,20 +503,27 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     entry["status"] = status
                     if repairs[layer] >= budgets[layer]:
                         break
-                    repairs[layer] += 1
-                    feedback["iteration"] = repairs[layer]
-                    console.show(f'Frontend Implementation | {rid} - {status}',
-                                 f'{layer} repair {repairs[layer]}/{budgets[layer]}')
-                    fix = agent.run(feedback, console=console, max_turns=max_turns, resume=True)
-                    changed_paths.update(fix.get("changed_paths", []))
-                    if layer == "test":
-                        session_exhausted = fix["status"] == "EXHAUSTED"
-                    if not _has_changes(fix):
-                        backend_blocked = layer == "test" and confirmed_backend_failure(chain)
-                        entry["last_repair"] = {"layer": layer, "status": fix["status"],
-                                                "reason": fix.get("error", "No implementation files changed")}
-                        if (fix["status"] == "ERROR" and layer != "obligation") or backend_blocked:
+                    # A second attempt can use the same evidence without rerunning build or E2E.
+                    for attempt in range(2):
+                        repairs[layer] += 1
+                        feedback["iteration"] = repairs[layer]
+                        console.show(f'Frontend Implementation | {rid} - {status}',
+                                     f'{layer} repair {repairs[layer]}/{budgets[layer]}')
+                        fix, changed = repair_once(agent, feedback, root=output_dir, layer="frontend",
+                                                   design_changes=links.changes, console=console,
+                                                   max_turns=max_turns, retry=bool(attempt))
+                        changed_paths.update(fix.get("changed_paths", []))
+                        if layer == "test":
+                            session_exhausted = fix["status"] == "EXHAUSTED"
+                        if changed or layer == "obligation":
                             break
+                        backend_blocked = layer == "test" and confirmed_backend_failure(chain)
+                        if backend_blocked or session_exhausted or repairs[layer] >= budgets[layer]:
+                            break
+                    if layer != "obligation" and (not changed or (fix["status"] == "ERROR" and not _has_changes(fix))):
+                        entry["last_repair"] = {"layer": layer, "status": fix["status"],
+                                                "reason": fix.get("error", "No net change after repair")}
+                        break
 
                 entry["build_iterations"] = repairs["build"]
                 entry["test_iterations"] = test_iteration = repairs["test"]

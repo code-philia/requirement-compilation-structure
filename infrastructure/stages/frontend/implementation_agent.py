@@ -81,6 +81,28 @@ and shared components.
 """ + IMPLEMENTATION_WORKFLOW
 
 
+def merge_excerpts(excerpts):
+    """Union intersecting ranges from one frozen source snapshot after priority selection."""
+    groups = []
+    for ref, item in sorted(excerpts.items(), key=lambda pair: (pair[1]["path"], pair[1]["start_line"])):
+        path, start, end = item["path"], item["start_line"], item["end_line"]
+        if not groups or groups[-1]["path"] != path or start > groups[-1]["end"]:
+            groups.append({"path": path, "start": start, "end": end, "source": item["source"], "refs": [ref]})
+            continue
+        group = groups[-1]
+        group["refs"].append(ref)
+        if end > group["end"]:
+            # Split at the first shared line so blank lines and trailing newlines survive.
+            prefix = group["source"].split("\n")[:start - group["start"]]
+            group.update(end=end, source="\n".join([*prefix, item["source"]]))
+    bodies, aliases = {}, {}
+    for group in groups:
+        ref = f'{group["path"]}:{group["start"]}-{group["end"]}'
+        bodies[ref] = group["source"]
+        aliases.update(dict.fromkeys(group["refs"], ref))
+    return bodies, aliases
+
+
 class FrontendImplementationAgent(BaseAgent):
     """Frontend agent with global error analysis and batch fix capabilities."""
 
@@ -245,21 +267,25 @@ class FrontendImplementationAgent(BaseAgent):
         for ref, excerpt in sorted(excerpts.items(), key=lambda item: priority[item[1]["kind"]]):
             size = len(excerpt["source"])
             if size <= remaining:
-                selected[ref] = excerpt["source"]
+                selected[ref] = excerpt
                 remaining -= size
-        return {"apis": apis, "excerpts": selected}
+        bodies, aliases = merge_excerpts(selected)
+        for api in apis.values():
+            api["source_refs"] = list(dict.fromkeys(aliases.get(ref, ref) for ref in api["source_refs"]))
+        return {"apis": apis, "excerpts": bodies}
 
-    def _contract_brief(self, contracts):
-        """Keep the wire contracts in the brief; full details are available by API ID."""
-        brief = []
+    @staticmethod
+    def _contract_brief(contracts):
+        """Group identical wire contracts within one API, preserving all owners and variants."""
+        variants = {}
         for item in contracts:
-            primitive = item["primitive"]
-            contract = {key: primitive[key] for key in ("signature", "request", "response", "authorization", "precondition", "postcondition")
-                        if key in primitive}
-            if len(contracts) > 1:
-                contract["requirement"] = item["requirement_id"]
-            brief.append(contract)
-        return brief
+            contract = {key: value for key, value in item["primitive"].items()
+                        if key in CONTRACT_FIELDS or key == "signature"}
+            key = json.dumps(contract, sort_keys=True, ensure_ascii=False)
+            owners = variants.setdefault(key, {**contract, "owners": []})["owners"]
+            if item["requirement_id"] not in owners:
+                owners.append(item["requirement_id"])
+        return list(variants.values())
 
     def _element_constraints(self, element):
         """Keep hierarchy, semantic props and data-flow constraints."""
@@ -427,10 +453,7 @@ class FrontendImplementationAgent(BaseAgent):
                 return {"status": "UNAVAILABLE", "api_id": api_id,
                         "implementation": implementation,
                         "message": "No completed API design matches this trigger. Do not infer a replacement route."}
-            contract_fields = CONTRACT_FIELDS | {"signature"}
-            baseline = {key: contracts[0]["primitive"].get(key) for key in contract_fields}
-            variants = [{key: item["primitive"].get(key) for key in contract_fields} for item in contracts]
-            status = "AMBIGUOUS" if any(variant != baseline for variant in variants) else "FOUND"
+            status = "AMBIGUOUS" if len(self._contract_brief(contracts)) > 1 else "FOUND"
             return {"status": status, "api_id": api_id, "contracts": contracts, "implementation": implementation}
 
         api_tool = AgentTool("inspect_api_contract",

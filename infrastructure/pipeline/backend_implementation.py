@@ -11,6 +11,7 @@ from infrastructure.stages.backend.implementation_agent import BackendImplementa
 from infrastructure.stages.backend.testing import BackendChecks, diagnose_test_defects, require_green
 from infrastructure.stages.backend.test_generation_agent import BackendTestGenerationAgent, api_primitives
 from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
+from infrastructure.shared.agent.repair import repair_once
 from infrastructure.stages.verifier import ReviewGate, repair_feedback, review_summary
 from infrastructure.stages.backend.check_cache import BackendCheckCache
 from infrastructure.shared.models.text import TextModel
@@ -127,6 +128,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             console.show(f"Backend Tests | {rid}", action)
             try:
                 tests = generator.run(requirement_context(tree, rid), primitives, accounts, feedback=feedback,
+                                      prior=report["requirements"],
                                       attempts=max_test_generation_attempts, max_turns=max_turns)
             except Exception as error:
                 tests = {"status": "FAILED", "files": [], "diagnostics": str(error)}
@@ -287,15 +289,17 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 repairs = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
                 entry["repair_iterations"] = repairs
                 remaining = {layer: max(0, limit - repairs[layer]) for layer, limit in budgets.items()}
+                pending = None
                 while True:
                     current = api_primitives(primitives)
                     if current != checked_contracts:
+                        pending = None
                         checked_contracts = deepcopy(current)
                         if not generate_tests(rid, primitives, entry):
                             entry["status"] = "TEST_GENERATION_FAILED"
                             break
                         suite = {"http_tests": entry["test_generation"]["files"]}
-                    failure = validation_failure(rid, primitives, entry)
+                    failure = pending or validation_failure(rid, primitives, entry)
                     if failure is None:
                         entry["status"] = "COMPLETE"
                         entry.pop("error", None)
@@ -319,8 +323,18 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                                        "instruction": "Implement these newly recovered HTTP contracts."},
                                       console=console, max_turns=max_turns, resume=True)
                         continue
-                    result = agent.run({**suite, **feedback, "iteration": entry["repair_iterations"][layer]},
-                                       console=console, max_turns=max_turns, resume=True)
+                    result, changed = repair_once(agent, {**suite, **feedback,
+                        "iteration": entry["repair_iterations"][layer]}, root=output, layer="backend",
+                        design_changes=design.setdefault("changes", []), console=console, max_turns=max_turns,
+                        retry=pending is not None)
+                    if not changed and layer != "obligation":
+                        if pending or not remaining[layer]:
+                            entry["last_repair"] = {"layer": layer, "reason": "No net change after repair",
+                                                    "status": result["status"]}
+                            break
+                        pending = failure
+                        continue
+                    pending = None
                     entry["changed_files"] = sorted(set(entry.get("changed_files", []))
                                                     | set(result.get("changed_files", [])))
                     if result["status"] == "COMPLETE":
