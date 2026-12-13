@@ -342,18 +342,40 @@ class BackendImplementationAgent(BaseAgent):
         if feedback.get("type") != "http_test_error":
             return message
 
-        remaining = 16_000
+        cases = feedback.get("failed_cases", [])
+        if cases:
+            from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
+            locations = BackendApiSources(self.output_dir)
+            evidence = locations.context([{"requirement_id": self.requirement_id, "primitive": primitive}
+                                          for primitive in self.primitives])
+            message += "\nCurrent route and DB source locations: " + json.dumps(
+                evidence["primitives"], ensure_ascii=False)
+            budget = 6000
+            for ref, excerpt in evidence["excerpts"].items():
+                text = str(excerpt)[:min(1600, budget)]
+                message += f"\n{ref} (excerpt):\n{text}"
+                budget -= len(text)
+                if not budget:
+                    break
+        remaining = 10_000 if cases else 16_000
         workspace = self.output_dir.resolve()
-        for relative in feedback.get("http_tests", []):
+        files = feedback.get("http_tests", [])
+        targets = [(case["file"], case["line"]) for case in cases if case["file"] in files]
+        for relative, line in targets or [(name, None) for name in files]:
             path = workspace / relative
             try:
                 if not path.resolve().is_relative_to(workspace):
                     continue
                 with path.open(encoding="utf-8") as source:
-                    content = source.read(remaining + 1)
+                    if line:
+                        from itertools import islice
+                        content = "".join(islice(source, max(0, line - 3), line + 40))[:3500]
+                    else:
+                        content = source.read(remaining + 1)
             except (OSError, UnicodeError):
                 continue
-            message += f"\n\nRead-only HTTP test source ({relative}):\n{content[:remaining]}"
+            location = f"{relative}:{line}, excerpt" if line else relative
+            message += f"\n\nRead-only HTTP test source ({location}):\n{content[:remaining]}"
             if len(content) > remaining:
                 message += "\n[Test source truncated. Use read_file if more lines are needed.]"
             remaining -= min(len(content), remaining)

@@ -92,10 +92,13 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         context["related_implementation"] = sources.context(related)
         if authorization:
             context["authorization_matrix"] = authorization_context(tree, rid)
-        if design["requirements"].get(rid, {}).get("status") != "COMPLETE":
+        record = design["requirements"].get(rid, {})
+        context["contract_status"] = ("confirmed" if record.get("status") == "COMPLETE" else
+                                      "partial" if record.get("primitives") else "missing")
+        if context["contract_status"] != "confirmed":
             context["design_fallback"] = "Implement directly from this requirement and its scenarios. " \
                 "Use supplied HTTP contracts/tests where available and inspect existing APIs before adding routes. " \
-                "Record unresolved requirements honestly; missing design does not remove business obligations."
+                "List unresolved assumptions in the summary. Correct accepted contracts only through the shared design tools."
         return context
 
     budgets = settings.repair_budgets()
@@ -203,7 +206,8 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 }
             return "test", "TEST_FAILED", {
                 "type": "http_test_error", "error": str(error).split(": ", 1)[0],
-                "diagnostics": result["output"][-12000:],
+                "failed_cases": result.get("failed_cases", [])[:3],
+                "diagnostics": result["output"][-1500:] if result.get("failed_cases") else result["output"][-12000:],
                 "instruction": "Fix the backend against the accepted API contract and the read-only HTTP tests.",
             }
         if missing:

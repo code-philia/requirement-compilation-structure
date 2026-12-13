@@ -41,8 +41,20 @@ BACKEND_RULES += EVIDENCE_RULES + """
 Declare direct effects on API and DB access primitives. The host tracks
 inherited_obligations separately. Do not redeclare guard-only reads as business
 callees. Keep direct reads even when a guard uses the same field.
+For write APIs compare omitted, null and blank inputs separately with defaults,
+server-generated fields, uniqueness scope and rejection behavior. Include source or
+explicit assumption for inferred constraints in preconditions. Keep response fields,
+error codes and postconditions consistent across existing consumers.
 """
-UI_RULES += EVIDENCE_RULES
+UI_RULES += EVIDENCE_RULES + """
+Distinguish explicit constants, screenshot samples and runtime values. Screenshots
+guide layout, never freeze business values from examples. Use supported API bindings
+and derivations. Report missing sources instead of inventing values. Match input
+constraints to API required fields, defaults and nullability, accounting for values
+supplied by the system. Read-only acceptance tests clarify observable behavior.
+Record conflicting sources and impact. Never silently change tests or treat running
+code as a new business rule.
+"""
 
 
 def field_evidence(schema, *effects):
@@ -64,6 +76,8 @@ def schema_inventory(schema, requirement, primitives=()):
     relevant = field_evidence(schema, requirement.get("db_obligation", requirement.get("obligation")),
                               *requirement.get("inherited_obligations", {}).values(),
                               *(p.get("data_obligation") for p in primitives))
-    return {name: {"description": table.get("description", ""), "fields": {
+    return {name: {"description": table.get("description", ""),
+                   **({"unique_constraints": table["unique_constraints"]} if table.get("unique_constraints") else {}),
+                   "fields": {
         field: relevant.get(f"{name}.{field}", {k: col[k] for k in ("type", "nullable", "references") if k in col})
         for field, col in table["fields"].items()}} for name, table in schema["entities"].items()}

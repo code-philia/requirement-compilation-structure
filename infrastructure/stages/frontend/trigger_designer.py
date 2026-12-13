@@ -7,7 +7,7 @@ from infrastructure.stages.frontend.primitive_links import frontend_consumers
 from infrastructure.stages.frontend.ui_primitives import page_candidates
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
-    is_id_list,
+    ACTION_RULE, API_ACTION, UI_ACTION, NAVIGATION_ACTION, is_id_list,
     verify_obligation_conservation,
     validate_trigger,
     validate_trigger_framework,
@@ -19,7 +19,23 @@ from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
 
 
-# Trigger Design Prompt (with retry support)
+TRIGGER_EXAMPLE = {
+    "triggers": {"TR-LOGIN-SUBMIT": {
+        "source": "UI-LOGIN-SUBMIT", "event": "click", "read": ["identifier", "password"],
+        "action": [
+            {"kind": UI_ACTION, "ui": "UI-LOGIN-ERROR",
+             "description": "If required fields are empty show errors, stay here and stop without a request."},
+            {"kind": API_ACTION, "api": "api-login",
+             "description": "Send only valid input. On rejection, display the returned error."},
+            {"kind": NAVIGATION_ACTION, "page": "PAGE-HOME", "description": "On success, open home"}],
+        "write": ["loginError"]}},
+    "step_triggers": {"STEP-LOGIN": ["TR-LOGIN-SUBMIT"]},
+    "reuse_triggers": ["TR-LOAD-SESSION"],
+}
+
+PROPOSAL_RULE = ("Return only these top-level keys: " + ", ".join(TRIGGER_EXAMPLE) +
+                 ". unresolved_bindings is input only. Never echo it or invent missing bindings.")
+
 TRIGGER_DESIGN_PROMPT_BASE = UI_RULES + """Design ordered trigger actions for the requirement and its steps using the supplied UI,
 pages and APIs. Cover every required API. Reuse accepted triggers by ID where applicable.
 Start from requirement_description and each ordered Given/When/Then in scenarios.
@@ -35,28 +51,17 @@ action runs. Read variables come from the supplied bindings in the relevant UI c
 Write variables are the state actually changed by the action.
 
 Describe the data sources for API inputs and how the UI handles success and failure.
-Allowed action kinds are api, ui and navigation only. Express validation through
-guard and action descriptions, including behavior on failure. Order validation before mutations.
+""" + ACTION_RULE + """ Order validation before mutations.
 Each persistent step write needs its real API action linked to that step. Missing
 api_writes entries are unknown. Do not add mutations to read-only or negative paths.
-Use unresolved_bindings as open questions. Preserve supported local derivations.
+Preserve supported local derivations.
 Do not call extra APIs for a pure observation or repeat an earlier mutation. Make conditional UI changes and navigation explicit,
 including when the user stays on the current page after failure. Preserve the source
 behavior and accepted action order when reusing a shared trigger.
 
+""" + PROPOSAL_RULE + """
 Return a JSON object:
-{
-  "triggers": {
-    "TR-LOGIN-SUBMIT": {
-      "source":"UI-LOGIN-SUBMIT","event":"click","read":["identifier","password"],
-      "action":[{"kind":"api","api":"api-login","description":"Send the form values. On rejection, display the returned error."},
-                {"kind":"navigation","page":"PAGE-HOME","description":"On success, open home"}],
-      "write":["loginError"]
-    }
-  },
-  "step_triggers":{"STEP-LOGIN":["TR-LOGIN-SUBMIT"]},
-  "reuse_triggers":["TR-LOAD-SESSION"]
-}
+""" + json.dumps(TRIGGER_EXAMPLE, ensure_ascii=False) + """
 
 Each API action names an available api ID. Each UI action names an existing ui element ID.
 Each navigation action names an existing page ID or ui element ID in a structured field.
@@ -219,7 +224,7 @@ class TriggerDesigner:
                     target={"artifact": "ui_triggers", "requirement_id": rid},
                     response_contract="Return step_triggers for every step of this requirement and all required "
                                       "trigger definitions or their accepted reuse IDs. For an updated trigger, "
-                                      "return its complete definition and preserve its accepted source and event.")
+                                      "return its complete definition and preserve its accepted ID, source and event. Keep unaffected trigger IDs and step mappings.")
             if self.console:
                 self.console.show(f"Trigger Designer | {rid} | Proposal rejected",
                                   f"Repair rounds used: {attempt}/{max_repairs}\n"
@@ -235,8 +240,8 @@ class TriggerDesigner:
         """Expand the sparse model output to the trigger framework's proposal shape."""
         if not isinstance(proposal, dict):
             raise ValueError("Trigger proposal must be an object")
-        if unknown := proposal.keys() - {"triggers", "step_triggers", "reuse_triggers", "requirement_triggers"}:
-            raise ValueError(f"Unknown trigger proposal fields: {sorted(unknown)}")
+        if unknown := proposal.keys() - TRIGGER_EXAMPLE.keys() - {"requirement_triggers"}:
+            raise ValueError(f"Unknown trigger proposal fields: {sorted(unknown)}. {PROPOSAL_RULE}")
         proposed = proposal.get("triggers", {})
         step_map = proposal.get("step_triggers")
         reused = proposal.get("reuse_triggers", proposal.get("requirement_triggers", []))

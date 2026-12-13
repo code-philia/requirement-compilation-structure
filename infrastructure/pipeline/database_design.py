@@ -11,7 +11,7 @@ from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool
 from infrastructure.shared.debugging_integration import get_debug_session
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCHEMA_RULES, schema_issues
-from infrastructure.shared.project.authentication import contract, schema_entities
+from infrastructure.shared.project.authentication import contract, schema_entities, database_auth_context
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record, normalize_inference
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
 from infrastructure.stages.requirements.data import source_data_records
@@ -97,7 +97,7 @@ Source data is mapped to the final locked schema in a separate phase.
 
     def build_user_prompt(self, input):
         prompt = super().build_user_prompt(input)
-        prompt["template_auth"] = self.authentication
+        prompt["template_auth"] = database_auth_context(self.authentication, baseline=True)
         prompt["root_seed_data"] = self.root_data
         return prompt
 
@@ -184,6 +184,7 @@ def map_startup_data(schema, inserts):
         return
     agent = StartupDataAgent(schema, inserts, persist=inserts.save)
     agent.run({"task": "Map source data to the locked database schema",
+               "startup_evidence": inserts.startup_context(),
                "source_data": [inserts.seed_sources[key] for key in sorted(missing)]},
               max_turns=load_compiler_config().agent_max_turns)
 
@@ -217,6 +218,9 @@ Identify gaps:
 
 ONLY add what is clearly needed by these requirements.
 Do NOT remove existing entities/fields.
+Before finish_schema review source-backed states, defaults, compound uniqueness and FK scope.
+Explain changed assumptions, conflicts and affected relationships in reason with exact
+requirement or ER source_refs. Use retrieve_entity before changing existing constraints.
 Call finish_schema when done reviewing this batch.
 """
 
@@ -446,6 +450,9 @@ by the description outside the scenarios. Explain these in reason. Mark uses_req
 explicitly. The compiler adds shared guard reads once at requirement scope.
 Do not copy inherited guard reads into step or handler lists. Preserve independent
 business effects on the same columns, e.g. login, logout or a role lookup.
+In reason distinguish navigation-only behavior, local derivations (name inputs),
+and persistent actions (identify the effect and its source). Use existing_ir_rows
+for rows, allowed_root_seed_ids for insert source_refs. Never duplicate bootstrap users.
 For each requirement:
 1. Analyze description and scenarios
 2. Identify table.field symbols READ (existing values needed)
@@ -462,19 +469,18 @@ Call record_database_review for each requirement.
 After all requirements, call finish_batch_obligations.
 """
 
+    def requirement_input(self, node):
+        return {"id": node["id"], "name": node.get("name"), "description": node.get("description", {}),
+                "scenarios": node.get("scenarios", []), "source_data": node.get("data"),
+                "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
+                "workflow_evidence": self.workflow_by_requirement.get(node["id"], {}),
+                "startup_evidence": self.inserts.startup_context()}
+
     def build_user_prompt(self, input):
         prompt = super().build_user_prompt(input)
         if self.cursor < len(self.batch_nodes):
             node = self.batch_nodes[self.cursor]
-            prompt["current_requirement"] = {
-                "id": node["id"],
-                "name": node.get("name"),
-                "description": node.get("description", {}),
-                "scenarios": node.get("scenarios", []),
-                "source_data": node.get("data"),
-                "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
-                "workflow_evidence": self.workflow_by_requirement.get(node["id"], {})
-            }
+            prompt["current_requirement"] = self.requirement_input(node)
             prompt["progress"] = f"{self.cursor + 1}/{len(self.batch_nodes)}"
         return prompt
 
@@ -529,7 +535,7 @@ After all requirements, call finish_batch_obligations.
 
         if self.cursor < len(self.batch_nodes):
             node = self.batch_nodes[self.cursor]
-            next_requirement = {key: node[key] for key in ("id", "name", "description", "scenarios", "data") if key in node}
+            next_requirement = self.requirement_input(node)
         else:
             next_requirement = "call finish_batch_obligations"
         return {"recorded": requirement_id, "next": next_requirement, "normalized_startup_refs": aliases}
@@ -713,10 +719,19 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
             )
 
         # === Phase 3: Lock schema ===
+        issues = schema_issues(schema)
+        schema["er_design"]["lock_review"] = {
+            "issues": issues,
+            "entities_without_source_refs": [name for name, entity in schema["entities"].items()
+                                             if not entity.get("source_refs")],
+            "constraint_changes": [i for i, entry in enumerate(schema.get("decisions", []))
+                                   if {"fields", "unique_constraints"} & entry.get("previous_definition_delta", {}).keys()],
+        }
+        if issues:
+            save_json(schema_path, schema)
+            raise ValueError(f"Schema has unresolved issues: {issues}")
         schema["locked"] = True
         schema["er_design"]["phase"] = "locked"
-        if schema_issues(schema):
-            raise ValueError(f"Schema has unresolved issues: {schema_issues(schema)}")
         save_json(schema_path, schema)
         # Use debugging module checkpoint
         if debug_session:

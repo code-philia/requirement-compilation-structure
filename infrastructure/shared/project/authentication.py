@@ -14,7 +14,7 @@ ENTITIES = set(FIXED_AUTH_ENTITIES)
 BOOTSTRAP = "backend/src/auth/bootstrap.ts"
 MANAGED_BOOTSTRAP = "// Managed predefined-login accounts. Credentials come from source or local bootstrap."
 LOCAL_CREDENTIALS = "backend/data/predefined-login.json"
-POLICY = """template_auth is an EDITABLE INITIAL REFERENCE, not a mandatory authentication contract.
+DATABASE_POLICY = """template_auth is an EDITABLE INITIAL REFERENCE, not a mandatory authentication contract.
 Requirements, ER and source account facts take precedence over every example name, table,
 field, endpoint, login identifier, role, user type, page and route in this reference.
 Reuse working mechanics where appropriate; adapt or replace them when source evidence requires it.
@@ -31,7 +31,9 @@ DATABASE IMPLEMENTATION: SQL and the starter backend/src/auth/initialize.ts, boo
 with that final schema. Adapt bootstrap columns, account IDs, SQL queries and initialization
 ordering together; do not silently initialize an undeclared fallback auth table. Source credentials
 must remain usable, hashed appropriately, with source-required memberships initialized consistently.
-BACKEND: design before implementation. Inspect actual auth code, not just these initial API examples.
+"""
+
+POLICY = DATABASE_POLICY + """BACKEND: design before implementation. Inspect actual auth code, not just these initial API examples.
 You may edit app.ts, auth/, public registration extensions, guards and session handlers. Keep one
 coherent authentication path and propagate interface changes to callers. Login verifies identity;
 resolve business scope separately unless source explicitly requires a login-context selection.
@@ -113,6 +115,17 @@ def protected_api_contract(output=None):
         'resolver':'Implement authorize/repository from the DB handoff. Resolver returns {allowed:true, scope} or {allowed:false}; scope type and predicates are application-defined. No default grants or business policy table is supplied.',
         'public_entry':'backend/src/auth-extensions.ts: registerPublicApis(app, connection)',
         'default_boundary':'app.ts session guard protects business /api routes; login and explicit public extensions mount first.'}
+
+
+def database_auth_context(auth, *, baseline=False):
+    """Supply only identity storage and bootstrap facts to database tasks."""
+    keys = ("enabled", "predefined_login", "editable", "bootstrap_accounts", "backend_helpers",
+            "request_session_read", "tables")
+    context = {key: auth[key] for key in keys if key in auth}
+    if baseline and auth["enabled"]:
+        context["reference_schema"] = auth.get("reference_schema", {})
+        context["policy"] = DATABASE_POLICY
+    return context
 
 
 def base_contract():

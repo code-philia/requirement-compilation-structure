@@ -20,7 +20,10 @@ Author complete TypeScript node:test files in test_directory. Choose the filenam
 scenario grouping, fixtures and assertions. Cover each accepted API primitive with at least one
 successful real HTTP call. Use the requirement's Given/When/Then, pre/postconditions, input/output
 schemas and canonical database facts to choose valid inputs and independently expected outcomes.
-Additional cases may cover important documented alternatives or failures.
+Reuse the supplied support helpers and local fixture helpers. Preserve distinct scenario
+assertions for shared API IDs. For documented input boundaries, authorization scope,
+and rejected mutations assert the exact outcome and absence of unwanted writes.
+After successful mutations verify persisted state through a fresh read where observable.
 
 Import createContractTest from ../../support/contract.js in a direct child of test_directory
 (adjust the relative import only if needed). In each test, call createContractTest(t, import.meta.url).
@@ -180,7 +183,7 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
             seen.add(api["id"])
         if self.messages:
             message = {"latest_host_feedback": feedback or {"type": "api_contract_changed"},
-                       "accepted_api_primitives": apis, "instruction": "Edit the tests in this conversation and resubmit."}
+                       "accepted_api_primitives": apis, "instruction": "Preserve every valid failing assertion. For a proven test defect record the old expectation and source evidence for the correction in a test comment. Never relax expectations to match a failing implementation. Resubmit."}
             self.messages.append({"role": "user", "content": json.dumps(message, ensure_ascii=False)})
         else:
             entity_names = {symbol.split(".", 1)[0] for p in primitives for symbol in fields(p)}

@@ -5,6 +5,12 @@ describing how UI events trigger actions (API calls or local UI updates).
 """
 
 
+API_ACTION, UI_ACTION, NAVIGATION_ACTION = "api", "ui", "navigation"
+ACTION_KINDS = (API_ACTION, UI_ACTION, NAVIGATION_ACTION)
+ACTION_RULE = ("Allowed action kinds: " + ", ".join(ACTION_KINDS) +
+               ". Validation uses guard or a ui action with a real ui target. "
+               "Show errors, stay on the page and skip requests on invalid input.")
+
 # Trigger Primitive Schema
 TRIGGER_PRIMITIVE_SCHEMA = {
     "type": "object",
@@ -35,7 +41,7 @@ TRIGGER_PRIMITIVE_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["api", "ui", "navigation"]},
+                    "kind": {"type": "string", "enum": list(ACTION_KINDS)},
                     "api": {"type": "string", "description": "Backend API ID (for kind=api)"},
                     "ui": {"type": "string", "description": "UI element ID to update (for kind=ui)"},
                     "page": {"type": "string", "description": "Page ID to navigate to (for kind=navigation)"},
@@ -90,14 +96,15 @@ def validate_trigger(trigger: dict, ui_elements: dict, backend_apis: dict, pages
     if source_id not in ui_elements:
         raise ValueError(f"Trigger {trigger['id']} references non-existent UI element: {source_id}")
 
-    # Validate actions
+    invalid = [f"triggers.{trigger['id']}.action[{idx}].kind" for idx, action in enumerate(trigger["action"])
+               if not isinstance(action, dict) or action.get("kind") not in ACTION_KINDS]
+    if invalid:
+        raise ValueError(f"{', '.join(invalid)}: {ACTION_RULE}")
     for idx, action in enumerate(trigger["action"]):
-        label = f"Trigger {trigger['id']} action {idx}"
-        if not isinstance(action, dict) or action.get("kind") not in ("api", "ui", "navigation"):
-            raise ValueError(f"{label} must be an object of kind api, ui or navigation")
+        label = f"triggers.{trigger['id']}.action[{idx}]"
         kind = action["kind"]
-        targets = {"api": backend_apis} if kind == "api" else {"ui": ui_elements}
-        if kind == "navigation":
+        targets = {"api": backend_apis} if kind == API_ACTION else {"ui": ui_elements}
+        if kind == NAVIGATION_ACTION:
             targets = {key: records for key, records in (("page", pages), ("ui", ui_elements)) if key in action}
             if not targets:
                 raise ValueError(f"{label} needs 'page' (page ID) or 'ui' (element ID); a route in description is insufficient")

@@ -13,6 +13,11 @@ from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
 
 # Obligation Analysis Prompt
+DATA_KEYS = ("var", "api", "db", "access", "constraints", "dtype", "derivation")
+DATA_RULE = ("Allowed data entry keys: " + ", ".join(DATA_KEYS) +
+             ". Nullability comes from the contract. Do not copy nullable into data entries.")
+
+
 OBLIGATION_ANALYSIS_PROMPT = UI_RULES + """Bind the assigned UI elements to data needed by the requirement and its scenarios.
 Read requirement_description and the ordered Given/When/Then in scenarios first.
 Use ui_elements, backend_apis and database_schema to realize the required behavior.
@@ -46,6 +51,7 @@ Return a JSON object with only nonempty element records:
   }
 }
 
+""" + DATA_RULE + """
 Each variable gives var and, when bound to an API, api in the form API_ID.input.path
 or API_ID.output.path. Supply dtype for local and derived values or when the API contract
 does not specify a single type. Add constraints only for source-backed UI validation.
@@ -235,11 +241,11 @@ class UIObligationPropagator:
             obligation = {"data": [], "user_read": [], "user_write": [], "api_mapping": {}, "db_mapping": {}}
             mode = ui_elements.get(eid, {}).get("mode", [])
             variables = set()
-            for item in declared:
+            for index, item in enumerate(declared):
                 if not isinstance(item, dict) or not isinstance(item.get("var"), str) or not item["var"].strip():
                     raise ValueError(f"{eid}: every data entry needs a variable name")
-                if unknown := item.keys() - {"var", "api", "db", "access", "constraints", "dtype", "derivation"}:
-                    raise ValueError(f"{eid}: unknown data keys {sorted(unknown)}")
+                if unknown := item.keys() - set(DATA_KEYS):
+                    raise ValueError(f"{eid}.data[{index}]: unknown data keys {sorted(unknown)}. {DATA_RULE}")
                 var = item["var"]
                 if var in variables:
                     raise ValueError(f"{eid}: variable {var} is declared more than once")

@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from infrastructure.shared.agent import AgentTool
 from infrastructure.utils.files import save_json
+from .recall import fair_ids
 from .trigger_primitives import validate_trigger, validate_trigger_framework, extract_control_flow_obligations
 from .ui_primitives import layout_elements, parse_api_binding, validate_ui_element
 
@@ -45,6 +46,8 @@ def frontend_consumers(tree, ui, triggers, rid, extra_trigger_ids=()):
     owners = set(direct_owners)
     related_triggers = {}
     for owner, ids in triggers.get("requirements", {}).items():
+        if owner == rid:
+            continue
         for tid in ids:
             trigger = definitions.get(tid, {})
             used = {action.get("api") for action in trigger.get("action", []) if action.get("kind") == "api"}
@@ -56,12 +59,36 @@ def frontend_consumers(tree, ui, triggers, rid, extra_trigger_ids=()):
                 owners.add(owner)
                 related_triggers[tid] = trigger
     owners.discard(rid)
-    selected = sorted(owners, key=lambda owner: (owner not in direct_owners, owner))[:6]
-    requirements = {owner: {key: value if key in {"requirement_id", "requirement_name"} else str(value)[:1200]
-                            for key, value in tree.design_source(owner).items()} for owner in selected}
-    selected_triggers = sorted(related_triggers, key=lambda tid: (
-        tid not in trigger_ids and related_triggers[tid].get("source") not in elements, tid))[:16]
+    ranked = sorted(owners, key=lambda owner: (owner not in direct_owners, owner))
+    selected = ranked[:6]
+    requirements = {}
+    groups = []
+    for owner in selected:
+        source = tree.design_source(owner)
+        ids = triggers.get("requirements", {}).get(owner, [])
+        matched = [tid for tid in ids if tid in related_triggers]
+        groups.append(sorted(matched, key=lambda tid: (
+            tid not in trigger_ids, related_triggers[tid].get("source") not in elements)))
+        # Keep complete associated steps, without slicing a serialized object in mid-field.
+        step_ids = getattr(tree, "own_steps", {}).get(owner, [])
+        linked_steps = [sid for sid in step_ids if set(triggers.get("steps", {}).get(sid, [])) & set(matched)]
+        scenarios = source["scenarios"]
+        detail = {"scenarios": scenarios}
+        if len(scenarios) > 1200 and linked_steps:
+            detail = {"linked_steps": [tree.steps[sid] for sid in linked_steps],
+                      "other_step_ids": sorted(set(step_ids) - set(linked_steps))}
+        requirements[owner] = {
+            "requirement_name": source["requirement_name"],
+            "match": "shared_element_or_trigger" if owner in direct_owners else "shared_api",
+            "shared_elements": sorted(elements.intersection(ui["requirements"].get(owner, []))),
+            "trigger_ids": matched,
+            "requirement_description": source["requirement_description"],
+            **detail,
+        }
+    selected_triggers = fair_ids(groups, 16)
     return {"requirements": requirements,
+            "candidate_count": len(ranked), "omitted_owners": ranked[6:],
+            "omitted_triggers": sorted(related_triggers.keys() - set(selected_triggers)),
             "triggers": {tid: related_triggers[tid] for tid in selected_triggers},
             "instruction": "Preserve these consumers when changing shared UI, state, API clients or triggers. "
                            "Update affected call sites together using the supplied contracts."}
@@ -140,7 +167,22 @@ class FrontendLinks:
                 "instruction": "Update affected trigger bindings if needed and implement the changed behavior. "
                                "The host will revisit other affected requirements."}
 
-        return [AgentTool("update_frontend_primitive", "Correct existing UI bindings or trigger behavior and notify all consumers.",
+        def inspect(kind, primitive_id):
+            if kind == "requirement" and primitive_id in self.tree.requirements:
+                return {"source": self.tree.design_source(primitive_id),
+                        "elements": self.ui["requirements"].get(primitive_id, []),
+                        "triggers": self.triggers["requirements"].get(primitive_id, [])}
+            collection = {"ui": self.ui["elements"], "trigger": self.triggers["triggers"],
+                          "api": self.apis, "page": self.ui["pages"]}.get(kind, {})
+            if primitive_id not in collection:
+                raise ValueError(f"Unknown {kind} ID {primitive_id}")
+            return collection[primitive_id]
+
+        return [AgentTool("read_frontend_primitive", "Look up an exact accepted ID, including omitted consumers.",
+            {"type": "object", "properties": {"kind": {"type": "string",
+                "enum": ["requirement", "page", "ui", "trigger", "api"]}, "primitive_id": {"type": "string"}},
+             "required": ["kind", "primitive_id"], "additionalProperties": False}, inspect),
+            AgentTool("update_frontend_primitive", "Correct existing UI bindings or trigger behavior and notify all consumers.",
             {"type": "object", "properties": {"kind": {"type": "string", "enum": ["ui", "trigger"]},
                 "primitive_id": {"type": "string"}, "changes": {"type": "object"}, "reason": {"type": "string"}},
              "required": ["kind", "primitive_id", "changes", "reason"], "additionalProperties": False}, update)]

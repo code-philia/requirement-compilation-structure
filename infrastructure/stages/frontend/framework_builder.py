@@ -9,10 +9,10 @@ from difflib import get_close_matches
 import json
 
 from infrastructure.stages.obligations import UI_RULES
-from infrastructure.stages.backend.primitive_links import fields
+from .recall import page_matches, related_ui
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.ui_primitives import (
-    APP_SHELL_ROOT,
+    APP_SHELL_ROOT, ROOT_TYPES, ROOT_RULE,
     layout_elements,
     page_candidates,
     validate_ui_framework,
@@ -30,10 +30,11 @@ from .screenshot_guidance import SCREENSHOT_GUIDANCE, shared_layout_image_record
 
 
 # Phase 1 Prompt: UI Framework Construction
-FRAMEWORK_ANALYSIS_PROMPT = UI_RULES + """Design the UI structure needed to carry out the requirement's scenarios.
+FRAMEWORK_ANALYSIS_PROMPT = UI_RULES + ROOT_RULE + "\n" + """Design the UI structure needed to carry out the requirement's scenarios.
 Give users an entry to each required page or dialog and include the controls and feedback
 states needed to complete actions and see their results. Read requirement_description
-and the ordered Given/When/Then in scenarios. Use API responses to decide which
+and the ordered Given/When/Then in scenarios. Use requests in api_contracts to align
+required input markers and validation. Use responses to decide which
 data-backed fields the UI exposes. Include search/filter controls, pagination, form
 actions, status and error states when required.
 """ + SCREENSHOT_GUIDANCE + """
@@ -42,7 +43,9 @@ and static props. Give required controls stable element IDs. Group visual detail
 do not need independent behavior or data as props on their enclosing component.
 
 Inspect existing_pages, relevant_pages and dependency_ui before introducing a route or
-control. Use shared_layout as the authoritative reference for application chrome.
+control. An element shown in a relevant page tree is omitted from dependency_ui.
+Recall lists are partial. Reuse a matching accepted ID. Do not invent IDs for omitted items.
+Use shared_layout as the authoritative reference for application chrome.
 When the current source supports a persistent app header or sidebar for the first time,
 declare the evidenced regions in new_elements with parent UI-APP-SHELL. The compiler
 creates that root on demand and resolves its screenshot evidence. Each direct child
@@ -126,8 +129,6 @@ class UIFrameworkBuilder:
             "proposal_failures": {}
         }
 
-        # Simple index for retrieval
-        self.page_texts = {}  # {page_id: searchable_text}
 
     def build(self, arc_dir):
         """Build UI framework for all leaf requirements.
@@ -190,37 +191,27 @@ class UIFrameworkBuilder:
             for pid, page in candidates.items()
         ]
 
-        # 2. Semantic search for relevant pages
-        relevant_pages = {}
-        if self.framework["pages"]:
-            # Handle description field (can be dict or string)
-            description = requirement.get("description", "")
-            desc_text = description.get("text", "") if isinstance(description, dict) else str(description)
-            query = requirement["name"] + " " + desc_text
-            similar_page_ids = self._search_similar_pages(query, top_k=3)
-
-            for page_id in similar_page_ids:
-                page = self.framework["pages"][page_id]
-                relevant_pages[page_id] = {
-                    **page,
-                    "element_tree": build_element_tree(self.framework, page["root"])
-                }
-
-        # Recall all data-related requirements in addition to explicit dependencies.
-        own_apis = set(self.backend.get("requirements", {}).get(rid, []))
-        symbols = set().union(*(fields(self.backend["apis"][aid]) for aid in own_apis if aid in self.backend["apis"]))
-        related = set(dependencies)
-        for owner, api_ids in self.backend.get("requirements", {}).items():
-            if owner != rid and (own_apis.intersection(api_ids) or any(
-                    symbols & fields(self.backend["apis"].get(aid, {})) for aid in api_ids)):
-                related.add(owner)
-        page_owners = dict.fromkeys(owner for page in candidates.values() for owner in page.get("requirements", []))
-        selected = [owner for owner in dict.fromkeys([*page_owners, *sorted(related)])
-                    if owner in related and owner in self.framework["requirements"]][:6]
-        dependency_ids = list(dict.fromkeys(eid for owner in selected
-                                           for eid in self.framework["requirements"][owner]))[:48]
+        hits = page_matches(self.framework["pages"], str(source), dependencies)
+        relevant_pages = {pid: {**self.framework["pages"][pid],
+                                "element_tree": build_element_tree(self.framework, self.framework["pages"][pid]["root"])}
+                          for pid in hits[:3]}
         shared = layout_elements(self.framework)
-        # Keep insertion order for the root and major regions, then favor task-specific IDs.
+        selected, dependency_ids, recall = related_ui(
+            self.framework, self.backend, self.schema, rid, source, dependencies, hits[:3], shared)
+        recall["omitted_pages"] = hits[3:]
+        # A full element definition is sent once, even if the element also belongs to a recalled page.
+        outlined = set()
+
+        def collect(node):
+            if node:
+                outlined.add(node["id"])
+                for child in node["children"]:
+                    collect(child)
+
+        for page in relevant_pages.values():
+            collect(page["element_tree"])
+        recall["omitted_elements"] = sorted(set(recall["omitted_elements"]) - outlined)
+        # Keep the root and major regions, then favor task-specific IDs.
         query = str(source).casefold()
         shared_ids = sorted(shared, key=lambda eid: (
             eid != APP_SHELL_ROOT and shared[eid].get("parent") != APP_SHELL_ROOT,
@@ -228,11 +219,13 @@ class UIFrameworkBuilder:
                 eid, shared[eid].get("prop", {}).get("label"),
                 shared[eid].get("prop", {}).get("target_route")) if value),
         ))[:48]
+        recall["omitted_shared_elements"] = sorted(shared.keys() - set(shared_ids))
 
         return {
             "existing_pages": existing_pages,
+            "recall": recall,
             "relevant_pages": relevant_pages,
-            "dependency_ui": {eid: self.framework["elements"][eid] for eid in dependency_ids if eid not in shared},
+            "dependency_ui": {eid: self.framework["elements"][eid] for eid in dependency_ids if eid not in outlined},
             "related_requirements": {owner: self.tree.requirements[owner]["name"] for owner in selected},
             "shared_layout": {"root": APP_SHELL_ROOT, "accepted": bool(shared),
                               "elements": [self._shared_element(shared[eid]) for eid in shared_ids]},
@@ -247,7 +240,8 @@ class UIFrameworkBuilder:
     def _analyze_requirement(self, context, rid):
         """Use LLM to analyze requirement and generate UI proposal."""
 
-        api_responses = {aid: {"signature": api.get("signature"), "response": api.get("response")}
+        api_contracts = {aid: {"signature": api.get("signature"), "response": api.get("response"),
+                               **({"request": api["request"]} if api.get("request") else {})}
                          for aid in self.backend.get("requirements", {}).get(rid, [])
                          if (api := self.backend.get("apis", {}).get(aid)) is not None}
 
@@ -262,7 +256,7 @@ class UIFrameworkBuilder:
                 "layout_only_images": [image["reference"] for image in shared_images],
             }}
         payload = {**self.tree.design_source(rid),
-                   "api_responses": api_responses, **context,
+                   "api_contracts": api_contracts, **context,
                    "_images": [*attachments, *shared_images]}
 
         feedback = {}
@@ -276,7 +270,6 @@ class UIFrameworkBuilder:
                 errors = validate_ui_framework(candidate, self.tree.requirements)["errors"]
                 if not errors:
                     self.framework.update(candidate)
-                    self._update_index(proposal)
                     return
             except ModelRequestError as error:
                 if not error.retryable:
@@ -319,6 +312,12 @@ class UIFrameworkBuilder:
         for key in ("reuse_pages", "reuse_elements", "requirement_elements", "layout_pages"):
             if not all(isinstance(value, str) and value.strip() for value in proposal.get(key, [])):
                 raise ValueError(f"{key} must contain element or page IDs")
+
+        nested = [f"new_elements[{i}].type ({item.get('id')})"
+                  for i, item in enumerate(proposal.get("new_elements", []))
+                  if isinstance(item, dict) and item.get("type") in ROOT_TYPES and item.get("parent") is not None]
+        if nested:
+            raise ValueError(f"{', '.join(nested)}: {ROOT_RULE}")
 
         for update in proposal.get("update_elements", []):
             if not isinstance(update, dict) or not isinstance(update.get("id"), str):
@@ -443,33 +442,3 @@ class UIFrameworkBuilder:
                                       rid: list(dict.fromkeys([*created_shared, *updated_shared]))}}
         candidate["requirements"] = {**self.framework["requirements"], rid: list(dict.fromkeys(assigned))}
         return candidate
-
-    def _update_index(self, proposal):
-        """Update search index with new pages."""
-        for page in proposal.get("new_pages", []):
-            page_id = page["id"]
-            # Build searchable text
-            search_text = page["name"] + " " + page["route"]
-            self.page_texts[page_id] = search_text
-
-    def _search_similar_pages(self, query, top_k=3):
-        """Simple text-based similarity search for pages.
-
-        Returns:
-            List of page IDs sorted by relevance
-        """
-        if not self.page_texts:
-            return []
-
-        # Simple scoring: count matching words
-        query_words = set(query.lower().split())
-        scores = []
-
-        for page_id, page_text in self.page_texts.items():
-            page_words = set(page_text.lower().split())
-            overlap = len(query_words & page_words)
-            if overlap > 0:
-                scores.append((page_id, overlap))
-
-        scores.sort(key=lambda x: x[1], reverse=True)
-        return [page_id for page_id, score in scores[:top_k]]

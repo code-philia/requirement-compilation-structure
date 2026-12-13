@@ -140,6 +140,11 @@ PAGE_SCHEMA = {
 }
 
 
+ROOT_TYPES = ("page", "layout")
+ROOT_RULE = ("Only page and layout roots have parent=null. For nested containers preserve parent, "
+             "use type=container and put rendering details in component. Check all siblings too.")
+
+
 def validate_ui_element(element: dict) -> None:
     """Validate a single UI element against the schema."""
     required_fields = ["id", "type", "parent", "mode"]
@@ -161,12 +166,12 @@ def validate_ui_element(element: dict) -> None:
         raise ValueError(f"Element {element['id']} parent must be an element ID or null")
 
     # Validate parent reference
-    root_type = element["type"] in ("page", "layout")
+    root_type = element["type"] in ROOT_TYPES
     if not root_type and element["parent"] is None:
         raise ValueError(f"Non-page element {element['id']} must have a parent")
 
     if root_type and element["parent"] is not None:
-        raise ValueError(f"Root element {element['id']} must have parent=null")
+        raise ValueError(f"{element['id']}.type: {ROOT_RULE}")
     if "slot" in element and (not isinstance(element["slot"], str) or not element["slot"].strip()):
         raise ValueError(f"Element {element['id']} slot must be a nonempty shared region key")
 

@@ -15,8 +15,8 @@ values shared across related rows; omit columns only when DDL can supply them. J
 columns may use JSON objects/arrays. Use numbers for numeric SQLite storage and strings
 for TEXT, including exact decimals stored as TEXT. Preserve exact business identifiers.
 locator is a non-null primary/unique key (possibly composite), repeated in values.
-source_refs cites root SEED IDs or requirement/scenario IDs and specific test/evidence
-locations. reason explains the semantic mapping, derived FK/support rows and any
+source_refs requires a matching root SEED ID. Requirement, scenario and evidence
+references are optional supporting context only. reason explains the semantic mapping, derived FK/support rows and any
 assumptions. Reuse the same row ID to replace its complete definition; use remove
 only to consolidate or retract a row with a documented reason.
 Account secrets must stay in the dedicated authentication bootstrap, never in IR.
@@ -70,6 +70,7 @@ class InsertIR:
             "version": 1, "rows": {}, "requirement_reviews": {}, "changes": []}
         managed = {ref: account["id"] for account in contract(arc_dir.parent).get("bootstrap_accounts", [])
                    for ref in account.get("source_refs", [])}
+        self.bootstrap_sources = managed
         self.seed_sources = {}
         for row in source_data_records(raw, root_only=True):
             if row["lifecycle"] != "SEED" or row["entity"] == "test account":
@@ -130,11 +131,21 @@ class InsertIR:
         self.save()
         return {"removed": id}
 
+    def startup_context(self):
+        """Separate evidence that authorizes inserts from references to existing rows."""
+        return {
+            "allowed_root_seed_ids": sorted(self.source_ids - self.document.get("source_dispositions", {}).keys()),
+            "existing_ir_rows": {key: row["entity"] for key, row in self.document["rows"].items()},
+            "bootstrap_source_to_account": self.bootstrap_sources,
+            "scenario_data": "Scenario, test and action-created facts alone never authorize startup inserts.",
+        }
+
     def assertion(self, row):
         id, entity = row["id"], row["entity"]
         if not (set(row["source_refs"]) & (self.source_ids - self.document.get("source_dispositions", {}).keys())):
-            raise ValueError(f"{id}: startup rows require a root data SEED reference. "
-                             "Use a prior UI action or report a prerequisite gap for scenario data.")
+            allowed = sorted(self.source_ids - self.document.get("source_dispositions", {}).keys())
+            raise ValueError(f"{id}: missing root SEED in source_refs. Eligible IDs: {allowed}. "
+                             "Only use a matching source. Otherwise omit the row.")
         table = self.schema["entities"].get(entity)
         if table is None:
             raise ValueError(f"{id}: unknown table {entity}")

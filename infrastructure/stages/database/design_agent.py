@@ -268,6 +268,13 @@ class DatabaseDesignAgent(BaseAgent):
             return {'unchanged':name,'fields':list(updated['fields']),
                 'references':references,
                 'next_action':'Definition is retained. Advance to the next needed table or completion rather than repeating it.'}
+        prior = {}
+        if current and current.get("unique_constraints", []) != updated.get("unique_constraints", []):
+            prior["unique_constraints"] = current.get("unique_constraints", [])
+        prior_fields = {field: spec for field, spec in current.get("fields", {}).items()
+                        if spec != updated["fields"].get(field)}
+        if prior_fields:
+            prior["fields"] = prior_fields
         self.schema["entities"][name] = updated
         references = normalize_references(self.schema)
         references['normalized'] = syntax_changes+references['normalized']
@@ -276,7 +283,9 @@ class DatabaseDesignAgent(BaseAgent):
             if change not in history:
                 history.append(change)
         self.schema.setdefault("decisions", []).append({"entity": name, "reason": reason,
-            "source_refs": source_refs, "requirement": self.input.get("requirement", {}).get("id")})
+            "source_refs": source_refs, "requirement": self.input.get("requirement", {}).get("id"),
+            **({"previous_definition_delta": prior} if prior else {}),
+            "added_fields": sorted(updated["fields"].keys() - current.get("fields", {}).keys())})
         self.persist()
         return {"saved": name, "fields": list(updated["fields"]), 'references':references,
             'next_action':'Keep saved definitions. Continue with other tables; normalized references need no resubmission. Resolve pending choices before finish_schema.'}

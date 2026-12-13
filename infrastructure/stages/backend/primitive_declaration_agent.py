@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 import re
 from .primitive_links import LINK_INSTRUCTION
+from .design_evidence import visual_tools
 from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
@@ -157,9 +158,12 @@ class PrimitiveDeclarationAgent(BaseAgent):
             ]
         }
 
+        if self.images:
+            prompt["visual_references"] = [{"reference": item["reference"], "name": item.get("name", "")}
+                                           for item in self.images]
         if self.links:
             prompt["related_design"] = self.links.context(self.requirement_id, self.get_primitives())
-        return json.dumps(prompt, ensure_ascii=False, indent=2)
+        return json.dumps(prompt, ensure_ascii=False, separators=(",", ":"))
 
     def build_tools(self) -> list[AgentTool]:
         """Build tools for declaring primitives."""
@@ -306,7 +310,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
                     "requirement_id": {"type": "string", "description": "Owner from target.requirement_id."},
                     "primitive_id": {"type": "string", "description": "ID from target.primitive_id."}},
                  "required": ["requirement_id", "primitive_id"], "additionalProperties": False}, reuse))
-        return tools
+        return tools + visual_tools(self)
 
     def get_primitives(self) -> list:
         """Get all declared primitives."""

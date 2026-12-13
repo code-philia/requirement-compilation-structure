@@ -25,7 +25,7 @@ from infrastructure.utils.files import read_source, normalize_newlines
 from infrastructure.utils.presentation.console import DemoConsole
 
 
-from infrastructure.shared.project.authentication import contract
+from infrastructure.shared.project.authentication import contract, DATABASE_POLICY, database_auth_context
 
 WIRING = (
     "backend/src/db/client.ts", "backend/src/db/initialize.ts", "backend/src/db/setup.ts",
@@ -113,7 +113,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         self.inserts = InsertIR(arc_dir, schema, raw, read_artifact(arc_dir, ir_path.name))
         self.design_repair_allowed = False
         from infrastructure.pipeline.database import table_batches
-        self.authentication = contract(arc_dir.parent)
+        self.authentication = database_auth_context(contract(arc_dir.parent))
         self.batches = table_batches(schema)
         paths = set(WIRING) | {f'backend/src/db/{kind}/{name}.sql'
             for name in schema['entities'] for kind in ('tables', 'seeds')}
@@ -131,7 +131,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         files.replaceable_files = {p for p in paths if p.endswith('.sql')}
         self.design = DatabaseDesignAgent(schema, {}, mode='implementation',
             persist=lambda: save_json(arc_dir / 'db_schema.json', schema))
-        rules = self.authentication.get("policy", "")
+        rules = DATABASE_POLICY if self.authentication["enabled"] else ""
         super().__init__(rules + DATA_RULES + IMPLEMENTATION_RULES, files, self.check_database, **options)
 
     def build_tools(self):
@@ -312,7 +312,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         if self.batch_index < len(self.batches):
             raise ValueError('Implement the remaining schema batches before reading root data')
         self.root_read = True
-        return {'template_auth': self.authentication,
+        return {'template_auth_enabled': self.authentication['enabled'],
             'request_session_read': self.schema.get('request_session_read'),
             'authorization_requirements': [rid for rid, review in self.inserts.document['requirement_reviews'].items()
                 if review.get('authorization', {}).get('required')],

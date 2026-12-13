@@ -5,6 +5,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from .primitive_links import CONTRACT_FIELDS, LINK_INSTRUCTION
+from .design_evidence import visual_tools, check_required
 from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
@@ -199,13 +200,16 @@ class PrimitiveCompletionAgent(BaseAgent):
             prompt["authorization_matrix"] = matrix
             prompt["instructions"].append(AUTHORIZATION_INSTRUCTION)
 
+        if self.images:
+            prompt["visual_references"] = [{"reference": item["reference"], "name": item.get("name", "")}
+                                           for item in self.images]
         if self.links:
             prompt["related_design"] = self.links.context(self.requirement_id, self.declared_primitives)
         return prompt
 
     def propose_completion(self, task):
         """Apply independently usable completion records with the native handlers."""
-        if self.links:
+        if self.links or self.images:
             # The completion pass can see declarations from requirements designed later.
             return
         if not 1 <= len(self.declared_primitives) <= 12:
@@ -298,6 +302,8 @@ class PrimitiveCompletionAgent(BaseAgent):
                     raise ValueError(f"Supply a JSON object for {key}.")
                 elif key.endswith("_schema") and {"precondition", "postcondition"} & value.keys():
                     raise ValueError(f"Close {key} before supplying precondition or postcondition as tool arguments.")
+                if key.endswith("_schema"):
+                    check_required(value, f"{primitive_id}.{key}")
             draft = {**drafts.get(primitive_id, {}), **submitted}
             if missing := [key for key in required if key not in draft]:
                 drafts[primitive_id] = draft
@@ -436,7 +442,7 @@ class PrimitiveCompletionAgent(BaseAgent):
 
             related_tools[-1] = replace(update_tool, handler=update_and_refresh)
             tools.extend(related_tools)
-        return tools
+        return tools + visual_tools(self)
 
     def get_completed_primitives(self) -> list:
         """Get all completed primitives."""

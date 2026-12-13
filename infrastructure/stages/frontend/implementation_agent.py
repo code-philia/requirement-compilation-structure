@@ -72,6 +72,8 @@ and shared components.
 - If implementation reveals an incorrect UI binding or trigger contract, use
   update_frontend_primitive to record the correction and update its related call sites.
   Preserve all related_consumers when editing shared components or API clients.
+  Use read_frontend_primitive to inspect omitted owners or triggers by exact ID.
+  Include unresolved evidence conflicts, affected behavior and both sources in the finish summary.
 - In a repair batch, address the host's reported failure and submit the edits immediately
   for the next check. For a shared name or export mismatch, update the affected call sites
   together. Use analyze_build_errors only if the host's build feedback lacks the diagnostic
@@ -168,7 +170,7 @@ class FrontendImplementationAgent(BaseAgent):
                 "elements": [self._element_constraints(element) for element in self.ui_elements.values()],
                 "triggers": [{key: trigger[key] for key in
                               ("id", "source", "event", "guard", "read", "action", "write", "control_flow_obligations")
-                              if trigger.get(key)}
+                              if key in trigger and trigger[key] is not None}
                              for trigger in self.triggers.values()],
                 "canonical_fields": self.canonical_fields,
                 "inherited_obligations": self.inherited_obligations,
@@ -193,17 +195,22 @@ class FrontendImplementationAgent(BaseAgent):
         if self.images:
             prompt["_images"] = self.images
         if self.shared_layout:
+            if not self.shared_layout["editable"]:
+                action = "Reuse the shared shell without editing it."
+            elif (self.output_dir / SHELL_COMPONENT).is_file():
+                action = "Update only assigned regions of the existing AppShell and preserve other consumers."
+            else:
+                action = f"Before finishing, create {SHELL_COMPONENT} with a named AppShell export accepting children."
             prompt["shared_layout"] = {
                 **self.shared_layout,
                 "component_file": SHELL_COMPONENT,
-                "instruction": "The compiler mounts AppShell around routes assigned to this layout. "
-                               "Export AppShell accepting children, render the children once and keep business pages "
+                "instruction": action + " The compiler mounts AppShell around assigned routes. "
+                               "The shell renders children once. Keep business pages "
                                "free of their own app chrome. Use the existing route registry for links, derive "
                                "selection from the current route and keep unresolved destinations inactive until "
                                "registered. If adapting an older Application that renders default chrome itself, "
                                "honor hideDefaultNavigation when the shared wrapper is active. Keep relevant "
-                               "session and logout behavior when moving existing chrome. Only a layout "
-                               "contributor (or the first consumer when the file is missing) may edit AppShell.",
+                               "session and logout behavior when moving existing chrome.",
             }
         if self.design_warnings:
             prompt["design_warnings"] = self.design_warnings
