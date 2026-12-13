@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from infrastructure.shared.project.build_cache import WorkspaceBuildCache
 from infrastructure.shared.agent.files import EXCLUDED
@@ -62,7 +62,15 @@ def verify_application(output, builds=None):
                             with urlopen(base + "/api/health", timeout=3) as response:
                                 if response.status != 200:
                                     raise ValueError("Health endpoint did not return 200")
-                            with urlopen(base + "/", timeout=3) as response:
+                            # Probe the public page as a browser navigation. Some
+                            # applications also expose a JSON view at GET / and
+                            # select the response using Accept and Fetch Metadata.
+                            homepage = Request(base + "/", headers={
+                                "Accept": "text/html,application/xhtml+xml",
+                                "Sec-Fetch-Dest": "document",
+                                "Sec-Fetch-Mode": "navigate",
+                            })
+                            with urlopen(homepage, timeout=3) as response:
                                 if response.status != 200 or "text/html" not in response.headers.get("Content-Type", ""):
                                     raise ValueError("Application homepage is unavailable")
                             return {"status": "PASSED", "build": "PASSED", "startup": "PASSED",

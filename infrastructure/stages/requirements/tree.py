@@ -85,10 +85,20 @@ class RequirementTree:
             self.leaves.append(ready)
             pending.remove(ready)
 
+    def ancestor_context(self, rid: str) -> list[dict]:
+        """Keep shared rules on parent nodes without importing sibling scenarios."""
+        parents = []
+        while rid in self.parents:
+            rid = self.parents[rid]
+            if self.requirements[rid]["description"]:
+                parents.append(self.requirements[rid])
+        return parents[::-1]
+
     def design_source(self, requirement_id: str) -> dict:
         """Provide the source description and its references alongside the ordered scenarios."""
         node = self.raw[requirement_id]
         return {"requirement_id": requirement_id, "requirement_name": node.get("name", ""),
+                "ancestor_context": self.ancestor_context(requirement_id),
                 "requirement_description": node.get("description", ""),
                 "scenarios": self.concatenated_steps(requirement_id)}
 

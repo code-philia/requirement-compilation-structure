@@ -15,7 +15,8 @@ from infrastructure.shared.project.authentication import contract, schema_entiti
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record, normalize_inference
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
 from infrastructure.stages.requirements.data import source_data_records
-from infrastructure.stages.requirements.images import input_file, attach_images
+from infrastructure.stages.requirements.images import input_file, attach_images, node_images
+from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 
@@ -26,9 +27,8 @@ def er_sources(input_dir):
     conventional = [root / "reference/er/model.mmd", root / "er/model.mmd", root / "model.mmd"]
     paths = [path for path in conventional if path.is_file()]
     if not paths:
-        paths = sorted(root.rglob("*.mmd"))
-    if not paths:
-        raise ValueError("Database design needs er/model.mmd or reference/er/model.mmd")
+        paths = sorted(path for folder in ("reference/er", "er")
+                       for path in (root / folder).rglob("*.mmd") if path.is_file())
     return {path.relative_to(root).as_posix(): input_file(root, path.relative_to(root).as_posix()).read_text(encoding="utf-8-sig")
         for path in paths}
 
@@ -51,7 +51,7 @@ def collect_requirement_nodes(raw):
 
 def identify_top_modules(raw):
     """Get top-level modules (ROOT's direct children)."""
-    return raw.get("children", [])
+    return raw.get("children") or [raw]
 
 
 def collect_module_descendants(module):
@@ -64,7 +64,7 @@ def collect_module_descendants(module):
 
 def obligation_batches(raw):
     for module in identify_top_modules(raw):
-        nodes = [node for node in collect_module_descendants(module) if node.get("type") == "ATOMIC"]
+        nodes = [node for node in collect_module_descendants(module) if not node.get("children")]
         if nodes:
             yield module, nodes
 
@@ -115,6 +115,10 @@ def build_baseline_schema(sources, root_data, arc_dir, authentication):
         }
     }
 
+    if not sources:
+        schema["er_design"]["baseline_summary"] = "No ER supplied. Design persistence from module requirements."
+        return schema
+
     agent = BaselineSchemaAgent(
         schema=schema,
         sources=sources,
@@ -149,7 +153,9 @@ class StartupDataAgent(DatabaseDesignAgent):
 
     def build_system_prompt(self):
         return INSERT_RULES + """
-Map the supplied startup data evidence to the locked schema. Evidence can be prose,
+Map the supplied startup data evidence to the locked schema.
+For root_description, include every explicitly provided initial account or record.
+If no initial content is specified, finish without inserting anything. Evidence can be prose,
 structured records, or observed partial fields. Resolve entity and field aliases by
 meaning against retrieve_entity; preserve source business values and provenance.
 Use an existing compatible row when available. Emit only schema-bound insertion rows
@@ -179,18 +185,21 @@ lifecycle instead of preloading it. Call finish_startup_data once every source i
 
 def map_startup_data(schema, inserts):
     missing = inserts.missing_sources()
-    if not missing:
+    if not missing and not inserts.root_description:
         inserts.validate()
         return
     agent = StartupDataAgent(schema, inserts, persist=inserts.save)
     agent.run({"task": "Map source data to the locked database schema",
                "startup_evidence": inserts.startup_context(),
+               "root_description": inserts.root_description,
                "source_data": [inserts.seed_sources[key] for key in sorted(missing)]},
               max_turns=load_compiler_config().agent_max_turns)
 
 
 class SchemaRefinementAgent(DatabaseDesignAgent):
     """Refine schema based on a batch of requirements (one module)."""
+
+    allow_empty_schema = True
 
     def __init__(self, schema, sources, batch_nodes, visuals, stored, **options):
         super().__init__(schema, sources, mode="er", **options)
@@ -204,6 +213,10 @@ class SchemaRefinementAgent(DatabaseDesignAgent):
 SCHEMA REFINEMENT - MODULE BATCH
 
 Reviewing {len(self.batch_nodes)} requirements from one module to refine schema.
+If er_sources is empty, construct the schema incrementally from global rules, startup
+facts and this module. Reuse existing canonical tables across modules. Without a
+login starter, design any required credentials, sessions and ownership from source.
+A purely presentational module may finish without introducing any entities.
 
 Analyze:
 1. Requirements descriptions and scenarios
@@ -258,9 +271,10 @@ Call finish_schema when done reviewing this batch.
         return {"visual_evidence": evidence}
 
 
-def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir):
+def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir, *, root_facts, authentication):
     """Refine schema by processing each top-level module."""
     modules = identify_top_modules(raw)
+    root_context = RequirementTree(raw).requirements[raw["id"]]
 
     console = DemoConsole(False)
     console.show("Schema Refinement", f"Processing {len(modules)} top-level modules")
@@ -283,6 +297,9 @@ def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir):
 
         try:
             agent.run({
+                "global_requirements": root_context if module is not raw else {},
+                "template_auth": {"enabled": authentication["enabled"]},
+                "root_seed_data": root_facts if not sources else [],
                 "task": f"Review module '{module_name}' requirements and refine schema if needed"
             }, max_turns=load_compiler_config().agent_max_turns)
         except Exception as error:
@@ -326,7 +343,7 @@ REVIEW_FIELDS = {
     "entities": {**STRINGS, "description": "Canonical tables supporting this requirement, including startup-only tables when relevant."},
     "rows": {**STRINGS, "description": "IR row IDs satisfying startup prerequisites."},
     "uses_request_session": {"type": "boolean", "description": "True if any action uses the shared request session guard, including session restore or logout. False for login-only, anonymous or UI-only behavior."},
-    "read": {**STRINGS, "description": "Canonical reads for handlers and their actual callees: include login, authorization, and business reads. The compiler separately adds the shared request guard reads."},
+    "read": {**STRINGS, "description": "Canonical reads for handlers and their actual callees: include login, authorization, and business reads. Only the supplied request_session_read fields are inherited when uses_request_session is true."},
     "write": {**STRINGS, "description": "All table.field symbols the production backend inserts, updates or deletes for this requirement, including through other modules."},
     "reason": {**STRING, "description": "Feature-level design. State what is persisted (and where), computed, externally supplied, or kept only in UI state, plus how startup prerequisites are met."},
     "assumptions": {**STRINGS, "description": "Values or relationships inferred from evidence. Empty when directly supported."},
@@ -447,12 +464,15 @@ Provide step_obligations for EVERY supplied step ID, including pure observations
 no DB access. Assign actual effects of the action and its resulting display, excluding
 Given setup. Requirement read/write include the union of steps plus effects required
 by the description outside the scenarios. Explain these in reason. Mark uses_request_session
-explicitly. The compiler adds shared guard reads once at requirement scope.
+explicitly. The compiler adds only these shared guard reads at requirement scope:
+{self.schema.get("request_session_read", [])}. If empty, include all required session
+and identity lookups directly in step and requirement reads.
 Do not copy inherited guard reads into step or handler lists. Preserve independent
 business effects on the same columns, e.g. login, logout or a role lookup.
 In reason distinguish navigation-only behavior, local derivations (name inputs),
 and persistent actions (identify the effect and its source). Use existing_ir_rows
 for rows, allowed_root_seed_ids for insert source_refs. Never duplicate bootstrap users.
+A .description ID refers only to explicit initial content in the root requirement.
 For each requirement:
 1. Analyze description and scenarios
 2. Identify table.field symbols READ (existing values needed)
@@ -551,6 +571,7 @@ After all requirements, call finish_batch_obligations.
 def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
                                   authorization_by_requirement, workflow_by_requirement, authentication):
     """Record obligations for all requirements, organized by module."""
+    tree = RequirementTree(raw)
     batches = list(obligation_batches(raw))
 
     console = DemoConsole(False)
@@ -582,6 +603,7 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
 
         try:
             agent.run({
+                "ancestor_context": tree.ancestor_context(atomic_nodes[0]["id"]),
                 "task": f"Record obligations for module '{module_name}'"
             }, max_turns=load_compiler_config().agent_max_turns)
         except Exception as error:
@@ -640,10 +662,8 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
                 for ref, item in stored.items() if isinstance(item, dict)}
     visuals = {}
     for node in nodes:
-        description = node.get("description", {})
-        if isinstance(description, dict):
-            refs = [item.get("reference") for item in description.get("ui", []) if isinstance(item, dict)]
-            visuals[node["id"]] = {ref: analyzed[ref] for ref in refs if ref in analyzed}
+        refs = [image["reference"] for image in node_images(node)]
+        visuals[node["id"]] = {ref: analyzed[ref] for ref in refs if ref in analyzed}
 
     evidence = compile_evidence(raw, input_dir)
     authentication = contract(arc_dir.parent)
@@ -656,7 +676,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
 
     # Check cache
     signature = source_fingerprint({
-        "version": "schema_insert_ir_v15_shared_obligations",
+        "version": "schema_insert_ir_v16_optional_er",
         "evidence": design_input,
         "requirements": nodes,
         "er": sources,
@@ -669,7 +689,8 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
     if schema_path.is_file():
         previous = read_artifact(arc_dir, schema_path.name)
         design = previous.get("er_design", {})
-        if design.get("startup_sha256") == signature and previous.get("locked") and not schema_issues(previous):
+        if (design.get("startup_sha256") == signature and previous.get("locked")
+                and not previous.get("design_failures") and not schema_issues(previous)):
             schema = previous
             document = read_artifact(arc_dir, ir_path.name) if ir_path.is_file() else None
             inserts = InsertIR(arc_dir, schema, raw, document)
@@ -687,7 +708,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
 
     if schema is None:
         # === Phase 1: Build baseline schema ===
-        console.show("Phase 1: Baseline Schema", "Converting ER and startup data into a schema")
+        console.show("Phase 1: Baseline Schema", "Convert ER evidence" if sources else "Start from requirements without ER")
         root_facts = [{**record, "properties": {key: value for key, value in record["properties"].items()
                        if key != "password"}} for record in source_data_records(raw, root_only=True)
                       if record["lifecycle"] == "SEED" and record["entity"] != "test account"]
@@ -701,14 +722,15 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
         debug_session = get_debug_session()
         if debug_session:
             debug_session.checkpoint(
-                "Baseline schema: Convert ER and startup evidence",
-                task="Baseline schema", action="Convert ER and startup evidence",
+                "Baseline schema: Initialize available schema evidence",
+                task="Baseline schema", action="Initialize available schema evidence",
                 status="GREEN", entities=len(schema["entities"])
             )
 
         # === Phase 2: Refine schema by modules ===
         console.show("Phase 2: Schema Refinement", "Processing modules to complete schema")
-        schema = refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir)
+        schema = refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir,
+                                          root_facts=root_facts, authentication=authentication)
         save_json(schema_path, schema)
         # Use debugging module checkpoint
         if debug_session:
@@ -785,7 +807,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
             task="Database design", action="Complete three-phase database design",
             status="GREEN",
             entities=list(schema["entities"]),
-            reviewed=len([n for n in nodes if n.get("type") == "ATOMIC"]),
+            reviewed=len(inserts.document["requirement_reviews"]),
             insert_rows=len(inserts.document["rows"])
         )
 

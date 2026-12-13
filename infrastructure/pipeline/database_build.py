@@ -34,7 +34,7 @@ WIRING = (
 )
 
 IMPLEMENTATION_RULES = INSERT_RULES + '''Implement the complete reviewed database in ONE conversation.
-The schema already considers the full ER, all requirements, authorization/process evidence
+The schema already considers any supplied ER, all requirements, authorization/process evidence
 and source startup facts. Use next_schema_batch to obtain complete definitions; implement
 the supplied DDL files in dependency order, batching independent writes. Then call read_root_data
 to obtain the reviewed IR inventory and source authentication facts. Fetch IR rows by table
@@ -43,7 +43,9 @@ required pre-existing test data. Preserve source values, all accounts and member
 hash credentials securely using actual code or explicitly supplied helpers. Scenario-created
 records are not startup seeds. Keep the reviewed design unless initialization proves a defect.
 When template_auth.enabled is false, implement only source-required identity data in the
-reviewed schema. When enabled, reuse the compiler's bootstrap accounts and their IDs.
+reviewed schema. For accounts explicitly provided in root_description, initialize secure
+password hashes consistent with the intended login implementation, never plaintext.
+When enabled, reuse the compiler's bootstrap accounts and their IDs.
 Before adapting authentication bootstrap/memberships, use read_database_review for the
 relevant authorization_requirements. Preserve its subject/role/resource/action/scope and
 policy key mappings. Implement all referenced authorization IR rows; existing source grants
@@ -313,13 +315,14 @@ class DatabaseBuildAgent(DatabaseFileAgent):
             raise ValueError('Implement the remaining schema batches before reading root data')
         self.root_read = True
         return {'template_auth_enabled': self.authentication['enabled'],
+            'root_description': self.inserts.root_description,
             'request_session_read': self.schema.get('request_session_read'),
             'authorization_requirements': [rid for rid, review in self.inserts.document['requirement_reviews'].items()
                 if review.get('authorization', {}).get('required')],
             'insert_inventory': {row['id']: row['entity'] for row in self.inserts.document['rows'].values()},
             'instruction': 'Read IR rows by table with read_insert_rows. Implement their exact values. '
                 'Read relevant authorization reviews with read_database_review before adapting '
-                'account/role/membership mappings. Bootstrap accounts are inserted before business seed SQL.'}
+                'account/role/membership mappings. Only an enabled starter supplies bootstrap accounts.'}
 
     def finish(self):
         result = super().finish()

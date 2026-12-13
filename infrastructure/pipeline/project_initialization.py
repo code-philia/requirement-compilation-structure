@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import shutil
 
-from infrastructure.pipeline.requirements import load_requirements
+from infrastructure.pipeline.requirements import load_requirements, login_mode
 from infrastructure.stages.requirements.images import build_image_catalog, compress_references
 from infrastructure.utils.files import save_json, save_text
 from infrastructure.utils.presentation.console import DemoConsole
@@ -19,10 +19,7 @@ def project_initialization(input_dir: Path, output_dir: Path, pause: bool = Fals
     # Parse before touching the workspace so invalid requirements or images fail early.
     requirements = load_requirements(input_dir / "requirements.yaml")
     from infrastructure.shared.project.authentication import ensure_login_mode, publish
-    if predefined_login is None:
-        predefined_login = requirements.get("predefined_login", True)
-    if not isinstance(predefined_login, bool):
-        raise ValueError("requirements.predefined_login must be true or false")
+    predefined_login = login_mode(requirements, predefined_login)
     ensure_login_mode(output_dir, predefined_login)
     catalog = build_image_catalog(requirements, input_dir)
     try:

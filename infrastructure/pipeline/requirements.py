@@ -55,3 +55,12 @@ def load_requirements(path: Path) -> dict:
     validate(root)
     RequirementTree(root)
     return root
+
+
+def login_mode(root: dict, override: bool | None = None) -> bool:
+    """Keep the versioned bundle default. Plain requirement trees own their authentication."""
+    if override is None:
+        override = root.get("predefined_login", "spec_version" in root)
+    if not isinstance(override, bool):
+        raise ValueError("requirements.predefined_login must be true or false")
+    return override

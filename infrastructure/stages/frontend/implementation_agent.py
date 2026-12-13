@@ -53,8 +53,8 @@ and shared components.
 - Trace the scenario's Given/When/Then through the route and trigger. Implement the
   relevant loading, empty, success and error states. Keep the existing selectors, routes
   and shared navigation relied on by other requirements.
-- Treat acceptance_specs as read-only evidence of what users can do and observe. The
-  host populates the database with the supplied test data. Render data returned by the
+- Treat supplied acceptance_specs as read-only evidence. When empty, use requirements
+  and scenarios directly. Do not generate E2E tests or assume test fixtures. Render data returned by the
   real API and submit actual user inputs through it. Never hardcode fixture credentials,
   record IDs, observed rows, or expected results in production code. Do not special-case
   the test runner, fake request results, or edit tests. Build behavior that works for

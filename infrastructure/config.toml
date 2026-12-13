@@ -12,7 +12,7 @@
 build_repair_iterations = 5
 
 # Only confirmed violations consume this budget in verifier repair mode.
-obligation_repair_iterations = 1
+obligation_repair_iterations = 5
 
 # Repairs after backend HTTP or frontend E2E failures. Confirmed defects in generated
 # backend tests consume an independent test-authoring counter with this same limit.

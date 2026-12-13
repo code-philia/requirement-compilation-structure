@@ -22,6 +22,8 @@ class SourceTests:
         self.files, self.unmatched = {}, []
         self.specs = []
 
+        if self.source.is_symlink():
+            raise ValueError("Source tests directory must not be a symlink")
         if self.source.is_dir():
             for path in sorted(self.source.rglob('*')):
                 parts = path.relative_to(self.source).parts

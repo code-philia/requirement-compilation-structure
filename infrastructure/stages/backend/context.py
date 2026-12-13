@@ -85,6 +85,8 @@ def requirement_context(tree, rid: str) -> dict:
     review = getattr(tree, "database_designs", {}).get(rid, {})
     steps = getattr(tree, "db_obligations", {}).get("steps", {})
     return {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
+        **({} if getattr(tree, "backend_evidence", {}).get("enabled")
+           else {"ancestor_context": tree.ancestor_context(rid)}),
         "source_description": tree.raw[rid].get("description", ""),
         "db_obligation": review.get("direct_obligation", getattr(tree, "db_obligations", {}).get("requirements", {}).get(rid, {})),
         "inherited_obligations": review.get("inherited_obligations", {}),

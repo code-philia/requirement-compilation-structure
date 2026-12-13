@@ -19,9 +19,14 @@ source_refs requires a matching root SEED ID. Requirement, scenario and evidence
 references are optional supporting context only. reason explains the semantic mapping, derived FK/support rows and any
 assumptions. Reuse the same row ID to replace its complete definition; use remove
 only to consolidate or retract a row with a documented reason.
-Account secrets must stay in the dedicated authentication bootstrap, never in IR.
+Never put account secrets or password hashes in IR. Use non-secret identifiers and
+profile fields. Credential initialization is handled at implementation time.
 Map every explicit root business SEED by its ID, including noncanonical labels.
-Only root data SEED records authorize startup rows. Cite one of their IDs for each
+Only allowed_root_seed_ids authorize startup rows. If root_description is supplied,
+its source ID may be used ONLY for explicitly required initial content, including
+provided accounts. Explain the supporting statement without copying secrets.
+Examples, possible actions and general capabilities never authorize rows.
+Cite one of the eligible IDs for each
 startup row, including a parent or detail strictly required to materialize that seed.
 Map incomplete or prose root data to the canonical schema, keeping known values and
 inferring only necessary keys and relationships. Use defaults or NULL where suitable.
@@ -64,7 +69,8 @@ def stored_value(field, value):
 class InsertIR:
     def __init__(self, arc_dir, schema, raw, document=None):
         from infrastructure.stages.requirements.tree import RequirementTree
-        self.step_ids = RequirementTree(raw).own_steps
+        tree = RequirementTree(raw)
+        self.step_ids = tree.own_steps
         self.arc_dir, self.schema = arc_dir, schema
         self.document = document if document is not None else {
             "version": 1, "rows": {}, "requirement_reviews": {}, "changes": []}
@@ -80,6 +86,14 @@ class InsertIR:
                        "properties": {key: value for key, value in row["properties"].items() if key != "password"}}
             self.seed_sources[row["id"]] = row
         self.source_ids = set(self.seed_sources)
+        # Plain trees can declare initial content in prose. Unlike structured
+        # SEED records, a description alone never requires an insertion.
+        self.root_description = {}
+        text = tree.requirements[raw["id"]]["description"]
+        if "spec_version" not in raw and not raw.get("data") and text.strip():
+            ref = raw["id"] + ".description"
+            self.root_description = {"id": ref, "text": text}
+            self.source_ids.add(ref)
 
     def save(self):
         save_json(self.arc_dir / "db_insert_ir.json", self.document)
@@ -100,7 +114,7 @@ class InsertIR:
                 if source and (row["id"] == ref or source["entity"] not in self.schema["entities"]
                                or row["entity"] == source["entity"]):
                     covered.add(ref)
-        return self.source_ids - covered
+        return self.seed_sources.keys() - covered
 
     def classify_source(self, id, lifecycle, reason):
         source = self.seed_sources.get(id)

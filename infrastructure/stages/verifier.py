@@ -208,8 +208,12 @@ class ReviewGate:
             # Review outages must not suppress the independent execution tests.
             result = {"status": "UNKNOWN", "reason": type(error).__name__, "findings": []}
         violations = [f for f in result["findings"] if f["status"] == "VIOLATED"]
-        repeated = any({f["id"] for f in old["findings"] if f["status"] == "VIOLATED"}
-                       == {f["id"] for f in violations} for old in history if old.get("repair"))
+        # A check can still fail after an edit. Suppress only a repair already
+        # attempted for the same source and design snapshot.
+        digest = result.get("digest")
+        repeated = digest is not None and any(
+            old.get("repair") and old.get("digest") == digest for old in history
+        )
         repair = bool(violations and mode == "repair" and can_repair and not repeated)
         verdict = {**result, "mode": mode, "repair": repair}
         if not history or history[-1] != verdict:

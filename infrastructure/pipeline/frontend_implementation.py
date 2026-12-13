@@ -302,7 +302,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             else:
                 report["summary"]["skipped"] += 1
             continue
-        requirement = tree.requirements.get(rid, {})
+        requirement = {**tree.requirements[rid], "ancestor_context": tree.ancestor_context(rid)}
         requirement_name = requirement.get("name", rid)
 
         console.show(f'Frontend Implementation | {rid} ({idx}/{len(tree.leaves)})',

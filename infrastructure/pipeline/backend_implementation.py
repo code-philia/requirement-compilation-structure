@@ -19,7 +19,7 @@ from infrastructure.shared.models.text import TextModel
 from infrastructure.shared.agent.feedback import CheckFailure
 from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
 from infrastructure.config import CompilerConfig, load_compiler_config
-from infrastructure.shared.project.authentication import LOCAL_CREDENTIALS
+from infrastructure.shared.project.authentication import LOCAL_CREDENTIALS, contract
 from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.shared.project.authorization_matrix import MATRIX_FILES, publish_authorization_matrix
@@ -38,6 +38,8 @@ def _test_accounts(output, raw):
         if (record["lifecycle"] == "SEED"
                 and all(isinstance(properties.get(key), str) and properties[key] for key in ("username", "password"))):
             source.append({key: properties[key] for key in ("username", "password", "unit") if key in properties})
+    if not contract(output)["enabled"]:
+        return {"bootstrap": None, "source": source}
     bootstrap = None
     username, password = os.getenv("AUTH_BOOTSTRAP_USERNAME"), os.getenv("AUTH_BOOTSTRAP_PASSWORD")
     if username and password:
@@ -87,7 +89,8 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
 
     def source_context(rid, links, sources):
         review = tree.database_designs.get(rid, {})
-        context = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
+        context = {**tree.requirements[rid], "ancestor_context": tree.ancestor_context(rid),
+                   "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
                 **{key: review[key] for key in ("direct_obligation", "inherited_obligations", "obligation", "step_obligations", "assumptions", "authorization", "workflow", "business_prerequisites")
                    if key in review}}
         related = links.related(rid)

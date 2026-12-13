@@ -26,7 +26,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=3000,
         help="Default generated backend port and frontend API proxy target (default: 3000)")
     parser.add_argument("--predefined-login", action=argparse.BooleanOptionalAction, default=None,
-        help="Include the predefined login module (defaults to requirements.predefined_login or true)")
+        help="Include the predefined login module (overrides YAML, default on for versioned bundles only)")
     stages = parser.add_mutually_exclusive_group()
     stages.add_argument("--stage", type=canonical_stage, choices=list(STAGE_MAP), metavar="STAGE",
         help="Restore the previous completed stage checkpoint and run this stage; old substage names alias their merged stage")

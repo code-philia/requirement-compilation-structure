@@ -42,8 +42,10 @@ response, weaken assertions to match implementation, or double-cast through unkn
 The context provides database (the disposable snapshot only), baseURL and account(username?).
 fixturePasswordHash is exported alongside createContractTest for password-based Given records.
 Use the read-only helpers.ts for fixtures and session helpers. When using loginSession, first check
-that its protocol matches the supplied auth contract. Otherwise obtain credentials through account()
-and follow the actual auth contract. Test login by calling its primitive with credentials from account().
+that its protocol matches the supplied auth contract. Use account() only for available source or
+bootstrap accounts. Without one, create isolated Given identities via the designed registration API
+or matching schema fixtures. Follow the actual login/session primitives, including their identifiers.
+authentication.enabled indicates the starter only. Disabled does not rule out application login.
 Keep fixtures independent and avoid relying on a separate test's changes. Do not import implementation,
 reset the database, contact external origins, spawn processes, mock responses, or embed credentials.
 
