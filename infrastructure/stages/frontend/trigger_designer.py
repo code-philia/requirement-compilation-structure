@@ -56,9 +56,13 @@ Describe the data sources for API inputs and how the UI handles success and fail
 Each persistent step write needs its real API action linked to that step. Missing
 api_writes entries are unknown. Do not add mutations to read-only or negative paths.
 Preserve supported local derivations.
-Do not call extra APIs for a pure observation or repeat an earlier mutation. Make conditional UI changes and navigation explicit,
-including when the user stays on the current page after failure. Preserve the source
-behavior and accepted action order when reusing a shared trigger.
+Do not call extra APIs for a pure observation or repeat an earlier mutation.
+Reuse a load trigger only for the same source and event. When distinct triggers share
+an initial read, retain each API action and describe the shared load. Distinguish
+required fresh reads from observing existing state.
+Make conditional UI changes and navigation explicit, including when the user stays
+on the current page after failure. Preserve the source behavior and accepted action
+order when reusing a shared trigger.
 
 """ + PROPOSAL_RULE + """
 Return a JSON object:

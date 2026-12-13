@@ -67,6 +67,9 @@ prop.target_route for later binding. Give a
 home or workbench its source-backed links or shortcuts. Keep routes and navigation
 consistent with the source. Keep static labels and component
 props in prop, and leave data bindings and event behavior for later design phases.
+Preserve each field's source label in prop.label separately from placeholders, required
+markers and validation text. For icon-only actions preserve the accessible name in
+prop.accessibleName when evidenced, without inventing visible text.
 
 Use related_requirements when extending existing UI. Preserve their controls and behavior.
 To incrementally change an existing element, include update_elements entries with id and

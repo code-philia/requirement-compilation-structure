@@ -4,6 +4,8 @@ Provides comprehensive error analysis, global search, and batch fix capabilities
 """
 
 import json
+import posixpath
+import re
 import subprocess
 from pathlib import Path
 from infrastructure.stages.obligations import UI_RULES
@@ -16,6 +18,7 @@ from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WOR
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.stages.requirements.images import attach_images, read_compressed
+from infrastructure.utils.files import read_source
 from .error_analyzer import TypeScriptErrorAnalyzer
 from .screenshot_guidance import SCREENSHOT_GUIDANCE
 from .shared_layout import SHELL_COMPONENT
@@ -28,9 +31,24 @@ controls, state and real backend calls. Preserve the existing app shell, navigat
 and shared components.
 """ + SCREENSHOT_GUIDANCE + """
 - Translate the observed region order, alignment, spacing and visual emphasis into the
-  project's visual language and existing components. Keep controls accessible and usable
-  on narrow and wide screens. Render the observed states through the declared controls
-  and triggers, with the real content driven by application state.
+  project's visual language. Render the observed states from real application data.
+- For new code and repairs, give each focusable field the exact accessible name from
+  props.label or, if missing, its evidenced purpose. Link its visible label via htmlFor
+  and a unique id, a wrapping label or aria-labelledby. If needed, forward aria-label
+  to the actual control. An Arco Form.Item caption or placeholder alone is insufficient.
+  Keep required marks and errors out of the name. Use components/accessibility.tsx
+  helpers when available for Select and required marks. Name icon-only actions from
+  props.accessibleName or their purpose. Support keyboard access and submit once per gesture.
+- Preserve desktop layout. At narrow widths (e.g. 360px) and with long content, keep
+  navigation, fields and actions reachable. Let wrapping headers and toolbars grow
+  (auto or min-height, no fixed height). Let flex/grid items shrink and reflow.
+  Contain wide tables in local scroll regions without clipping the page.
+- Reuse the owner of shared state in the app root, shell, provider or store, including
+  its loading and error states. One shared load can fulfill multiple mount triggers
+  for the same resource, user, parameters and freshness. Avoid duplicate page effects.
+  Preserve required revalidation, explicit refresh and distinct reads. After successful
+  mutations update or invalidate affected state. Discard stale responses on resource or
+  identity changes and isolate data by user.
 - In this React/Arco workspace, Table receives rows through data, and Menu uses
   onClickMenuItem for the selected key and mode="vertical" for a vertical menu. Follow
   existing Arco usage for additional properties.
@@ -80,6 +98,37 @@ and shared components.
   together. Use analyze_build_errors only if the host's build feedback lacks the diagnostic
   needed for the fix.
 """ + IMPLEMENTATION_WORKFLOW
+
+
+# A ranking hint for direct local imports only. Unrecognized modules remain discoverable.
+_LOCAL_IMPORT = re.compile(
+    r"""(?m)^[ \t]*import\s+([^;'"]+?)\s+from\s*['"](\.\.?/[^'"\n]+)['"]"""
+)
+_STATE_SYMBOL = re.compile(r"\b(?:use[A-Z]\w*|\w*(?:Provider|Context|Store|store))\b")
+
+
+def _state_imports(files, roots):
+    for root in roots:
+        if root not in files.available_paths:
+            continue
+        source = files.path(root)
+        if not source.is_file():
+            continue
+        for symbols, specifier in _LOCAL_IMPORT.findall(read_source(source)):
+            if not _STATE_SYMBOL.search(symbols):
+                continue
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(root), specifier))
+            if not path.startswith("frontend/src/") or path == "frontend/src/design-system":
+                continue
+            if path.endswith((".ts", ".tsx", ".js", ".jsx")):
+                if path in files.available_paths:
+                    yield path
+                    continue
+                path = path.rsplit(".", 1)[0]
+            for suffix in (".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"):
+                if path + suffix in files.available_paths:
+                    yield path + suffix
+                    break
 
 
 def merge_excerpts(excerpts):
@@ -206,12 +255,7 @@ class FrontendImplementationAgent(BaseAgent):
             },
         }
         if self.file_tools:
-            prompt["current_sources"] = implementation_sources(self.file_tools, (
-                "frontend/src/App.tsx", "frontend/src/main.tsx", "frontend/src/application.tsx",
-                "frontend/src/navigation.ts", "frontend/src/frame-routing.tsx",
-                "frontend/src/auth/SessionProvider.tsx", "frontend/src/auth/client.ts",
-                "frontend/src/api/client.ts", "frontend/src/ui-api.ts",
-            ) + ((SHELL_COMPONENT,) if self.shared_layout else ()), task)
+            prompt["current_sources"] = implementation_sources(self.file_tools, self._entry_points(), task)
             prompt["existing_source_paths"] = sorted(path for path in self.file_tools.available_paths
                                                      if path.startswith("frontend/src/"))
             inline_specs = {spec["path"]: spec["source"] for spec in self.acceptance_specs if "source" in spec}
@@ -256,6 +300,21 @@ class FrontendImplementationAgent(BaseAgent):
             prompt["repair_feedback"] = task
         return prompt
 
+    def _entry_points(self):
+        """Keep mounted state owners ahead of unrelated pages in the source budget."""
+        roots = ["frontend/src/App.tsx", "frontend/src/main.tsx", "frontend/src/application.tsx"]
+        if self.shared_layout:
+            roots.append(SHELL_COMPONENT)
+        yield from roots
+        yield "frontend/src/navigation.ts"
+        yield from _state_imports(self.file_tools, roots)
+        yield "frontend/src/auth/SessionProvider.tsx"
+        if any(element.get("user_write") or "user_write" in (element.get("mode") or [])
+               or element.get("type") == "select" for element in self.ui_elements.values()):
+            yield "frontend/src/components/accessibility.tsx"
+        yield from ("frontend/src/frame-routing.tsx",
+                    "frontend/src/auth/client.ts", "frontend/src/api/client.ts", "frontend/src/ui-api.ts")
+
     def _implementation_brief(self):
         """Attach a bounded source brief, sharing excerpt bodies across API IDs."""
         apis, excerpts = {}, {}
@@ -298,7 +357,7 @@ class FrontendImplementationAgent(BaseAgent):
                   ("id", "type", "parent", "slot", "component", "mode", "data", "user_read", "user_write", "api_mapping")
                   if element.get(key)}
         props = {key: value for key, value in element.get("prop", {}).items()
-                 if key not in {"style", "className", "width", "size", "layout", "direction", "autoSize"}}
+                 if key not in {"style", "className", "width", "size"}}
         if props:
             result["props"] = props
         if owner := element.get("created_by"):
