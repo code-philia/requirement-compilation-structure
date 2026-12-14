@@ -124,10 +124,12 @@ class PrimitiveDeclarationAgent(BaseAgent):
         )
 
     def build_user_prompt(self, task: dict) -> str:
-        """Build Declaration Stage task prompt."""
+        return json.dumps(self.declaration_input(), ensure_ascii=False, separators=(",", ":"))
+
+    def declaration_input(self, *, include_schema=True):
         req_obligation = self.requirement.get("db_obligation", {})
         prompt = {
-            **schema_context("database_schema", schema_inventory(self.schema, self.requirement)),
+            **(schema_context("database_schema", schema_inventory(self.schema, self.requirement)) if include_schema else {}),
             "task": "Declare API and DB Access primitives with signatures and obligations",
             "requirement": design_requirement(self.requirement_id, self.requirement),
             "requirement_obligation": {
@@ -153,7 +155,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
         if self.links:
             prompt["related_design"] = self.links.context(
                 self.requirement_id, self.get_primitives(), include_instruction=False)
-        return json.dumps(prompt, ensure_ascii=False, separators=(",", ":"))
+        return prompt
 
     def build_tools(self) -> list[AgentTool]:
         """Build tools for declaring primitives."""

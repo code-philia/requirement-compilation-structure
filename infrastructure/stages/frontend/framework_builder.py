@@ -11,6 +11,7 @@ import json
 from infrastructure.stages.obligations import UI_RULES
 from .responsibilities import SCOPE_RULE, assign_rules, rule_context
 from .recall import page_matches, related_ui
+from infrastructure.stages.requirements.batches import compact_source, design_proposals, request_proposals
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.ui_primitives import (
     APP_SHELL_ROOT, ROOT_TYPES, ROOT_RULE,
@@ -104,7 +105,7 @@ Declare that ID in new_elements only if the root needs custom props or a compone
 Other elements use the ID of an existing or newly proposed parent.
 Use Arco components or HTML where they cover the control. Omit mode for structure, use
 user_read for displayed data and user_write for user input. Use both for an editable display.
-Return exactly one JSON object with only the documented proposal fields and no trailing text.
+Use one JSON object per leaf with only the documented proposal fields and no trailing text.
 For a repair, submit a complete proposal for the current requirement using this same format.
 """
 
@@ -143,7 +144,7 @@ class UIFrameworkBuilder:
         }
 
 
-    def build(self, arc_dir):
+    def build(self, arc_dir, *, batch_size=1):
         """Build UI framework for all leaf requirements.
 
         Returns:
@@ -153,18 +154,16 @@ class UIFrameworkBuilder:
             self.console.show("UI Framework Builder | Phase 1: Framework Construction",
                             f"Processing {len(self.tree.leaves)} leaf requirements")
 
-        for idx, rid in enumerate(self.tree.leaves, 1):
+        for idx, (rid, proposed) in enumerate(design_proposals(self.tree, batch_size, self._batch), 1):
             requirement = self.tree.requirements[rid]
 
             if self.console:
                 self.console.show(f"Framework Builder | {idx}/{len(self.tree.leaves)} | {rid}",
                                 f"Analyzing: {requirement['name']}")
 
-            # Retrieve relevant UI context
-            context = self._retrieve_context(rid)
-
             try:
-                self._analyze_requirement(context, rid)
+                if not self._accept_batched(proposed, rid):
+                    self._analyze_requirement(self._retrieve_context(rid), rid)
             except Exception as error:
                 self.framework["proposal_failures"][rid] = {"type": "ui_proposal_rejected",
                     "requirement_id": rid, "diagnostics": [str(error)]}
@@ -317,6 +316,32 @@ class UIFrameworkBuilder:
                    **rule_context(self.framework, rid, key="existing_rules"),
                    "api_contracts": api_contracts, **context,
                    "_images": [*attachments, *shared_images]}
+
+    def _batch(self, members):
+        tasks = {rid: compact_source(self._payload(self._retrieve_context(rid), rid)) for rid in members}
+        owners = {rid: self.tree.requirements[rid]["name"] for rid in self.tree.leaves}
+        for task in tasks.values():
+            task["feature_owners"] = owners
+        return request_proposals(
+            self.model, FRAMEWORK_ANALYSIS_PROMPT + "\nDeclare shared UI once in its first consuming leaf. "
+            "Later leaves may reuse those page and element IDs. Apply incoming rules assigned by earlier "
+            "leaves in this batch as well as existing_rules.\n", self.tree, tasks,
+            shared_fields=("feature_owners", "existing_pages", "shared_layout", "relevant_pages",
+                           "dependency_ui", "related_requirements", "api_contracts", "recall"),
+            text_limit=120_000,
+        )
+
+    def _accept_batched(self, proposed, rid):
+        if proposed is None:
+            return False
+        try:
+            candidate = self._candidate(self._parse_proposal(proposed), rid)
+            if not candidate["requirements"][rid] or validate_ui_framework(candidate, self.tree.requirements)["errors"]:
+                return False
+        except (ValueError, KeyError, TypeError):
+            return False
+        self.framework.update(candidate)
+        return True
 
     def _parse_proposal(self, response):
         proposal = json.loads(response) if isinstance(response, str) else response

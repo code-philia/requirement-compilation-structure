@@ -17,6 +17,7 @@ class CompilerConfig:
 
     verifier_mode: str = "audit"
     ui_binding_batch_size: int = 1
+    requirement_batch_size: int = 1
 
     def repair_budgets(self) -> dict[str, int]:
         return {
@@ -46,6 +47,10 @@ def load_compiler_config() -> CompilerConfig:
             if type(size) is not int or size not in (1, 2):
                 raise ValueError("[design] ui_binding_batch_size must be 1 or 2")
             values["ui_binding_batch_size"] = size
+            size = settings.pop("requirement_batch_size", 1)
+            if type(size) is not int or not 1 <= size <= 5:
+                raise ValueError("[design] requirement_batch_size must be between 1 and 5")
+            values["requirement_batch_size"] = size
         if unknown := settings.keys() - set(names):
             raise ValueError(f"Unknown [{section}] settings: {', '.join(sorted(unknown))}")
         for name in names:

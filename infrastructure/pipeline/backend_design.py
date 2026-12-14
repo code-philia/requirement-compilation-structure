@@ -20,7 +20,9 @@ from infrastructure.stages.backend.final_design import design_issues, preserve_c
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks, ROUTE_RULES, check_host_route, requirement_apis, route
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
+from infrastructure.stages.backend.batch_design import apply_declaration, backend_proposals
 from infrastructure.stages.backend.context import design_context, load_context, requirement_context
+from infrastructure.stages.requirements.batches import design_proposals
 from infrastructure.shared.agent.design_repairs import DesignRepairExhausted, run_design_tools
 from infrastructure.shared.models.text import TextModel
 from infrastructure.utils.files import read_artifact, save_json
@@ -56,6 +58,8 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
         console.show('Backend Design | Images',
                      f'Loaded {len(compressed_images)} compressed images')
 
+    batch_size = load_compiler_config().requirement_batch_size
+
     # Initialize report
     report = {
         'version': 'v3_two_phase_programmatic',
@@ -78,7 +82,14 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
     console.show('Backend Design | Stage 1 - Declaration',
                  'Declaring primitives with signatures and obligations')
 
-    for idx, rid in enumerate(tree.leaves, 1):
+    proposal_model = TextModel(json_mode=True) if batch_size > 1 else None
+
+    def batch(members, *, complete=False):
+        return backend_proposals(proposal_model, tree, schema, links, members,
+                                 lambda rid: get_requirement_images(tree, rid, compressed_images), complete=complete)
+
+    proposals = design_proposals(tree, batch_size, batch)
+    for idx, (rid, proposed) in enumerate(proposals, 1):
         console.show(
             f'Backend Design | Stage 1 - Declaration | {rid} ({idx}/{len(tree.leaves)})',
             'Declaring API and DB Access primitives'
@@ -101,7 +112,7 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
         # Stage 1 - Declaration: Declare primitives
         try:
             declaration_result = declare_primitives(
-                rid, req_context, schema, req_images, console, links=links
+                rid, req_context, schema, req_images, console, links=links, proposal=proposed
             )
 
             report['requirements'][rid] = declaration_result
@@ -131,10 +142,17 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
                  'Completing primitives with Request/Response/Pre/Post conditions')
 
     completion_order = list(tree.leaves)
+    completions = design_proposals(tree, batch_size, lambda members: batch(members, complete=True))
     visits = {}
     change_cursor = len(report.get("changes", []))
     for idx, rid in enumerate(completion_order, 1):
         visits[rid] = visits.get(rid, 0) + 1
+        # Revisited consumers use the latest contracts through native tools.
+        proposed = None
+        if visits[rid] == 1:
+            owner, proposed = next(completions)
+            if owner != rid:
+                raise ValueError(f"Expected completion for {rid}, got {owner}")
         req_entry = report['requirements'].get(rid, {})
 
         # Skip if Stage 1 - Declaration didn't complete
@@ -154,12 +172,19 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
         req_context = design_context(tree, rid)
         req_images = get_requirement_images(tree, rid, compressed_images)
 
+        # A validated empty declaration has no contract fields to complete.
+        if not req_entry["primitives"] and req_entry.get("obligation_verification", {}).get("passed"):
+            req_entry.update(status="COMPLETE", phase="phase2", completion_fix_attempts=0)
+            report["summary"]["primitives_completed"] += 1
+            save_json(arc_dir / "backend_design.json", report)
+            continue
+
         # Stage 2 - Completion: Complete primitives
         try:
             completion_result = complete_primitives(
                 rid, req_context, schema, req_images,
                 req_entry['primitives'],
-                console, links=links
+                console, links=links, proposal=proposed
             )
 
             # Merge Stage 2 - Completion results
@@ -297,7 +322,7 @@ def declare_primitives(
     schema: dict,
     images: list,
     console: DemoConsole,
-    *, links=None,
+    *, links=None, proposal=None,
 ) -> dict:
     """Stage 1 - Declaration: Declare primitives with signatures and obligations.
 
@@ -373,6 +398,19 @@ def declare_primitives(
                                 "To remove an extraneous declaration, use remove_primitive_ids in finish_declaration "
                                 "and correct any affected caller/callee references."}]
 
+    if proposal is not None:
+        try:
+            apply_declaration(agent, proposal)
+            if not review():
+                return {"status": "PRIMITIVES_DECLARED", "phase": "phase1", "primitives": agent.get_primitives(),
+                        "primitive_references": agent.primitive_references,
+                        "obligation_verification": verification, "fix_attempts": 0}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        agent.api_primitives.clear()
+        agent.db_primitives.clear()
+        agent.primitive_references = links.references(requirement_id) if links else []
+
     try:
         agent.start({"requirement_id": requirement_id})
         fix_attempts = run_design_tools(
@@ -404,7 +442,7 @@ def complete_primitives(
     images: list,
     declared_primitives: list,
     console: DemoConsole,
-    *, links=None,
+    *, links=None, proposal=None,
 ) -> dict:
     """Stage 2 - Completion: Complete primitives with Request/Response/Pre/Post conditions.
 
@@ -449,6 +487,22 @@ def complete_primitives(
 
     try:
         task = {"requirement_id": requirement_id}
+        if proposal is not None:
+            agent.tools = {tool.name: tool for tool in agent.build_tools()}
+            agent.defer_publication = True
+            try:
+                diagnostics = agent.apply_completion_proposal(proposal, allow_reuse=True)
+            except (ValueError, TypeError, KeyError, AttributeError) as error:
+                diagnostics = [{"error": str(error)}]
+            if not diagnostics and not review():
+                if links:
+                    for primitive in agent.get_completed_primitives():
+                        links.publish(primitive)
+                return {"status": "COMPLETE", "phase": "phase2", "primitives": agent.get_completed_primitives(),
+                        "primitive_references": agent.primitive_references, "completion_fix_attempts": 0}
+            agent.defer_publication = False
+            agent.completed_primitives.clear()
+            agent.finished = False
         agent.start(task)
         diagnostics = agent.propose_completion(task)
         fix_attempts = run_design_tools(

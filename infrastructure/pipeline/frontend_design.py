@@ -93,7 +93,9 @@ def design_frontend(arc_dir: Path, pause: bool = False):
 
         model = TextModel(json_mode=True)
         builder = UIFrameworkBuilder(requirements, schema, backend, arc_dir, model, console)
-        ui_framework = builder.build(arc_dir)
+        settings = load_compiler_config()
+        batch_size = settings.requirement_batch_size
+        ui_framework = builder.build(arc_dir, batch_size=batch_size)
 
         # Save Phase 1 output
         save_json(arc_dir / "ui_framework.json", ui_framework)
@@ -115,7 +117,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         console.show("Frontend Design | Phase 2: Obligation Propagation", "Propagating data-flow obligations")
 
         propagator = UIObligationPropagator(ui_framework, requirements, schema, backend, model, console)
-        ui_primitives = propagator.propagate(arc_dir, batch_size=load_compiler_config().ui_binding_batch_size)
+        ui_primitives = propagator.propagate(arc_dir, batch_size=max(settings.ui_binding_batch_size, batch_size))
 
         # Save Phase 2 output (final primitives)
         save_json(arc_dir / "ui_primitives.json", ui_primitives)
@@ -149,7 +151,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         from infrastructure.stages.frontend.trigger_primitives import verify_obligation_conservation
 
         designer = TriggerDesigner(ui_primitives, requirements, schema, backend, model, console)
-        trigger_framework = designer.design(arc_dir)
+        trigger_framework = designer.design(arc_dir, batch_size=batch_size)
 
         # Save trigger framework
         save_json(arc_dir / "trigger_primitives.json", trigger_framework)
@@ -186,12 +188,6 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             "api_actions": trigger_validation.get("stats", {}).get("api_actions", 0),
             "ui_actions": trigger_validation.get("stats", {}).get("ui_actions", 0)
         }
-        if batches := ui_primitives.get("binding_batches"):
-            stats["binding_batches"] = batches
-            console.show("Frontend Design | UI binding batches",
-                         f"{batches['pairs']} pairs attempted, {batches['accepted_leaves']} leaves accepted, "
-                         f"{batches['fallback_leaves']} leaves retried individually")
-
         console.show("Frontend Design | Statistics",
                     f"Pages: {stats['pages']}, "
                     f"Elements: {stats['elements']}, "

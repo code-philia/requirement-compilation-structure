@@ -1,6 +1,5 @@
 """Index requirement containment while retaining each scenario's step context."""
 
-import heapq
 import json
 
 
@@ -77,26 +76,8 @@ class RequirementTree:
                 raise ValueError(f"Self dependency at {rid}")
             dependencies[rid] = set().union(*(leaf_descendants(ref) for ref in refs)) - {rid} if refs else set()
         self.leaf_dependencies = dependencies
-        # The original traversal always chose the first ready leaf in document
-        # order, including newly unblocked leaves. Keep that tie-break exactly.
-        positions = {rid: index for index, rid in enumerate(document_order)}
-        consumers = {rid: [] for rid in document_order}
-        remaining = {}
-        for rid, required in dependencies.items():
-            remaining[rid] = len(required)
-            for owner in required:
-                consumers[owner].append(rid)
-        ready = [positions[rid] for rid in document_order if not remaining[rid]]
-        self.leaves = []
-        while ready:
-            rid = document_order[heapq.heappop(ready)]
-            self.leaves.append(rid)
-            for consumer in consumers[rid]:
-                remaining[consumer] -= 1
-                if not remaining[consumer]:
-                    heapq.heappush(ready, positions[consumer])
-        if len(self.leaves) != len(document_order):
-            raise ValueError("Requirement dependencies form a cycle after module expansion")
+        # References inform recall, never scheduling. All phases use document order.
+        self.leaves = document_order
 
     def ancestor_context(self, rid: str) -> list[dict]:
         """Keep shared rules on parent nodes without importing sibling scenarios."""

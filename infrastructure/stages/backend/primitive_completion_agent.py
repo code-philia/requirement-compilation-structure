@@ -141,6 +141,7 @@ class PrimitiveCompletionAgent(BaseAgent):
         self.images = images or []
 
         self.completed_primitives = []
+        self.defer_publication = False
         self.finished = False
 
     def build_system_prompt(self) -> str:
@@ -157,11 +158,12 @@ class PrimitiveCompletionAgent(BaseAgent):
             )
         return result
 
-    def build_user_prompt(self, task: dict) -> dict:
+    def build_user_prompt(self, task: dict, *, include_schema=True) -> dict:
         """Build Completion Stage task prompt."""
         # Build schema inventory
         prompt = {
-            **schema_context("database_schema", schema_inventory(self.schema, self.requirement, self.declared_primitives)),
+            **(schema_context("database_schema", schema_inventory(self.schema, self.requirement, self.declared_primitives))
+               if include_schema else {}),
             "task": "Complete primitives with Request/Response and Pre/Post conditions",
             "requirement": design_requirement(self.requirement_id, self.requirement),
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
@@ -214,9 +216,19 @@ class PrimitiveCompletionAgent(BaseAgent):
             if isinstance(error, json.JSONDecodeError):
                 rejected["rejected_proposal"] = error.doc
             return [rejected]
+        return self.apply_completion_proposal(proposal)
+
+    def apply_completion_proposal(self, proposal, *, allow_reuse=False):
         rows = proposal.get("completions") if isinstance(proposal, dict) else None
-        if not isinstance(rows, list) or set(proposal) != {"completions"}:
-            return [{"error": "Return an object containing only the completions array", "rejected_proposal": proposal}]
+        if not isinstance(proposal, dict):
+            return [{"error": "Expected a completion object"}]
+        reuse = proposal.get("reuse", [])
+        if allow_reuse and rows is None:
+            rows = []
+        allowed = {"completions", "reuse"} if allow_reuse else {"completions"}
+        if (not isinstance(rows, list) or proposal.keys() - allowed or not isinstance(reuse, list)
+                or any(not isinstance(pid, str) for pid in reuse)):
+            return [{"error": "Invalid completion or reuse records", "rejected_proposal": proposal}]
         complete = self.tools["complete_primitive"].handler
         issues, accepted = [], set()
         for row in rows:
@@ -234,6 +246,16 @@ class PrimitiveCompletionAgent(BaseAgent):
             except (TypeError, ValueError) as error:
                 issues.append({"primitive_id": row.get("primitive_id") if isinstance(row, dict) else None,
                                "error": str(error), "rejected_record": row})
+        for primitive_id in reuse:
+            try:
+                if primitive_id in accepted or "reuse_primitive_contract" not in self.tools:
+                    raise ValueError("Reuse one stored contract per local primitive ID")
+                result = self.tools["reuse_primitive_contract"].handler(primitive_id)
+                if result["status"] != "completed":
+                    raise ValueError(result["message"])
+                accepted.add(primitive_id)
+            except (TypeError, ValueError) as error:
+                issues.append({"primitive_id": primitive_id, "error": str(error)})
         pending = sorted({primitive["id"] for primitive in self.declared_primitives}
                          - {primitive["id"] for primitive in self.completed_primitives})
         if not pending and not issues:
@@ -325,7 +347,8 @@ class PrimitiveCompletionAgent(BaseAgent):
                                 "For unchanged behavior call reuse_primitive_contract with the local primitive ID.",
                                 "requirement_id": row["requirement_id"], "primitive_id": previous["id"],
                                 "conflicting_fields": sorted(conflicts)}
-                self.links.publish(completed)
+                if not self.defer_publication:
+                    self.links.publish(completed)
 
             for index, entry in enumerate(self.completed_primitives):
                 if entry["id"] == primitive_id:

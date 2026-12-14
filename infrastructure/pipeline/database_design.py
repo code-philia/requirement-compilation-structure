@@ -17,6 +17,7 @@ from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_R
 from infrastructure.stages.obligations import schema_context
 from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.stages.requirements.images import input_file, attach_images, node_images
+from infrastructure.stages.requirements.batches import leaf_batches, module_outline, share_context
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
@@ -53,21 +54,6 @@ def collect_requirement_nodes(raw):
 def identify_top_modules(raw):
     """Get top-level modules (ROOT's direct children)."""
     return raw.get("children") or [raw]
-
-
-def collect_module_descendants(module):
-    """Collect module and all its descendants as flat list."""
-    result = [module]
-    for child in module.get("children", []):
-        result.extend(collect_module_descendants(child))
-    return result
-
-
-def obligation_batches(raw):
-    for module in identify_top_modules(raw):
-        nodes = [node for node in collect_module_descendants(module) if not node.get("children")]
-        if nodes:
-            yield module, nodes
 
 
 class BaselineSchemaAgent(DatabaseDesignAgent):
@@ -224,7 +210,9 @@ class SchemaRefinementAgent(DatabaseDesignAgent):
         return SCHEMA_RULES + f"""
 SCHEMA REFINEMENT - MODULE BATCH
 
-Reviewing {len(self.batch_nodes)} requirements from one module to refine schema.
+Reviewing {len(self.batch_nodes)} leaves from one module. The module_outline provides
+inherited context only. Reuse shared entities and cite the applicable leaf IDs in
+source_refs. Do not produce separate records for parent nodes.
 If er_sources is empty, construct the schema incrementally from global rules, startup
 facts and this module. Reuse existing canonical tables across modules. Without a
 login starter, design any required credentials, sessions and ownership from source.
@@ -253,16 +241,10 @@ Call finish_schema when done reviewing this batch.
 
     def build_user_prompt(self, input):
         prompt = super().build_user_prompt(input)
-        prompt["batch_requirements"] = [
-            {
-                "id": n["id"],
-                "name": n.get("name"),
-                "type": n.get("type"),
-                "description": n.get("description", {}),
-                "scenarios": n.get("scenarios", [])
-            }
-            for n in self.batch_nodes
-        ]
+        prompt["batch_requirements"] = {
+            node["id"]: {key: node[key] for key in ("description", "scenarios") if node.get(key)}
+            for node in self.batch_nodes
+        }
         return prompt
 
     def build_tools(self):
@@ -287,19 +269,12 @@ Call finish_schema when done reviewing this batch.
 
 def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir, *, root_facts, authentication):
     """Refine schema by processing each top-level module."""
-    modules = identify_top_modules(raw)
-    root_context = RequirementTree(raw).requirements[raw["id"]]
-
+    tree = RequirementTree(raw)
+    settings = load_compiler_config()
     console = DemoConsole(False)
-    console.show("Schema Refinement", f"Processing {len(modules)} top-level modules")
-
-    for idx, module in enumerate(modules, 1):
-        module_name = module.get("name", module["id"])
-        batch_nodes = collect_module_descendants(module)
-
-        console.show(f"Module {idx}/{len(modules)}: {module_name}",
-                    f"Reviewing {len(batch_nodes)} requirements")
-
+    for members in leaf_batches(tree, settings.requirement_batch_size):
+        batch_nodes = [tree.raw[rid] for rid in members]
+        console.show("Schema Refinement | Batch", ", ".join(members))
         agent = SchemaRefinementAgent(
             schema=schema,
             sources=sources,
@@ -311,13 +286,13 @@ def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir, *, 
 
         try:
             agent.run({
-                "global_requirements": root_context if module is not raw else {},
+                "module_outline": module_outline(tree, members),
                 "template_auth": {"enabled": authentication["enabled"]},
                 "root_seed_data": root_facts if not sources else [],
-                "task": f"Review module '{module_name}' requirements and refine schema if needed"
-            }, max_turns=load_compiler_config().agent_max_turns)
+                "task": "Refine the shared schema for the supplied leaves."
+            }, max_turns=settings.agent_max_turns)
         except Exception as error:
-            schema.setdefault("design_failures", []).append({"module": module["id"], "error": str(error)})
+            schema.setdefault("design_failures", []).append({"requirements": members, "error": str(error)})
         save_json(arc_dir / "db_schema.json", schema)
 
     schema["er_design"]["phase"] = "refined"
@@ -386,6 +361,20 @@ def validate_review(schema, rid, review):
     if not review["reason"].strip():
         raise ValueError(f"{rid}: describe the persistence and derivation decisions")
     return obligation
+
+
+def expand_review(review):
+    """Expand only the deterministic fields omitted by the batch tool."""
+    effects = normalize_record(review)
+    for step in review["step_obligations"].values():
+        local = normalize_record(step)
+        for mode in ("read", "write"):
+            effects[mode].extend(local[mode])
+    tables = {field.split(".", 1)[0] for fields in effects.values() for field in fields}
+    entities = review.get("entities", [])
+    if not isinstance(entities, list):
+        raise ValueError("entities must be an array of supporting tables")
+    return {**review, **effects, "entities": sorted(tables.union(entities))}
 
 
 def save_review(inserts, requirement_id, **review):
@@ -457,9 +446,15 @@ class ObligationRecordingAgent(DatabaseDesignAgent):
     )
 
     def __init__(self, schema, node, visuals, stored, inserts,
-                 authorization_by_requirement, workflow_by_requirement, **options):
+                 authorization_by_requirement, workflow_by_requirement, *, batch=(), **options):
         super().__init__(schema, {}, mode="obligation", **options)
         self.node = node
+        self.nodes = {item["id"]: item for item in (batch or [node])}
+        if len(self.nodes) > 1:
+            self.completion_tool_name = "record_database_reviews"
+            self.repair_response_contract = (
+                "Submit reviews keyed by remaining leaf IDs. Keep saved reviews and supply every step ID."
+            )
         self.visuals = visuals
         self.stored = stored
         self.inserts = inserts
@@ -471,18 +466,28 @@ class ObligationRecordingAgent(DatabaseDesignAgent):
         self.workflow_by_requirement = workflow_by_requirement
 
     def build_system_prompt(self):
+        scope = ("Analyze only the leaf IDs in requirements. The module outline provides parent rules. "
+                 "Use one record_database_reviews call keyed by leaf ID. Omit the requirement_id inside each value. "
+                 "Merge shared evidence with each leaf's own entries. Reuse startup rows by ID. "
+                 "Submit a concise reason per leaf. "
+                 "The host unions step effects into each leaf: in read/write give only additional "
+                 "effects outside the steps. Use [] when there are none. Omit entities inferred "
+                 "from these fields and steps. Include startup-only or other supporting entities. "
+                 "On repair submit only missing leaves."
+                 if len(self.nodes) > 1 else "Analyze only current_requirement. Include all step effects in read/write. "
+                 "Submit record_database_review directly.")
         return DATA_RULES + EVIDENCE_RULES + INSERT_RULES + f"""
 OBLIGATION RECORDING - SCHEMA LOCKED
 
-Use the full locked schema in entities. Analyze only current_requirement.
+Use the full locked schema in entities. {scope}
 If startup_rows is present, it contains the current startup IR rows at task start.
 Use read_insert_rows for missing details or after changing rows. Request relevant
 screenshots with read_requirement_visuals in a preceding turn if needed.
 
 Provide step_obligations for EVERY supplied step ID, including pure observations with
 no DB access. Assign actual effects of the action and its resulting display, excluding
-Given setup. Requirement read/write include the union of steps plus effects required
-by the description outside the scenarios. In data_actions name distinct business
+Given setup. The final stored requirement includes the union of steps plus effects
+required by the description outside the scenarios. In data_actions name distinct business
 operations concisely, including those sharing fields or lacking a scenario. Do not
 repeat field lists. Explain persistence decisions in reason. Mark uses_request_session
 explicitly. The compiler adds only these shared guard reads at requirement scope:
@@ -497,8 +502,7 @@ A .description ID refers only to explicit initial content in the root requiremen
 Record the applicable authorization and workflow evidence. If a required effect has
 no canonical field, describe the gap in assumptions and reason. Keep all supported effects.
 Never record a guessed field or a seed as a runtime write.
-When the evidence is sufficient, submit record_database_review directly. It validates
-the review and startup data and finishes the task. Batch any needed IR edits before
+The review tool validates startup data and saves each valid review. Batch any needed IR edits before
 that call in the same response when their inputs are already known.
 """
 
@@ -506,14 +510,38 @@ that call in the same response when their inputs are already known.
         return {"id": node["id"], "name": node.get("name"), "description": node.get("description", {}),
                 "scenarios": node.get("scenarios", []), "source_data": node.get("data"),
                 "authorization_evidence": self.authorization_by_requirement.get(node["id"], {}),
-                "workflow_evidence": self.workflow_by_requirement.get(node["id"], {}),
-                "startup_evidence": self.inserts.startup_context()}
+                "workflow_evidence": self.workflow_by_requirement.get(node["id"], {})}
 
     def build_user_prompt(self, input):
-        return {**locked_database_input(self.schema, self.inserts), **input,
-                "current_requirement": self.requirement_input(self.node)}
+        shared = {**locked_database_input(self.schema, self.inserts), **input,
+                  "startup_evidence": self.inserts.startup_context()}
+        if len(self.nodes) == 1:
+            return {**shared, "current_requirement": self.requirement_input(self.node)}
+        requirements = {}
+        for rid, node in self.nodes.items():
+            task = self.requirement_input(node)
+            requirements[rid] = {key: value for key, value in task.items() if key not in {"id", "name"} and value}
+        common = share_context(requirements, ("authorization_evidence", "workflow_evidence"))
+        return {**shared, **({"shared": common} if common else {}), "requirements": requirements}
 
     def build_tools(self):
+        required = ["entities", "read", "write", "rows", "reason", "step_obligations", "uses_request_session"]
+        fields = {"type": "object", "properties": REVIEW_FIELDS,
+                  "required": ["requirement_id", *required], "additionalProperties": False}
+        if len(self.nodes) > 1:
+            properties = {key: field for key, field in REVIEW_FIELDS.items() if key != "requirement_id"}
+            for mode in ("read", "write"):
+                properties[mode] = {**STRINGS, "description": f"Additional {mode} fields outside steps, or []."}
+            properties["entities"] = {**STRINGS, "description": "Other supporting tables, including startup tables."}
+            record = {"type": "object", "properties": properties,
+                      "required": [key for key in required if key != "entities"], "additionalProperties": False}
+            review_tool = AgentTool("record_database_reviews", "Save validated reviews keyed by leaf ID.",
+                                    {"type": "object", "properties": {
+                                        "reviews": {"type": "object", "additionalProperties": record}},
+                                     "required": ["reviews"], "additionalProperties": False}, self.submit_reviews)
+        else:
+            review_tool = AgentTool("record_database_review", "Record obligation for current requirement",
+                                    fields, self.submit_review)
         return [
             AgentTool(
                 "read_requirement_visuals",
@@ -523,14 +551,7 @@ that call in the same response when their inputs are already known.
                 self.read_visuals
             ),
             *self.inserts.tools(),
-            AgentTool(
-                "record_database_review",
-                "Record obligation for current requirement",
-                {"type": "object", "properties": REVIEW_FIELDS,
-                 "required": ["requirement_id", "entities", "read", "write", "rows", "reason", "step_obligations", "uses_request_session"],
-                 "additionalProperties": False},
-                self.submit_review
-            )
+            review_tool,
         ]
 
     def read_visuals(self, requirement_id):
@@ -542,6 +563,32 @@ that call in the same response when their inputs are already known.
         if any(item["reference"] not in self.sent_images for item in self.pending_images):
             raise ValueError("Inspect the requested screenshots before submitting the review")
         return self.record_review(requirement_id, **review)
+
+    def submit_reviews(self, reviews):
+        if any(item["reference"] not in self.sent_images for item in self.pending_images):
+            raise ValueError("Inspect the requested screenshots before submitting reviews")
+        if not isinstance(reviews, dict):
+            raise ValueError("reviews must be an object keyed by leaf ID")
+        document = self.inserts.document
+        if document["rows"] != self.initial_rows:
+            self.inserts.validate()
+        # Keep the latest validated IR with any reviews already checkpointed.
+        self.initial_rows = dict(document["rows"])
+        self.initial_changes = len(document["changes"])
+        recorded, errors = [], {}
+        for rid in self.nodes:
+            if rid not in reviews or rid in document["requirement_reviews"]:
+                continue
+            try:
+                save_review(self.inserts, rid, **expand_review(reviews[rid]))
+                recorded.append(rid)
+            except (TypeError, KeyError, ValueError, AttributeError) as error:
+                errors[rid] = str(error)
+        missing = [rid for rid in self.nodes if rid not in document["requirement_reviews"]]
+        if missing:
+            return {"status": "COVERAGE_PENDING", "recorded": recorded, "missing": missing, "errors": errors}
+        self.completed = {"recorded": len(self.nodes)}
+        return {"recorded": recorded}
 
     def record_review(self, requirement_id, **review):
         if self.node["id"] != requirement_id:
@@ -573,26 +620,37 @@ that call in the same response when their inputs are already known.
 
 def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
                                   authorization_by_requirement, workflow_by_requirement, authentication):
-    """Keep document order and one independent, resumable submission per leaf."""
+    """Record reviews in document order and retry remaining work per leaf."""
     tree = RequirementTree(raw)
     console = DemoConsole(False)
     if authentication["enabled"] and "request_session_read" not in schema:
         set_request_session_reads(schema, authentication["request_session_read"])
 
-    max_turns = load_compiler_config().agent_max_turns
-    for module, nodes in obligation_batches(raw):
-        module_name = module.get("name", module["id"])
-        for node in nodes:
-            rid = node["id"]
+    settings = load_compiler_config()
+    for members in leaf_batches(tree, settings.requirement_batch_size):
+        members = [rid for rid in members if rid not in inserts.document["requirement_reviews"]]
+        if len(members) > 1:
+            console.show("Obligation Recording | Batch", ", ".join(members))
+            agent = ObligationRecordingAgent(schema, tree.raw[members[0]], visuals, stored, inserts,
+                                             authorization_by_requirement, workflow_by_requirement,
+                                             batch=[tree.raw[rid] for rid in members])
+            try:
+                agent.run({"module_outline": module_outline(tree, members),
+                           "task": "Record database obligations for these leaves."},
+                          max_turns=min(2, settings.agent_max_turns))
+            except Exception as error:
+                agent.discard_invalid_edits()
+                console.show("Obligation Recording | Individual fallback", str(error))
+        for rid in members:
             if rid in inserts.document["requirement_reviews"]:
                 continue
-            console.show(f"Obligation Recording | {module_name} | {rid}", "Recording database effects")
-            agent = ObligationRecordingAgent(schema, node, visuals, stored, inserts,
+            console.show(f"Obligation Recording | {rid}", "Recording database effects")
+            agent = ObligationRecordingAgent(schema, tree.raw[rid], visuals, stored, inserts,
                                              authorization_by_requirement, workflow_by_requirement)
             try:
                 agent.run({"ancestor_context": tree.ancestor_context(rid),
-                           "task": f"Record obligations for {rid} in module '{module_name}'"},
-                          max_turns=max_turns)
+                           "task": f"Record obligations for {rid}"},
+                          max_turns=settings.agent_max_turns)
             except Exception as error:
                 agent.discard_invalid_edits()
                 schema.setdefault("design_failures", []).append({"requirement_id": rid, "error": str(error)})
@@ -679,7 +737,7 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
             schema = previous
             document = read_artifact(arc_dir, ir_path.name) if ir_path.is_file() else None
             inserts = InsertIR(arc_dir, schema, raw, document)
-            expected_reviews = {node["id"] for _, batch in obligation_batches(raw) for node in batch}
+            expected_reviews = set(RequirementTree(raw).leaves)
             if set(inserts.document["requirement_reviews"]) == expected_reviews and not inserts.missing_sources():
                 inserts.validate()
                 sync_requirement_support(schema, inserts)

@@ -8,6 +8,7 @@ from infrastructure.stages.obligations import UI_RULES, field_evidence
 from infrastructure.stages.frontend.backend_api_sources import repair_sources
 from infrastructure.stages.frontend.primitive_links import frontend_consumers, repair_consumers
 from infrastructure.stages.frontend.ui_primitives import page_candidates, parse_api_binding
+from infrastructure.stages.requirements.batches import compact_source, design_proposals, request_proposals
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
     ACTION_RULE, API_ACTION, UI_ACTION, NAVIGATION_ACTION, is_id_list,
@@ -37,7 +38,7 @@ TRIGGER_EXAMPLE = {
     "reuse_triggers": ["TR-LOAD-SESSION"],
 }
 
-PROPOSAL_RULE = ("Return only these top-level keys: " + ", ".join(TRIGGER_EXAMPLE) +
+PROPOSAL_RULE = ("Each leaf proposal has only these keys: " + ", ".join(TRIGGER_EXAMPLE) +
                  ". unresolved_bindings is input only. Never echo it or invent missing bindings.")
 
 TRIGGER_DESIGN_PROMPT_BASE = UI_RULES + SCOPE_RULE + """Design ordered trigger actions for the requirement and its steps using the supplied UI,
@@ -107,14 +108,14 @@ class TriggerDesigner:
             "steps": {}
         }
 
-    def design(self, arc_dir):
+    def design(self, arc_dir, *, batch_size=1):
         """Publish validated proposals or usable trigger definitions after retries."""
         failures = []
         if self.console:
             self.console.show("Trigger Designer | Designing interaction triggers",
                               f"Processing {len(self.tree.leaves)} leaf requirements")
 
-        for index, rid in enumerate(self.tree.leaves, 1):
+        for index, (rid, proposed) in enumerate(design_proposals(self.tree, batch_size, self._batch), 1):
             requirement = self.tree.requirements[rid]
             if self.console:
                 self.console.show(f"Trigger Designer | {index}/{len(self.tree.leaves)} | {rid}", requirement["name"])
@@ -126,7 +127,11 @@ class TriggerDesigner:
                 continue
 
             try:
-                candidate, errors = self._design_with_retry(rid, element_ids)
+                candidate = self._accept_batched(proposed, rid, element_ids)
+                if candidate is None:
+                    candidate, errors = self._design_with_retry(rid, element_ids)
+                else:
+                    errors = []
             except Exception as error:
                 candidate, errors = None, [str(error)]
             if errors:
@@ -200,7 +205,7 @@ class TriggerDesigner:
         candidate["failures"].pop(rid, None)
         return candidate
 
-    def _design_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS, *, previous_issues=None):
+    def _task(self, rid, element_ids, *, previous_issues=None):
         all_elements = self.ui_primitives["elements"]
         ui_elements = {eid: all_elements[eid] for eid in element_ids if eid in all_elements}
         targets = {element["id"]: element["prop"]["target_route"] for element in ui_elements.values()
@@ -228,7 +233,6 @@ class TriggerDesigner:
                                           if parse_api_binding(path)[0] in backend_apis}
         consumers = frontend_consumers(self.tree, self.ui_primitives,
                                        {**self.trigger_framework, "triggers": existing}, rid, existing)
-        prompt = TRIGGER_DESIGN_PROMPT_BASE
         payload = {**source, **rule_context(self.ui_primitives, rid),
                    "ui_elements": element_context, "pages": pages, "backend_apis": api_contracts,
                    "menu_targets": {eid: {"route": route, "page_id": target_ids.get(route)}
@@ -245,8 +249,6 @@ class TriggerDesigner:
                                       "Reuse shared triggers unchanged and add only missing, source-backed behavior.")
             payload["retain_trigger_ids"] = self.trigger_framework["requirements"].get(rid, [])
         payload["canonical_fields"] = field_evidence(self.schema, *(api.get("data_obligation") for api in backend_apis.values()))
-        feedback = {}
-        errors = []
         if inherited := self.backend.get("inherited_obligations", {}).get(rid):
             payload["inherited_obligations"] = inherited
         if rid in self.backend.get("step_obligations", {}):
@@ -256,25 +258,62 @@ class TriggerDesigner:
         analysis = self.ui_primitives.get("obligations", {}).get(rid, {})
         if analysis.get("unresolved"):
             payload["unresolved_bindings"] = analysis["unresolved"]
+        return payload, ui_elements, backend_apis, existing
+
+    def _batch(self, members):
+        tasks = {}
+        for rid in members:
+            ids = self.ui_primitives["requirements"].get(rid)
+            if ids:
+                tasks[rid] = compact_source(self._task(rid, ids)[0])
+        return request_proposals(
+            self.model, TRIGGER_DESIGN_PROMPT_BASE + "\nDefine each shared trigger once. "
+            "A later leaf may link to it only if the actions are within its own API scope.\n",
+            self.tree, tasks, shared_fields=("pages", "backend_apis", "backend_implementation",
+                                             "canonical_fields", "existing_triggers", "ui_elements"),
+        )
+
+    def _accept_batched(self, proposed, rid, ids):
+        if proposed is None:
+            return None
+        elements = {eid: self.ui_primitives["elements"][eid] for eid in ids if eid in self.ui_primitives["elements"]}
+        apis = {aid: self.backend["apis"][aid] for aid in self.backend["requirements"].get(rid, [])
+                if aid in self.backend["apis"]}
+        existing = self._get_existing_triggers(rid, elements, apis)
+        try:
+            proposal = self._normalize_proposal(proposed)
+            candidate = self._candidate(rid, proposal, elements, apis, existing)
+            if not self._proposal_issues(rid, proposal, candidate):
+                return candidate
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        return None
+
+    def _proposal_issues(self, rid, proposal, candidate):
+        validation = validate_trigger_framework(candidate, self.ui_primitives, self.backend)
+        affected = {rid} | {owner for owner, ids in self.trigger_framework["requirements"].items()
+                            if set(ids).intersection(proposal["triggers"])}
+        coverage = verify_obligation_conservation(candidate, self.backend, self.tree, affected)
+        return validation["errors"] + [issue for issue in coverage["issues"]
+                                       if issue["type"] != "missing_trigger_context"]
+
+    def _design_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS, *, previous_issues=None):
+        payload, ui_elements, backend_apis, existing = self._task(rid, element_ids, previous_issues=previous_issues)
+        feedback = {}
+        errors = []
         fallback = None
         fallback_errors = []
         for attempt in range(max_repairs + 1):
             proposal = None
             response = None
             try:
-                response = self.model.generate_json(prompt, {**payload, **feedback})
+                response = self.model.generate_json(TRIGGER_DESIGN_PROMPT_BASE, {**payload, **feedback})
                 proposal = self._normalize_proposal(response)
                 candidate = self._candidate(rid, proposal, ui_elements, backend_apis, existing)
                 if previous_issues:
                     # The final pass compares all diagnostics with the previous baseline.
                     return candidate, []
-                validation = validate_trigger_framework(candidate, self.ui_primitives, self.backend)
-                # Check current owner and previously accepted consumers of edited triggers.
-                affected = {rid} | {owner for owner, ids in self.trigger_framework["requirements"].items()
-                                    if set(ids).intersection(proposal["triggers"])}
-                coverage = verify_obligation_conservation(candidate, self.backend, self.tree, affected)
-                errors = validation["errors"] + [issue for issue in coverage["issues"]
-                                                  if issue["type"] != "missing_trigger_context"]
+                errors = self._proposal_issues(rid, proposal, candidate)
                 if not errors:
                     return candidate, []
             except ModelRequestError as error:
