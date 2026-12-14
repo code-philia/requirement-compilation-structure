@@ -43,6 +43,25 @@ def _list_files(files, glob="**/*", offset=0, limit=30):
         "next_offset":offset+limit if offset+limit<len(paths) else None}
 
 
+def _excerpt_line(number, line, query):
+    # Keep the literal match visible even on long generated lines.
+    start = 0
+    if len(line) > 500:
+        position = line.casefold().find(query)
+        if position >= 0:
+            if not line.isascii():
+                # Case folding can expand one character into several.
+                offset = 0
+                for index, char in enumerate(line):
+                    offset += len(char.casefold())
+                    if offset > position:
+                        position = index
+                        break
+            start = max(0, min(position - 120, len(line) - 500))
+    return {"line_number": number, "text": ("…" if start else "") + line[start:start + 500],
+            "text_truncated": len(line) > start + 500}
+
+
 def _search_files(files, query, glob="**/*", offset=0, limit=20, context=2):
     bounds(offset,limit)
     if not isinstance(query,str) or not query.strip() or len(query)>256:
@@ -50,6 +69,7 @@ def _search_files(files, query, glob="**/*", offset=0, limit=20, context=2):
     if type(context) is not int or not 0 <= context <= 5:
         raise FileToolError("INVALID_SEARCH_CONTEXT", "Use 0 <= context <= 5")
     paths = candidates(files,glob)
+    folded = query.casefold()
     matches, skipped, seen = [], [], 0
     scanned_bytes, excerpt_chars = 0, 0
     def finish(next_offset, truncated=False):
@@ -70,14 +90,14 @@ def _search_files(files, query, glob="**/*", offset=0, limit=20, context=2):
             skipped.append(relative)
             continue
         for number,line in enumerate(lines):
-            if query.casefold() not in line.casefold():
+            if folded not in line.casefold():
                 continue
             seen += 1
             if seen <= offset:
                 continue
             if len(matches) == limit:
                 return finish(offset+len(matches))
-            excerpt = [{"line_number":i+1,"text":lines[i][:500],"text_truncated":len(lines[i])>500}
+            excerpt = [_excerpt_line(i + 1, lines[i], folded)
                 for i in range(max(0,number-context),min(len(lines),number+context+1))]
             size = sum(len(row["text"]) for row in excerpt)
             if matches and excerpt_chars+size>16_000:

@@ -87,6 +87,46 @@ def _smart_filter_paths(paths: list, exclude_large_dirs: bool = True) -> list:
     return filtered
 
 
+def _search_snippets(matches):
+    """Show each path and line once, preferring the matching slice over context."""
+    files = {}
+    for match in matches:
+        rows = files.setdefault(match["path"], {})
+        for row in match["context"]:
+            number = row["line_number"]
+            hit = number == match["line_number"]
+            if hit or number not in rows:
+                marker = ":" if hit else "-"
+                suffix = "…" if row["text_truncated"] else ""
+                rows[number] = f"{number}{marker}{row['text']}{suffix}"
+    return {path: "\n".join(rows.values()) for path, rows in files.items()}
+
+
+def model_file_result(envelope):
+    """Keep cache bookkeeping private and pass only actionable evidence to the agent."""
+    if "error" in envelope:
+        return {"error": envelope["error"]}
+    tool = envelope["tool"]
+    result = envelope["result"]
+    if tool == "read_file":
+        hidden = {"sha256"} if result.get("partial") else {"sha256", "next_action"}
+        return {key: value for key, value in result.items() if key not in hidden}
+    if tool == "edit_file":
+        return result
+    if result.get("cached") and "paths" not in result:
+        return {"cached": True, "next_action": "Reuse the earlier identical query result."}
+    if tool == "search_files":
+        view = {"matches": _search_snippets(result["matches"])}
+    elif result.get("tree_view"):
+        view = {"tree": result["tree_view"]}
+    else:
+        view = {"paths": result["paths"]}
+    for key in ("next_offset", "scan_truncated", "skipped_files"):
+        if result.get(key):
+            view[key] = result[key]
+    return view
+
+
 def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
     """Create file operation tool definitions bound to a FileTools instance.
 
@@ -108,7 +148,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             call["end_line"] = end_line
 
         result = file_tools_instance.execute([call])
-        return result[0] if result else {}
+        return model_file_result(result[0])
 
     read_file_tool = ToolDefinition(
         name="read_file",
@@ -159,19 +199,32 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
         ]
     )
 
+    rendered = {}
+
     # list_files tool
     def list_files_handler(glob: str = "**/*", max_depth: int = 0,
-                          show_tree: bool = True, exclude_noise: bool = True,
+                          show_tree: bool = False, exclude_noise: bool = True,
                           offset: int = 0, limit: int = 100) -> Dict[str, Any]:
         """List files with depth control and optional tree view."""
         # Call original list_files
         call = {"tool": "list_files", "glob": glob, "offset": offset, "limit": limit}
         result = file_tools_instance.execute([call])
-        envelope = result[0] if result else {}
-        base_result = envelope.get("result", {})
-
-        if "paths" not in base_result:
-            return envelope
+        envelope = result[0]
+        if "error" in envelope:
+            return model_file_result(envelope)
+        base_result = envelope["result"]
+        key = base_result["cache_id"]
+        if base_result.get("cached"):
+            # The raw cache key excludes display options. Re-render only a new view.
+            base_result = file_tools_instance.discovery_cache[key]
+        else:
+            for expired in rendered.keys() - file_tools_instance.discovery_cache.keys():
+                del rendered[expired]
+            rendered[key] = set()
+        options = (max_depth, show_tree, exclude_noise)
+        if options in rendered.setdefault(key, set()):
+            return model_file_result(envelope)
+        rendered[key].add(options)
 
         paths = base_result["paths"]
 
@@ -193,8 +246,8 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
         if show_tree and paths:
             tree_view = _build_tree_view(paths, max_depth=max_depth)
 
-        return {**envelope, "result": {**base_result, "paths": paths, "filtered_count": len(paths),
-                "tree_view": tree_view, "max_depth_applied": max_depth, "noise_filtered": exclude_noise}}
+        return model_file_result({"tool": "list_files", "result": {
+            **base_result, "paths": paths, "tree_view": tree_view}})
 
     list_files_tool = ToolDefinition(
         name="list_files",
@@ -222,9 +275,9 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="show_tree",
                 type="boolean",
-                description="Display results as a tree structure (default: true)",
+                description="Return a tree instead of paths (default: false)",
                 required=False,
-                default=True,
+                default=False,
                 aliases=["tree"]
             ),
             ToolParameter(
@@ -298,12 +351,13 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             "context": context
         }
         result = file_tools_instance.execute([call])
-        return result[0] if result else {}
+        return model_file_result(result[0])
 
     search_files_tool = ToolDefinition(
         name="search_files",
         description="Find case-insensitive literal text in authorized files matching a glob. "
-                    "Returns paths, line numbers and nearby text. Use read_file when you need the full definition.",
+                    "Each path lists 1-based lines. N: marks hits, N- nearby lines, … clipped text. "
+                    "Page with next_offset. Narrow glob if scan_truncated. Use read_file for exact source.",
         category="file",
         handler=search_files_handler,
         parameters=[
@@ -390,7 +444,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             call["old_content"] = old_content
 
         result = file_tools_instance.execute([call])
-        return result[0] if result else {}
+        return model_file_result(result[0])
 
     edit_file_tool = ToolDefinition(
         name="edit_file",

@@ -215,8 +215,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
         current = read_source(target) if target.is_file() else None
         digest = hashlib.sha256(content.encode()).hexdigest()
         if current==content:
-            return {'status':'unchanged','path':relative,'sha256':digest,
-                'next_action':'Identical content is already saved. Advance to another file or finish_implementation.'}
+            return {'status':'unchanged','path':relative}
         operation = 'create' if current is None else 'append' if current=='' else 'replace'
         arguments = {'tool':'edit_file','path':relative,'operation':operation,'new_content':content}
         if operation=='replace':
@@ -231,8 +230,7 @@ class DatabaseBuildAgent(DatabaseFileAgent):
                 'next_action':'Correct this write_sql call only; previously written SQL files remain saved.'}
         self._turn_progress = True
         self._seen_writes.add((relative,digest))
-        return {'status':'written','path':relative,'sha256':digest,
-            'next_action':'Complete SQL is saved. Advance; do not reread or resubmit it unless real initialization feedback requires a correction.'}
+        return {'status':'written','path':relative}
 
     def run(self, input, max_turns=None, feedback=None, console=None, label='Implement complete database'):
         """One total call limit; concrete feedback stays in the same conversation."""

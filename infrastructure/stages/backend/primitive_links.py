@@ -329,6 +329,7 @@ class PrimitiveLinks:
             results = []
             for hit, primitive in page:
                 owner = hit["requirement_id"]
+                hit = {key: value for key, value in hit.items() if key.startswith("matched_") and value}
                 hit.update(target={"requirement_id": owner, "primitive_id": primitive["id"]},
                            scope="local" if owner == rid else "external",
                            primitive=deepcopy(primitive))
@@ -336,8 +337,8 @@ class PrimitiveLinks:
                     hit["implementation"] = (self.source_lookup(primitive) if self.source_lookup
                                              else {"status": "NOT_LOCATED", "excerpts": []})
                 results.append(hit)
-            return {"primitives": results,
-                    "next_offset": page_end if any(len(group) > page_end for group in grouped.values()) else None}
+            page_info = {"next_offset": page_end} if any(len(group) > page_end for group in grouped.values()) else {}
+            return {"primitives": results, **page_info}
 
         def confirm(requirement_id, primitive_id, usage, reason):
             reference = self.confirm(references, rid, requirement_id, primitive_id, usage, reason)
@@ -389,7 +390,7 @@ class PrimitiveLinks:
                           "requirement_id, an exact primitive_id, a query, or nonempty obligation fields. "
                           "A requirement_id alone lists that owner's records. Returns up to 16 ranked "
                           "matches per type with their primitive record, matching fields, target owner and ID, "
-                          "and scope (local or external). next_offset advances each type's page and is null "
+                          "and scope (local or external). next_offset advances each type's page and is omitted "
                           "when there are no further results.",
                           {"type": "object", "properties": {
                               "query": {"type": "string", "description": 'Action keywords, a primitive ID, or HTTP method and path, e.g. "GET /api/auth/session".'},

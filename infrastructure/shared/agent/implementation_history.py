@@ -69,7 +69,7 @@ def compact_implementation_history(messages):
                 continue
             digest = hashlib.sha256(value.encode()).hexdigest()
             if (key, digest) in seen:
-                fields[key] = f"[Identical {key} {digest[:12]} retained in a later host failure]"
+                fields[key] = f"[Identical {key} retained in a later host failure]"
                 changed = True
             seen.add((key, digest))
         if changed:
@@ -88,8 +88,7 @@ def compact_implementation_history(messages):
                     arguments = json.loads(function["arguments"])
                     for key in ("old_content", "new_content", "sql"):
                         if isinstance(arguments.get(key), str) and len(arguments[key]) > 120:
-                            digest = hashlib.sha256(arguments[key].encode()).hexdigest()[:12]
-                            arguments[key] = f"[Saved edit {digest}. Use read_file for current contents.]"
+                            arguments[key] = "[Saved edit. Use read_file for current contents.]"
                     encoded = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
                     if len(encoded) < len(function["arguments"]):
                         call = {**call, "function": {**function, "arguments": encoded}}
