@@ -6,6 +6,8 @@ import os
 from infrastructure.shared.project.authorization_matrix import MATRIX_FILES
 
 
+TEMPLATES = Path(__file__).resolve().parents[1] / "project/templates"
+
 SHARED_SOURCES = {"backend/src/api/register.ts", "backend/src/app.ts", "backend/src/server.ts", "backend/src/auth-extensions.ts",
     "frontend/src/main.tsx", "frontend/src/App.tsx", "frontend/src/ui-api.ts"}
 
@@ -31,11 +33,19 @@ def source_paths(output: Path, root: str) -> list[str]:
     return sorted(result)
 
 
+def unchanged_placeholder(relative, content):
+    """Only an explicitly replaceable, pristine compiler template is a placeholder."""
+    if not content.startswith("// Replace this placeholder "):
+        return False
+    template = TEMPLATES / relative
+    return template.is_file() and template.read_text(encoding="utf-8") == content
+
+
 def editable_application_path(output, relative):
     """One ownership rule for existing and newly created application helpers."""
     if relative in MATRIX_FILES:
         return False
-    templates = Path(__file__).resolve().parents[1] / "project/templates"
+    templates = TEMPLATES
     login_templates = templates.with_name("predefined_login")
     if (output / "backend/src/platform/settings.ts").is_file() and (
         relative.startswith("backend/src/platform/") or relative in {

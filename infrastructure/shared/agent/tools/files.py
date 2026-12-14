@@ -1,6 +1,6 @@
 """Workspace-relative file reading and exact local editing operations."""
 
-from infrastructure.shared.agent.files import EXCLUDED
+from infrastructure.shared.agent.files import EXCLUDED, unchanged_placeholder
 from infrastructure.shared.agent.source_index import LARGE_SOURCE, PREVIEW_STAGES, line_index, preview_end
 from infrastructure.utils.files import normalize_newlines, read_source
 from infrastructure.utils.paths import check_path_case, relative_path
@@ -20,7 +20,10 @@ class FileToolError(ValueError):
 def workspace_path(root, path):
     """Translate a portable model path into a native path inside the project."""
     parts = relative_path(path).parts
-    if any(part.startswith(".") or part in EXCLUDED for part in parts) or parts[:2] == ("backend", "data"):
+    if any(part in EXCLUDED for part in parts):
+        raise FileToolError("EXCLUDED_DIRECTORY", "Dependency and build directories are unavailable. "
+                            "Use project examples or package manifests.", path)
+    if any(part.startswith(".") for part in parts) or parts[:2] == ("backend", "data"):
         raise FileToolError("INVALID_PATH", "Use a project source/configuration path", path)
     check_path_case(root, path)
     current = root
@@ -111,6 +114,22 @@ def read_file(files, path, start_line=None, end_line=None):
     return excerpt
 
 
+def edit_locations(lines, spans):
+    """Point into the unchanged file without echoing the proposed rewrite."""
+    locations = []
+    for tag, start, end, _, _ in spans:
+        if tag == "equal":
+            continue
+        if start == end:
+            locations.append({"insert_before_line": start + 1} if start < len(lines) else {"append": True})
+        else:
+            locations.append({"start_line": start + 1, "end_line": end,
+                              "first_line": lines[start].strip()[:100]})
+        if len(locations) == 3:
+            break
+    return locations
+
+
 def edit_file(files, path, operation, new_content, old_content=""):
     """Stage a create, unique exact replacement, prepend or append in the current batch."""
     requested_target = files.path(path)
@@ -136,7 +155,8 @@ def edit_file(files, path, operation, new_content, old_content=""):
             if not old_content:
                 raise FileToolError("INVALID_ARGUMENTS", "replace requires nonempty exact old_content", path)
             if (current.strip() and old_content.strip() == current.strip()
-                    and path not in getattr(files, 'replaceable_files', set())):
+                    and path not in getattr(files, 'replaceable_files', set())
+                    and not unchanged_placeholder(path, current)):
                 old_lines, new_lines = current.splitlines(keepends=True), new_content.splitlines(keepends=True)
                 spans = SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes()
                 retained = sum(i2-i1 for tag,i1,i2,j1,j2 in spans if tag == 'equal')
@@ -150,12 +170,10 @@ def edit_file(files, path, operation, new_content, old_content=""):
                     adaptation = {'adapted_to_local_diff': True,
                         'changed_hunks': sum(tag != 'equal' for tag,*_ in spans)}
                 else:
-                    examples = [{'start_line':i1+1, 'old_content':''.join(old_lines[i1:i2])[:1600],
-                        'new_content':''.join(new_lines[j1:j2])[:1600]}
-                        for tag,i1,i2,j1,j2 in spans if tag != 'equal'][:3]
                     raise FileToolError("WHOLE_FILE_REPLACEMENT_NOT_ALLOWED",
-                        "Proposal changes too much existing code to adapt safely. Use the provided local diff locations; preserve other owners and registrations.",
-                        path, suggested_spans=examples, retained_lines=retained, total_lines=len(old_lines))
+                        "Whole-file replacement rejected. Edit one local block at a time.",
+                        path, suggested_spans=edit_locations(old_lines, spans),
+                        retained_lines=retained, total_lines=len(old_lines))
             first = current.find(old_content)
             count = 0 if first < 0 else (2 if current.find(old_content, first + 1) >= 0 else 1)
             if count != 1:

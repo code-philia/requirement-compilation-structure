@@ -3,9 +3,8 @@
 IMPLEMENTATION_WORKFLOW = """
 Implementing primitives
 - Keep the full requirement and scenarios in view. Implement all records in the current
-  focus, including shared behavior. Other batches are linked by ID. Use read_context
-  for referenced sections or other batches when needed, especially before extending
-  an existing contract. Do not reimplement a shared dependency.
+  focus, including shared behavior. Other batches are linked by ID. When a section is referenced,
+  use read_context with its exact name to inspect omitted evidence. Do not reimplement a shared dependency.
 - Call finish_implementation once the focused work is wired. If another batch follows,
   the host replaces the focused records in the original task. Continue in the same files.
   The source in the task is the initial snapshot. Saved edits supersede it. Validation

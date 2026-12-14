@@ -31,7 +31,8 @@ def version(files, paths):
 
 def query_result(files, tool, arguments, paths, execute):
     """Cache only authorized observations; changed content/inventory gets a new key."""
-    snapshot = version(files, paths)
+    # File listings depend only on names. Searching still depends on the contents.
+    snapshot = paths if tool == "list_files" else version(files, paths)
     signature = json.dumps([tool, arguments, snapshot], sort_keys=True, ensure_ascii=False)
     key = 'query-' + hashlib.sha256(signature.encode()).hexdigest()[:20]
     cache = files.discovery_cache
@@ -51,6 +52,7 @@ def query_result(files, tool, arguments, paths, execute):
     else:
         for match in result['matches']:
             facts.update(('line', match['path'], row['line_number'], row['text']) for row in match['context'])
+    files.empty_queries = 0 if facts or arguments.get("offset") else files.empty_queries + 1
     novel = facts - files.discovery_seen
     files.discovery_seen.update(facts)
     files.discovery_no_progress = 0 if novel else files.discovery_no_progress + 1
@@ -58,6 +60,8 @@ def query_result(files, tool, arguments, paths, execute):
     if cached:
         response = {'cache_id': key, 'cached': True,
             'context_reference': f'discovery_cache[{key}]', 'new_evidence': 0}
+    if files.empty_queries >= 2:
+        response["empty_queries"] = files.empty_queries
     if files.discovery_no_progress >= 2:
         response['next_action'] = (
             'These queries yielded no new evidence. Reuse supplied files, test_tool_reference, '

@@ -25,6 +25,7 @@ from .error_analyzer import TypeScriptErrorAnalyzer
 from .responsibilities import SCOPE_RULE
 from .screenshot_guidance import SCREENSHOT_GUIDANCE
 from .shared_layout import SHELL_COMPONENT
+from .ui_primitives import parse_api_binding
 
 
 FRONTEND_IMPLEMENTATION_PROMPT = UI_RULES + SCOPE_RULE + """
@@ -59,6 +60,8 @@ and shared components.
   Trace user input into the declared state, and map API response fields back to the
   state that drives the required visible result. When a shared display has multiple API sources,
   use the binding for the current flow. Keep data bindings distinct from static props.
+- For reuse_only triggers, connect to the existing event and preserve its other actions.
+  Only assigned API actions are shown. Never duplicate a target page load on navigation.
 - For each trigger, wire its source and event, enforce the guard, read the declared
   state, execute actions in order and write the resulting state. For API actions use
   the supplied backend_implementation beside the API contract brief. Check the real
@@ -95,7 +98,8 @@ and shared components.
   frontend source only. Report a conflict with a frozen input in the finish summary.
   For accepted consumers preserve the referenced elements' behavior, state bindings,
   guards, ordered actions and effects. Keep existing contracts and working call sites.
-  Use read_frontend_primitive to inspect omitted owners or triggers by exact ID.
+  preserve_bindings are read-only constraints from other flows. Keep their existing behavior.
+  Use read_frontend_primitive(kind="requirement", primitive_id=...) for a related owner.
   Include unresolved evidence conflicts, affected behavior and both sources in the finish summary.
 - In a repair batch, address the host's reported failure and submit the edits immediately
   for the next check. For a shared name or export mismatch, update the affected call sites
@@ -175,6 +179,19 @@ def merge_excerpts(excerpts):
     return bodies, aliases
 
 
+# Only describe files present in this project. These hints do not grant edit access.
+SOURCE_ROLES = {
+    "main.tsx": "browser entry",
+    "auth-options.ts": "login labels and links",
+    "app-layout.generated.tsx": "generated layout wrapper for application.tsx",
+    "frame-routing.tsx": "embedded documents and frame routing",
+    "auth/client.ts": "session-aware HTTP transport",
+    "auth/SessionProvider.tsx": "session state and actions",
+    "api/transport.generated.ts": "generated endpoint registry and request/response types",
+    "components/accessibility.tsx": "accessible control helpers",
+}
+
+
 class FrontendImplementationAgent(ImplementationAgent):
     """Frontend agent with global error analysis and batch fix capabilities."""
 
@@ -183,7 +200,7 @@ class FrontendImplementationAgent(ImplementationAgent):
                  requirement: dict = None, *, max_turns: int | None = None, scenario_steps=None,
                  api_contracts=None, api_implementations=None, design_warnings=None, image_records=None,
                  acceptance_specs=None, related_consumers=None, design_links=None, shared_layout=None,
-                 canonical_fields=None, inherited_obligations=None, **options):
+                 canonical_fields=None, inherited_obligations=None, shared_contracts=None, **options):
         """Initialize frontend implementation agent.
 
         Args:
@@ -211,6 +228,7 @@ class FrontendImplementationAgent(ImplementationAgent):
         self.requirement = requirement or {}
         self.scenario_steps = scenario_steps or []
         self.api_contracts = api_contracts or {}
+        self.shared_contracts = shared_contracts or {}
         self.canonical_fields = canonical_fields or {}
         self.inherited_obligations = inherited_obligations or {}
         self.api_implementations = api_implementations or {}
@@ -265,7 +283,7 @@ class FrontendImplementationAgent(ImplementationAgent):
                           for page in self.pages.values()],
                 "elements": [self._element_constraints(element) for element in self.ui_elements.values()],
                 "triggers": [{key: trigger[key] for key in
-                              ("id", "source", "event", "guard", "read", "action", "write", "control_flow_obligations")
+                              ("id", "mode", "source", "event", "guard", "read", "action", "write", "control_flow_obligations")
                               if key in trigger and trigger[key] is not None}
                              for trigger in self.triggers.values()],
                 "canonical_fields": self.canonical_fields,
@@ -278,8 +296,12 @@ class FrontendImplementationAgent(ImplementationAgent):
             prompt["application_rules"] = self.requirement["application_rules"]
         if self.file_tools:
             prompt["current_sources"] = implementation_sources(self.file_tools, self._entry_points(), task)
-            prompt["existing_source_paths"] = sorted(path for path in self.file_tools.available_paths
-                                                     if path.startswith("frontend/src/"))
+            paths = {p for p in self.file_tools.available_paths if p.startswith("frontend/src/")}
+            remaining = paths.difference(prompt["current_sources"])
+            roles = {f"frontend/src/{name}": role for name, role in SOURCE_ROLES.items()
+                     if f"frontend/src/{name}" in remaining}
+            prompt["source_roles"] = roles
+            prompt["existing_source_paths"] = sorted(remaining.difference(roles))
             inline_specs = {spec["path"]: spec["source"] for spec in self.acceptance_specs if "source" in spec}
             self.file_tools.supplied_contents.update(inline_specs)
             self.file_tools.supplied_content_references.update({
@@ -322,18 +344,18 @@ class FrontendImplementationAgent(ImplementationAgent):
 
     def _entry_points(self):
         """Keep mounted state owners ahead of unrelated pages in the source budget."""
-        roots = ["frontend/src/App.tsx", "frontend/src/main.tsx", "frontend/src/application.tsx"]
+        roots = ["frontend/src/App.tsx", "frontend/src/application.tsx",
+                 "frontend/src/auth/ApplicationRoot.tsx", "frontend/src/public-routes.tsx"]
         if self.shared_layout:
             roots.append(SHELL_COMPONENT)
         yield from roots
         yield "frontend/src/navigation.ts"
-        yield from _state_imports(self.file_tools, roots)
-        yield "frontend/src/auth/SessionProvider.tsx"
+        yield from _state_imports(self.file_tools, [*roots, "frontend/src/main.tsx"])
         if any(element.get("user_write") or "user_write" in (element.get("mode") or [])
                or element.get("type") == "select" for element in self.ui_elements.values()):
             yield "frontend/src/components/accessibility.tsx"
-        yield from ("frontend/src/frame-routing.tsx",
-                    "frontend/src/auth/client.ts", "frontend/src/api/client.ts", "frontend/src/ui-api.ts")
+        if self.api_contracts:
+            yield from ("frontend/src/api/client.ts", "frontend/src/ui-api.ts")
 
     def _implementation_brief(self):
         """Attach a bounded source brief, sharing excerpt bodies across API IDs."""
@@ -376,6 +398,18 @@ class FrontendImplementationAgent(ImplementationAgent):
         result = {key: element[key] for key in
                   ("id", "type", "parent", "slot", "component", "mode", "data", "user_read", "user_write", "api_mapping")
                   if element.get(key)}
+        mappings = result.get("api_mapping", {})
+        preserved = {var: path for var, path in mappings.items()
+                     if parse_api_binding(path)[0] in self.shared_contracts}
+        if preserved:
+            result["preserve_bindings"] = preserved
+            result["api_mapping"] = {var: path for var, path in mappings.items() if var not in preserved}
+            for key in ("user_read", "user_write"):
+                if key in result:
+                    result[key] = [var for var in result[key] if var not in preserved]
+            if "data" in result:
+                result["data"] = [field for field in result["data"] if field["var"] not in preserved]
+            result = {key: value for key, value in result.items() if value not in ([], {})}
         props = {key: value for key, value in element.get("prop", {}).items()
                  if key not in {"style", "className", "width", "size"}}
         if props:
@@ -524,8 +558,12 @@ class FrontendImplementationAgent(ImplementationAgent):
         )
 
         def inspect_api_contract(api_id: str):
+            if api_id in self.shared_contracts:
+                variants = self._contract_brief(self.shared_contracts[api_id])
+                return {"status": "PRESERVE_ONLY" if variants else "UNAVAILABLE", "api_id": api_id,
+                        "contracts": variants, "scope": "Shared binding only. Preserve its other consumers."}
             if api_id not in self.api_contracts:
-                raise ValueError(f"API {api_id!r} is not referenced by this task's triggers")
+                raise ValueError(f"Use an assigned or preserve_bindings API ID. Unknown ID {api_id!r}")
             contracts = self.api_contracts[api_id]
             implementation = self.api_implementations.get(api_id, {"status": "NOT_LOCATED", "excerpts": []})
             if not contracts:
@@ -537,7 +575,7 @@ class FrontendImplementationAgent(ImplementationAgent):
             return {"status": status, "api_id": api_id, "contracts": contracts, "implementation": implementation}
 
         api_tool = AgentTool("inspect_api_contract",
-            "Look up a trigger's API ID and return its declared contract and matching backend code excerpts.",
+            "Read a task API with backend excerpts, or a preserve_bindings API's read-only contract.",
             {"type": "object", "properties": {"api_id": {"type": "string"}},
              "required": ["api_id"], "additionalProperties": False}, inspect_api_contract)
         dependency_tool = npm_dependency_tool(self.output_dir, "frontend",
@@ -550,6 +588,16 @@ class FrontendImplementationAgent(ImplementationAgent):
         if self.build_repair:
             tools.append(analyze_tool)
         return tools
+
+    def request_messages(self, definitions):
+        messages = super().request_messages(definitions)
+        # Project only this request. A later visual or obligation repair needs the originals.
+        if self.build_repair and len(messages) > 1:
+            parts = messages[1]["content"]
+            if isinstance(parts, list) and parts and any(p.get("type") == "image_url" for p in parts):
+                note = "Build repair only. Preserve the visual design. Reference images omitted for this repair."
+                messages = [messages[0], {**messages[1], "content": parts[0]["text"] + "\n" + note}, *messages[2:]]
+        return messages
 
     def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False) -> dict:
         """Run implementation or append validation feedback to its current session."""

@@ -12,7 +12,7 @@ from infrastructure.stages.requirements.batches import compact_source, design_pr
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
     ACTION_RULE, API_ACTION, UI_ACTION, NAVIGATION_ACTION, is_id_list,
-    verify_obligation_conservation,
+    shared_coverage, verify_obligation_conservation,
     validate_trigger,
     validate_trigger_framework,
     extract_control_flow_obligations,
@@ -84,9 +84,11 @@ are not already referenced by a step. Use menu_targets when present: reference i
 accepted page_id, and leave pending targets with no page_id unbound.
 The compiler assigns trigger IDs from the trigger
 keys, collects requirement and step associations, and extracts API control-flow obligations.
-On retry return the complete corrected proposal. Existing triggers may be updated by including
-their ID in triggers. Preserve their source/event and every related consumer's behavior.
-Use reuse_triggers for unchanged definitions. Changing one definition updates all its references.
+On retry return the complete corrected proposal. Only update local definitions, preserving source/event.
+For mode=reuse_only, covers lists the assigned APIs already handled by the event. Link its ID
+in step_triggers (or reuse_triggers for a requirement-wide event). Never redefine it.
+For example, when navigation opens a page with TR-LIST-MOUNT, link that mount ID to the
+step and keep the click navigation-only. Do not repeat the load on click.
 """
 
 
@@ -268,7 +270,7 @@ class TriggerDesigner:
                 tasks[rid] = compact_source(self._task(rid, ids)[0])
         return request_proposals(
             self.model, TRIGGER_DESIGN_PROMPT_BASE + "\nDefine each shared trigger once. "
-            "A later leaf may link to it only if the actions are within its own API scope.\n",
+            "Later leaves may link a shared event by ID. Define new actions only within each leaf’s API scope.\n",
             self.tree, tasks, shared_fields=("pages", "backend_apis", "backend_implementation",
                                              "canonical_fields", "existing_triggers", "ui_elements"),
         )
@@ -414,6 +416,9 @@ class TriggerDesigner:
         new_ids = proposed.keys() - triggers.keys()
         for trigger_id, trigger in proposed.items():
             old = triggers.get(trigger_id)
+            if existing.get(trigger_id, {}).get("mode") == "reuse_only":
+                errors.append(f"Link {trigger_id} by ID only. Omit its definition from triggers.")
+                continue
             if old and (trigger_id not in existing or not isinstance(trigger, dict)
                         or trigger.get("source") != old["source"] or trigger.get("event") != old["event"]):
                 errors.append(f"Trigger {trigger_id}: updates must preserve the existing source and event")
@@ -457,11 +462,18 @@ class TriggerDesigner:
         own = self.trigger_framework["requirements"].get(rid, [])
         dependencies = {tid for dep in self.tree.leaf_dependencies[rid]
                         for tid in self.trigger_framework["requirements"].get(dep, [])}
+        shared = {tid for owner, ids in self.trigger_framework["requirements"].items() if owner != rid for tid in ids}
         existing = {}
         for tid, trigger in self.trigger_framework["triggers"].items():
             calls = set(extract_control_flow_obligations(trigger))
-            if not calls.issubset(backend_apis):
+            if not (tid in own or trigger["source"] in ui_elements or (calls and tid in dependencies)):
                 continue
-            if tid in own or trigger["source"] in ui_elements or (calls and tid in dependencies):
+            if not calls.issubset(backend_apis):
+                if covers := shared_coverage(self.trigger_framework, self.backend, rid, tid):
+                    existing[tid] = {"source": trigger["source"], "event": trigger["event"],
+                                     "mode": "reuse_only", "covers": covers}
+            elif trigger.get("created_by", rid) != rid or tid in shared:
+                existing[tid] = {**trigger, "mode": "reuse_only", "covers": sorted(calls)}
+            else:
                 existing[tid] = trigger
         return existing

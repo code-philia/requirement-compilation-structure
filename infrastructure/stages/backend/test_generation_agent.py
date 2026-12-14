@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 
+from infrastructure.stages.backend.testing import canonical_contract, project_test_requirement as _test_requirement
 from infrastructure.stages.obligations import BACKEND_RULES, schema_context
 from infrastructure.shared.agent import AgentTool, BaseAgent
 from infrastructure.shared.agent.context import inline_sources
@@ -31,8 +32,11 @@ and rejected mutations assert the exact outcome and absence of unwanted writes.
 After successful mutations verify persisted state through a fresh read where observable.
 
 Import createContractTest from ../../support/contract.js in a direct child of test_directory
-(adjust the relative import only if needed). In each test, call createContractTest(t, import.meta.url).
-Its request(apiId, {status, params?, query?, headers?, body?, rawBody?, session?}) sends the real
+(adjust the relative import only if needed). In each test use
+const {database, baseURL, account, request} = createContractTest(t, import.meta.url).
+request(apiId, options) uses the supplied RequestOptions shape (internal, do not import).
+Use body for JSON or rawBody for raw data. session supplies Cookie and X-CSRF-Token.
+It sends the real
 request using the primitive's method and path, checks status and validates successful JSON responses
 against the accepted response schema. Reuse those assertions. For read-only or rejected requests
 compare a scoped, ordered DB snapshot before and after with assert.deepStrictEqual. For inserts
@@ -42,22 +46,23 @@ Use the returned response for text, headers, redirects or downloads. Assert busi
 side effects using observed data and the requirement. Never derive expectations from the actual
 response, weaken assertions to match implementation, or double-cast through unknown.
 
-The context provides database (the disposable snapshot only), baseURL and account(username?).
+database is a disposable better-sqlite3 snapshot. account() selects bootstrap only.
+account(username) selects a matching source account. Both throw if unavailable.
 fixturePasswordHash is exported alongside createContractTest for password-based Given records.
-Use the read-only helpers.ts for fixtures and session helpers. When using loginSession, first check
-that its protocol matches the supplied auth contract. Use account() only for available source or
-bootstrap accounts. Without one, create isolated Given identities via the designed registration API
+Import fixture and session helpers from ../../support/helpers.js. When using loginSession, first check
+that its protocol matches the supplied auth contract. Without an available account, create isolated Given identities via the designed registration API
 or matching schema fixtures. Follow the actual login/session primitives, including their identifiers.
 authentication.enabled indicates the starter only. Disabled does not rule out application login.
 Keep fixtures independent and avoid relying on a separate test's changes. Do not import implementation,
 reset the database, contact external origins, spawn processes, mock responses, or embed credentials.
 
-Use supplied_sources for the actual test harness and table definitions. test_directory_files
+Use supplied_sources for table definitions, seeds and existing tests. test_directory_files
 lists existing suite files at task start. An empty list means create the first suite directly.
 When revisiting a suite, read any missing test sources before editing. Preserve valid
 assertions and scenarios, adapting only what the accepted contract or evidence requires.
 support_helpers gives actual signatures from backend/tests/support/helpers.ts. Use these
 without rediscovery. Read relevant_seed_files only for missing fixture facts.
+Read backend/tests/support/contract.ts only for missing harness details.
 The host compiles strict TypeScript and runs node:test. Skip broad
 exploration of manifests, boot scripts, seed files and route implementations. Check a specific
 fixture or dependency only when its details matter. Batch independent reads. Batch related edits and
@@ -92,6 +97,8 @@ def helper_index(output):
         return {}
     signatures = {}
     source = path.read_text(encoding="utf-8")
+    for declaration in re.findall(r"^export (interface \w+.*?\{[^{}]*\})", source, re.M):
+        signatures[" ".join(declaration.split())] = "exported type"
     # The session helper splits its parameter list across lines.
     for line in re.sub(r",\n[ \t]+", ", ", source).splitlines():
         match = re.match(r"export (?:async )?function (\w+)", line)
@@ -119,33 +126,6 @@ def shared_suites(prior, rid, apis):
             examples.append({"owner": owner, "shared_apis": matches, "files": suite["files"][:4],
                              "suite_cases": [case["title"][:160] for case in checks.get("cases", [])[:6]]})
     return sorted(examples, key=lambda row: -len(row["shared_apis"]))[:3]
-
-
-def _test_requirement(requirement):
-    """Project evidence for the test author without altering the published requirement."""
-    evidence = dict(requirement.get("backend_evidence") or {})
-    if not evidence:
-        return requirement
-    evidence.pop("source_hashes", None)
-    auth = evidence.get("authorization")
-    matrix = requirement.get("authorization_matrix") or {}
-    if auth:
-        auth = evidence["authorization"] = dict(auth)
-        if "catalog" in auth and isinstance(auth["catalog"], dict):
-            auth["catalog"] = dict(auth["catalog"])
-            _reference_policy(auth["catalog"], "resources", matrix, "resources")
-        _reference_policy(auth, "policies", matrix, "related_resource_policies")
-    return {**requirement, "backend_evidence": evidence}
-
-
-def _reference_policy(source, key, matrix, target):
-    if key in source and target in matrix and _canonical(source[key]) == _canonical(matrix[target]):
-        del source[key]
-        source[f"{key}_ref"] = f"authorization_matrix.{target}"
-
-
-def _canonical(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def api_primitives(primitives):
@@ -183,9 +163,16 @@ class BackendTestGenerationAgent(BaseAgent):
         existing = sorted(path for path in paths if path.startswith(self.directory + "/"))
         seeds = [f"backend/src/db/seeds/{name}.sql" for name in task["database_entities"]]
         suites = [path for path in existing if path.endswith(".test.ts")]
-        sources = inline_sources(self.files, [SUPPORT_PATH, *tables, *suites], field="supplied_sources", limit=14000)
+        options = re.search(r"interface RequestOptions \{[^{}]*\}", SUPPORT.read_text(encoding="utf-8"))
+        if options:
+            task = {**task, "request_options": " ".join(options[0].split())}
+        else:
+            tables.insert(0, SUPPORT_PATH)
+        sources = inline_sources(self.files, [*tables, *suites], field="supplied_sources",
+                                 limit=8000 if options else 14000)
+        sources.update(inline_sources(self.files, seeds, field="supplied_sources", limit=1600))
         return {"requirement": task["requirement"], **task, "supplied_sources": sources, "test_directory_files": existing,
-                "relevant_seed_files": [path for path in seeds if path in paths]}
+                "relevant_seed_files": [path for path in seeds if path in paths and path not in sources]}
 
     def build_tools(self):
         examples = {path for row in self.examples for path in row["files"]}
@@ -233,7 +220,7 @@ class BackendTestGenerationAgent(BaseAgent):
                   "instruction": "Preserve every valid failing assertion. For a proven test defect record the old "
                                  "expectation and source evidence for the correction in a test comment. "
                                  "Never relax expectations to match a failing implementation. Resubmit."}
-        snapshot_key = _canonical(apis)
+        snapshot_key = canonical_contract(apis)
         if self.messages:
             if self._contract_snapshot != snapshot_key:
                 repair["accepted_api_primitives"] = apis

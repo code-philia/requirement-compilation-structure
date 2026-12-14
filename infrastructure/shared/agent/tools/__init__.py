@@ -10,7 +10,7 @@ from infrastructure.shared.agent.context import FILE_LINKS, project_files, relat
 from infrastructure.shared.agent.files import editable_application_path, source_paths
 from infrastructure.utils.files import read_source, save_bytes, save_text
 
-from .files import FileToolError, workspace_path
+from .files import FileToolError, edit_locations, workspace_path
 from infrastructure.shared.agent.testing_reference import ROOT as TEST_REFERENCE_ROOT
 from .schemas import TOOL_REGISTRY
 
@@ -55,6 +55,7 @@ class FileTools:
         self.changed_paths, self.last_changes = set(), []
         self.discovery_cache, self.discovery_seen = {}, set()
         self.discovery_no_progress = 0
+        self.empty_queries = 0
         self.available_paths = set(self.files)
         for directory in self.scope:
             self.available_paths.update(source_paths(self.output, directory))
@@ -233,7 +234,9 @@ class FileTools:
                     if len(old_lines) - retained >= max(20, len(old_lines) * 0.5):
                         raise FileToolError("LARGE_REPLACEMENT_NOT_ALLOWED",
                             "This batch replaces or deletes too much existing code. Keep unrelated code and submit only the affected local spans.",
-                            path, retained_lines=retained, total_lines=len(old_lines))
+                            path, retained_lines=retained, total_lines=len(old_lines),
+                            suggested_spans=edit_locations(before.splitlines(), SequenceMatcher(
+                                None, before.splitlines(), content.splitlines(), autojunk=False).get_opcodes()))
                 self.last_changes.append({"path": path, "before": before, "after": content})
             for path, content in self._pending.items():
                 save_text(self.path(path), content)

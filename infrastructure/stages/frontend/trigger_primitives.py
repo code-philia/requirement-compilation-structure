@@ -170,6 +170,39 @@ def extract_control_flow_obligations(trigger: dict) -> list[str]:
     return api_ids
 
 
+def shared_coverage(framework, backend, rid, tid):
+    """A published event can cover local calls without assigning its owner's other reads."""
+    trigger = framework["triggers"].get(tid, {})
+    owner = trigger.get("created_by")
+    if not owner or owner == rid or tid not in framework["requirements"].get(owner, ()):
+        return []
+    calls = set(extract_control_flow_obligations(trigger))
+    covered = calls.intersection(backend["requirements"].get(rid, ()))
+    if not covered or not calls.issubset(backend["requirements"].get(owner, ())):
+        return []
+    # Never hide an unrelated mutation or an unknown effect behind a reuse link.
+    if any(backend["apis"].get(aid, {}).get("data_obligation", {}).get("write") != []
+           for aid in calls - covered):
+        return []
+    return sorted(covered)
+
+
+def scoped_triggers(framework, backend, rid):
+    """Project linked events for implementation and review, leaving published actions intact."""
+    result = {}
+    for tid in framework["requirements"].get(rid, []):
+        trigger = framework["triggers"].get(tid)
+        if not trigger:
+            continue
+        covered = shared_coverage(framework, backend, rid, tid)
+        if covered and set(covered) != set(extract_control_flow_obligations(trigger)):
+            actions = [a for a in trigger["action"] if a["kind"] == API_ACTION and a["api"] in covered]
+            trigger = {**trigger, "mode": "reuse_only", "action": actions,
+                       "control_flow_obligations": [a["api"] for a in actions]}
+        result[tid] = trigger
+    return result
+
+
 def verify_obligation_conservation(framework, backend, tree, owners=None):
     """Check linked actions against declared API obligations, never against their own summary."""
     issues = []
@@ -188,7 +221,7 @@ def verify_obligation_conservation(framework, backend, tree, owners=None):
             actual = extract_control_flow_obligations(trigger)
             if not trigger or actual != trigger.get("control_flow_obligations"):
                 issues.append({"type": "invalid_trigger_obligations", "requirement": rid, "trigger": tid})
-            calls.update(actual)
+            calls.update(shared_coverage(framework, backend, rid, tid) or actual)
         if unexpected := calls - set(required):
             issues.append({"type": "unassigned_api_actions", "requirement": rid, "apis": sorted(unexpected)})
         if missing := set(required) - calls:
@@ -204,7 +237,7 @@ def verify_obligation_conservation(framework, backend, tree, owners=None):
             step = backend.get("step_obligations", {}).get(rid, {}).get(sid)
             if step and step.get("write"):
                 apis = {aid for tid in ids for aid in extract_control_flow_obligations(definitions.get(tid, {}))}
-                writes = {field for aid in apis for field in
+                writes = {field for aid in apis.intersection(required) for field in
                           backend["apis"].get(aid, {}).get("data_obligation", {}).get("write", [])}
                 if missing := set(step["write"]) - writes:
                     issues.append({"type": "missing_step_writes", "requirement": rid, "step": sid,

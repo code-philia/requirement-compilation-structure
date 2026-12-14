@@ -9,7 +9,21 @@ from infrastructure.stages.database.obligations.records import check_symbols
 
 
 CONTRACT_FIELDS = {"request", "response", "input", "output", "precondition", "postcondition", "authorization"}
-EDITABLE_FIELDS = CONTRACT_FIELDS | {"data_obligation", "callees", "callers"}
+UPDATE_PROPERTIES = {
+    key: {"type": "object", "description": f'{label} JSON Schema, e.g. {{"type":"object","properties":{{}}}}.'}
+    for key, label in (("request", "API request"), ("response", "API response"),
+                       ("input", "DB input"), ("output", "DB output"))
+}
+UPDATE_PROPERTIES.update({
+    "precondition": {"type": "string", "description": "Required state, e.g. signed-in user."},
+    "postcondition": {"type": "string", "description": "Guaranteed effect, e.g. order saved."},
+    "authorization": {"type": "object", "description": "API policy, e.g. kind=matrix, resource=order, action=read."},
+    "data_obligation": {"type": "object", "description": "Full read/write lists, e.g. read=[order.id], write=[]."},
+    **{key: {"type": "array", "items": {"type": "string"},
+             "description": f"All {key} in the target requirement, e.g. [{example}]."}
+       for key, example in (("callers", "api-list"), ("callees", "db-list"))},
+})
+EDITABLE_FIELDS = UPDATE_PROPERTIES.keys()
 RECALL_LIMIT = 16  # Per primitive type, in both search results and injected context.
 REFERENCE_USES = ("reuse", "preserve_invariant", "extend")
 POLICY_TABLES = {"user_session", "user_role", "role_permission"}
@@ -395,8 +409,10 @@ class PrimitiveLinks:
             return {"status": "confirmed", "reference": reference}
 
         def update(requirement_id, primitive_id, changes, reason):
+            if not isinstance(changes, dict):
+                raise ValueError("changes must be an object of editable fields")
             if unsupported := changes.keys() - EDITABLE_FIELDS:
-                raise ValueError(f"Fields cannot be updated: {', '.join(sorted(unsupported))}")
+                raise ValueError(f"Cannot update {sorted(unsupported)}. Use only {sorted(EDITABLE_FIELDS)}")
             if not reason.strip() or not changes:
                 raise ValueError("Supply a source-backed reason and only contract, obligation or caller/callee changes")
             primitive = self.locate(requirement_id, primitive_id)
@@ -459,8 +475,11 @@ class PrimitiveLinks:
                            "usage": {"type": "string", "enum": list(REFERENCE_USES)}, "reason": {"type": "string"}},
                            "required": [*identity_params, "usage", "reason"], "additionalProperties": False}, confirm))
         if allow_updates:
-            tools.append(AgentTool("update_related_primitive", "Apply a justified partial update and propagate its contract to matching primitives.",
-                          {"type": "object", "properties": {**identity_params, "changes": {"type": "object"},
-                                                             "reason": {"type": "string"}},
+            tools.append(AgentTool("update_related_primitive", "Propagate changed fields to matching primitives. "
+                          "Omit unchanged fields. ID, type and signature are immutable.",
+                          {"type": "object", "properties": {**identity_params,
+                           "changes": {"type": "object", "properties": UPDATE_PROPERTIES, "minProperties": 1,
+                                       "additionalProperties": False, "description": "Replace each supplied field in full."},
+                           "reason": {"type": "string", "description": "Source evidence, e.g. step S1 needs order status."}},
                            "required": [*identity_params, "changes", "reason"], "additionalProperties": False}, update))
         return tools

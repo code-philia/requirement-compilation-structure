@@ -26,7 +26,8 @@ from infrastructure.stages.frontend.implementation_tests import FrontendImplemen
 from infrastructure.stages.frontend.responsibilities import rule_context
 from infrastructure.stages.frontend.screenshot_guidance import shared_layout_image_records
 from infrastructure.stages.frontend.shared_layout import SHELL_COMPONENT, publish_shared_layout
-from infrastructure.stages.frontend.ui_primitives import layout_elements, page_candidates
+from infrastructure.stages.frontend.trigger_primitives import scoped_triggers
+from infrastructure.stages.frontend.ui_primitives import layout_elements, page_candidates, parse_api_binding
 from infrastructure.stages.frontend.integration_repair import (
     confirmed_backend_failure, inspect_chain, report_chain,
 )
@@ -232,12 +233,19 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     schema = read_artifact(arc_dir, "db_schema.json") if (arc_dir / "db_schema.json").is_file() else {}
     verifier = ReviewGate(output_dir, "frontend", settings)
 
-    def frontend_review_task(rid, entry):
+    trigger_backend = {"requirements": apis_by_requirement,
+                       "apis": {aid: variants[0]["primitive"] for aid, variants in api_contracts.items()}}
+
+    def trigger_scope(rid):
+        linked = scoped_triggers(trigger_primitives, trigger_backend, rid)
         ids = set(apis_by_requirement.get(rid, ()))
-        for tid in trigger_primitives["requirements"].get(rid, []):
-            trigger = trigger_primitives["triggers"].get(tid, {})
+        for trigger in linked.values():
             ids.update(trigger.get("control_flow_obligations", []))
             ids.update(a["api"] for a in trigger.get("action", []) if a.get("kind") == "api" and a.get("api"))
+        return linked, ids
+
+    def frontend_review_task(rid, entry):
+        linked, ids = trigger_scope(rid)
         primitives = []
         for aid in sorted(ids):
             for contract in api_contracts.get(aid, []):
@@ -245,7 +253,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     primitives.append(contract["primitive"])
         batches = entry.get("implementation_batches", {}).get("assignments", [])
         assigned = [key for group in batches for key in group]
-        task = review_task(tree, schema, rid, primitives, ui=ui_primitives, triggers=trigger_primitives,
+        task = review_task(tree, schema, rid, primitives, ui=ui_primitives,
+                           triggers={**trigger_primitives, "triggers": linked},
                            assigned=assigned)
         # Older checkpoints and incomplete designs may lack assignment records.
         task["check_ids"] = list(dict.fromkeys([*task["check_ids"], *ui_primitives["requirements"].get(rid, []),
@@ -299,7 +308,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     backend_sources = BackendApiSources(output_dir)
     recheck_after_layout = set()
     links = FrontendLinks(tree, ui_primitives, trigger_primitives,
-                          {aid: variants[0]["primitive"] for aid, variants in api_contracts.items() if variants})
+                          trigger_backend["apis"])
     app_shell = ui_primitives.get("app_shell")
     shared_ids = layout_elements(ui_primitives)
     shell_path = output_dir / SHELL_COMPONENT
@@ -331,26 +340,14 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                "scenarios and read-only acceptance tests. Inspect existing frontend and backend "
                                "sources, reuse the application layout and routes, and preserve earlier features."}]
 
-        # Get triggers for this requirement
-        trigger_ids = trigger_primitives.get("requirements", {}).get(rid, [])
-
         # Collect UI elements
         ui_elements = {}
         for eid in element_ids:
             if eid in ui_primitives["elements"]:
                 ui_elements[eid] = ui_primitives["elements"][eid]
 
-        # Collect triggers
-        triggers = {}
-        for tid in trigger_ids:
-            if tid in trigger_primitives["triggers"]:
-                triggers[tid] = trigger_primitives["triggers"][tid]
-
-        api_ids = {action["api"] for trigger in triggers.values() for action in trigger.get("action", [])
-                   if action.get("kind") == "api" and action.get("api")}
-        api_ids.update(api_id for trigger in triggers.values()
-                       for api_id in trigger.get("control_flow_obligations", []))
-        api_ids.update(apis_by_requirement.get(rid, set()))
+        triggers, api_ids = trigger_scope(rid)
+        scoped_framework = {**trigger_primitives, "triggers": {**trigger_primitives["triggers"], **triggers}}
         scenario_steps = [{**tree.steps[sid], "triggers": trigger_primitives.get("steps", {}).get(sid, [])}
                           for sid in tree.own_steps[rid]]
 
@@ -399,6 +396,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 entry["layout"] = app_shell["root"]
                 publish_shared_layout(output_dir, ui_primitives)
         contracts = {api_id: api_contracts.get(api_id, []) for api_id in sorted(api_ids)}
+        binding_ids = {parse_api_binding(path)[0] for element in ui_elements.values()
+                       for path in element.get("api_mapping", {}).values()}
+        shared_ids_for_bindings = binding_ids - api_ids - {""}
         support = schema.get("requirement_support", {}).get(rid, {})
         agent = FrontendImplementationAgent(
             canonical_fields=field_evidence(
@@ -413,11 +413,12 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             output_dir=output_dir,
             arc_dir=arc_dir,
             requirement=requirement,
-            related_consumers=frontend_consumers(tree, ui_primitives, trigger_primitives, rid,
+            related_consumers=frontend_consumers(tree, ui_primitives, scoped_framework, rid,
                 accepted={owner for owner, item in entries.items() if item["status"] == "COMPLETE"}),
             design_links=links,
             scenario_steps=scenario_steps,
             api_contracts=contracts,
+            shared_contracts={key: api_contracts.get(key, []) for key in shared_ids_for_bindings},
             api_implementations={api_id: backend_sources.locate(api_id, variants)
                                  for api_id, variants in contracts.items()},
             design_warnings=warnings,

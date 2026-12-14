@@ -121,6 +121,8 @@ def model_file_result(envelope):
         view = {"tree": result["tree_view"]}
     else:
         view = {"paths": result["paths"]}
+    if result.get("empty_queries") and not result.get("next_offset"):
+        view["next_action"] = "No new evidence. Use the known sources or narrow the search to a missing symbol."
     for key in ("next_offset", "scan_truncated", "skipped_files"):
         if result.get(key):
             view[key] = result[key]
@@ -152,7 +154,8 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
 
     read_file_tool = ToolDefinition(
         name="read_file",
-        description="Read one known file or an inclusive line range. Use list_files for unknown paths. "
+        description="Read project sources/config only. No node_modules or build outputs. "
+                    "Use package manifests and local usage examples for dependencies. Use list_files for unknown paths. "
                     "Send separate read_file calls in the same response for independent paths or ranges. "
                     "For large files a path alone may return a preview and selected line_index. "
                     "Use explicit start_line and end_line for source. Check end_line and total_lines.",
@@ -169,6 +172,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="start_line",
                 type="integer",
+                minimum=1,
                 description="Starting line number (1-indexed, inclusive). Omit to read from beginning.",
                 required=False,
                 aliases=["start", "from_line"]
@@ -176,7 +180,8 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="end_line",
                 type="integer",
-                description="Ending line number (1-indexed, inclusive). Omit to read to end.",
+                minimum=1,
+                description="Inclusive, at least start_line. At most 2000 lines per range, default 400 with start_line.",
                 required=False,
                 aliases=["end", "to_line"]
             )
@@ -251,7 +256,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
 
     list_files_tool = ToolDefinition(
         name="list_files",
-        description="Find authorized file paths by POSIX glob. Narrow the glob when you know the directory. "
+        description="Find project files by POSIX glob. Dependencies (node_modules) and build outputs are unavailable. "
                     "Use next_offset for more results. Optional depth and tree settings filter or display the returned page.",
         category="file",
         handler=list_files_handler,
@@ -267,6 +272,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="max_depth",
                 type="integer",
+                minimum=0,
                 description="Maximum path depth from the project root in the returned page. Default 0 leaves the page unfiltered by depth.",
                 required=False,
                 default=0,
@@ -283,7 +289,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="exclude_noise",
                 type="boolean",
-                description="Exclude large dependency directories like node_modules, dist, .git (default: true)",
+                description="Hide noisy paths in the returned page. False cannot expand the authorized inventory.",
                 required=False,
                 default=True,
                 aliases=["filter"]
@@ -291,6 +297,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="offset",
                 type="integer",
+                minimum=0,
                 description="Pagination offset (default: 0)",
                 required=False,
                 default=0
@@ -298,6 +305,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="limit",
                 type="integer",
+                minimum=1, maximum=100,
                 description="Page size from 1 to 100 (default: 100). Use next_offset for more paths.",
                 required=False,
                 default=100
@@ -355,7 +363,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
 
     search_files_tool = ToolDefinition(
         name="search_files",
-        description="Find case-insensitive literal text in authorized files matching a glob. "
+        description="Find case-insensitive literal text in project files. Dependency and build directories are excluded. "
                     "Each path lists 1-based lines. N: marks hits, N- nearby lines, … clipped text. "
                     "Page with next_offset. Narrow glob if scan_truncated. Use read_file for exact source.",
         category="file",
@@ -364,7 +372,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="query",
                 type="string",
-                description="Text to search for (case-insensitive literal search, not regex)",
+                description="Nonempty literal, up to 256 characters, case-insensitive.",
                 required=True,
                 aliases=["pattern", "search_term", "text"]
             ),
@@ -379,6 +387,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="offset",
                 type="integer",
+                minimum=0,
                 description="Pagination offset (default: 0)",
                 required=False,
                 default=0
@@ -386,6 +395,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="limit",
                 type="integer",
+                minimum=1, maximum=100,
                 description="Page size from 1 to 100 (default: 20). Use next_offset for more matches.",
                 required=False,
                 default=20
@@ -393,7 +403,8 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="context",
                 type="integer",
-                description="Number of context lines around each match (0-5, default: 2)",
+                description="Number of context lines around each match (default: 2)",
+                enum=list(range(6)),
                 required=False,
                 default=2
             )
@@ -450,7 +461,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
         name="edit_file",
         description="Create a file that does not yet exist, insert at a file boundary, or replace one unique exact span. "
                     "Send separate edit_file calls in one response for related changes. Large additions are allowed. "
-                    "Keep unrelated existing code intact.",
+                    "Keep existing files intact outside the target span. Never submit a full file as old_content.",
         category="file",
         handler=edit_file_handler,
         parameters=[

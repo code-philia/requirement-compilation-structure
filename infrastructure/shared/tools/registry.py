@@ -20,9 +20,11 @@ class ToolParameter:
     type: str  # "string", "integer", "boolean", "array", "object"
     description: str
     required: bool = True
-    enum: Optional[List[str]] = None
+    enum: Optional[List[str | int]] = None
     default: Optional[Any] = None
     aliases: List[str] = field(default_factory=list)  # Alternative parameter names
+    minimum: Optional[int] = None
+    maximum: Optional[int] = None
 
     def to_schema(self) -> Dict[str, Any]:
         """Convert to JSON Schema format."""
@@ -32,6 +34,10 @@ class ToolParameter:
         }
         if self.enum:
             schema["enum"] = self.enum
+        if self.minimum is not None:
+            schema["minimum"] = self.minimum
+        if self.maximum is not None:
+            schema["maximum"] = self.maximum
         return schema
 
 
@@ -148,7 +154,7 @@ class ToolDefinition:
                 # Type checking
                 if param.type == "string" and not isinstance(value, str):
                     return False, f"Parameter {param.name} must be a string, got {type(value).__name__}"
-                elif param.type == "integer" and not isinstance(value, int):
+                elif param.type == "integer" and type(value) is not int:
                     return False, f"Parameter {param.name} must be an integer, got {type(value).__name__}"
                 elif param.type == "boolean" and not isinstance(value, bool):
                     return False, f"Parameter {param.name} must be a boolean, got {type(value).__name__}"
@@ -156,6 +162,11 @@ class ToolDefinition:
                     return False, f"Parameter {param.name} must be an array, got {type(value).__name__}"
                 elif param.type == "object" and not isinstance(value, dict):
                     return False, f"Parameter {param.name} must be an object, got {type(value).__name__}"
+
+                if param.minimum is not None and value < param.minimum:
+                    return False, f"Parameter {param.name} must be >= {param.minimum}"
+                if param.maximum is not None and value > param.maximum:
+                    return False, f"Parameter {param.name} must be <= {param.maximum}"
 
                 # Enum checking
                 if param.enum and value not in param.enum:

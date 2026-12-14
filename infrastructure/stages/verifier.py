@@ -1,4 +1,5 @@
 """Read-only, source-based review. No language parser or application-specific rules."""
+from copy import deepcopy
 from hashlib import sha256
 import json
 import os
@@ -23,6 +24,7 @@ Return one JSON object {"satisfied":["api-list"],"findings":[{"id":"db-list",
 "status":"UNKNOWN","expected":"read order status","observed":"query helper omitted"}]}.
 Use actual check IDs. For a VIOLATED finding include evidence, e.g.
 {"path":"src/list.ts","line":12,"quote":"return []","repair":"return the query result"}.
+For all checks passed return {"satisfied":["api-list"],"findings":[]} using actual IDs.
 Keep each finding concise. Omit evidence fields for UNKNOWN.
 Account for every check_ids entry exactly once, either in satisfied or in findings.
 A finding has id, status, expected and observed (short strings). Use UNKNOWN for
@@ -41,6 +43,7 @@ cause a finding here. A purely visual step with no required server effect is
 satisfied if the design and evidence establish that scope. Missing server evidence
 remains UNKNOWN.""",
     "frontend": "Check page reachability, controls, input/display bindings and ordered trigger effects on UI state, APIs and navigation. "
+                "For reuse_only check the linked event and its displayed API actions only. "
                 "Judge only client use of contracts, never server internals or database access. "
                 "Check each incoming rule against its local feature using the corresponding check ID. "
                 "Do not demand other owners' page implementations or pass unsupported API calls." + SCOPE_RULE,
@@ -72,13 +75,70 @@ def snapshot(root: Path, layer: str):
     return files
 
 
+RECHECK = """
+For this small repair, re-evaluate check_ids individually. Compare the current lines in repair_range
+with the supplied previous text and check the impact on ALL previously_satisfied IDs.
+Report regressions or uncertainty for any of those IDs in findings as usual.
+Add "preserved":true ONLY to confirm every unlisted previously_satisfied ID
+remains satisfied. Otherwise explicitly account for all IDs. Example:
+{"satisfied":["fixed-id"],"preserved":true,"findings":[]}.
+"""
+
+
+def repair_scope(task, files, sources, baseline):
+    """Limit reporting only for a small contiguous fix in the cited file, with identical evidence scope."""
+    if not baseline or task.get("accepted_consumers") or not task.get("previous_findings"):
+        return {}
+    previous, before, supplied = baseline
+    if previous != {k: v for k, v in task.items() if k not in ("changed_paths", "previous_findings")}:
+        return {}
+    if files.keys() != before.keys() or set(supplied) != sources.keys():
+        return {}
+    edits = [p for p in files if files[p] != before[p]]
+    findings = task["previous_findings"]
+    if len(edits) != 1 or {f["path"] for f in findings} != set(edits):
+        return {}
+    path = edits[0]
+    old, new = before[path].splitlines(), files[path].splitlines()
+    if path not in task["changed_paths"]:
+        return {}
+    start = 0
+    while start < min(len(old), len(new)) and old[start] == new[start]:
+        start += 1
+    end = 0
+    while end < min(len(old), len(new)) - start and old[-end - 1] == new[-end - 1]:
+        end += 1
+    removed, added = old[start:len(old) - end], new[start:len(new) - end]
+    if not removed or not added or max(len(removed), len(added)) > 4 or set(removed).intersection(added):
+        return {}
+    delta = "\n".join([*removed, *added])
+    if len(delta) > 1200:
+        return {}
+    focus = {task["requirement"]["id"], *(s["id"] for s in task.get("steps", []))}
+    for finding in findings:
+        key = finding["id"]
+        focus.add(key)
+        trigger = task.get("triggers", {}).get(key, {})
+        focus.add(trigger.get("source"))
+        for action in trigger.get("action", []):
+            focus.update(action.get(k) for k in ("api", "ui", "page") if isinstance(action.get(k), str))
+    checks = task["check_ids"]
+    focus.update(key for key in checks if key in delta)
+    if not set(checks) - focus:
+        return {}
+    return {"repair_range": {"path": path, "start_line": start + 1, "end_line": start + len(added),
+                             "before": "\n".join(removed)},
+            "previously_satisfied": [key for key in checks if key not in focus],
+            "check_ids": [key for key in checks if key in focus]}
+
+
 class ImplementationVerifier(BaseAgent):
     def __init__(self, layer, files, *, model=None):
         super().__init__(model=model, json_mode=True)
         self.layer = layer
         self.files = files
 
-    def review(self, task):
+    def review(self, task, *, baseline=None):
         sources = collect_sources(self.files, task, limit=SOURCE_LIMIT)
         scope = {"supplied_files": list(sources), "omitted_count": len(self.files) - len(sources),
                  "source_chars": sum(map(len, sources.values()))}
@@ -94,15 +154,32 @@ class ImplementationVerifier(BaseAgent):
         ordered = sorted(sources, key=lambda path: (path in changed, path))
         # Keep the exact scenario beside the verdict checklist, after the long evidence.
         focus = ("requirement", "steps", "application_rules", "previous_findings", "check_ids")
-        response = self.model.generate_json(REVIEW + LAYER[self.layer], {
+        local = repair_scope(task, self.files, sources, baseline)
+        if local:
+            scope["rechecked_ids"] = local["check_ids"]
+        response = self.model.generate_json(REVIEW + LAYER[self.layer] + (RECHECK if local else ""), {
             "sources": {path: sources[path] for path in ordered}, "omitted_count": scope["omitted_count"],
             **{k: v for k, v in task.items() if k not in focus},
-            **{k: task[k] for k in focus if k in task}})
+            **{k: task[k] for k in focus if k in task}, **local})
 
         try:
-            if not isinstance(response, dict) or set(response) != {"satisfied", "findings"}:
+            if local and isinstance(response, dict) and "preserved" in response:
+                response = dict(response)
+                if response.pop("preserved") is not True:
+                    raise ValueError("Unconfirmed repair impact")
+                passed, issues = response.get("satisfied", []), response.get("findings", [])
+                if not isinstance(passed, list) or not isinstance(issues, list):
+                    raise ValueError("Expected satisfied and findings arrays")
+                reported = passed + [f.get("id") for f in issues if isinstance(f, dict)]
+                response["satisfied"] = passed + [i for i in local["previously_satisfied"] if i not in reported]
+            if not isinstance(response, dict) or not response or response.keys() - {"satisfied", "findings"}:
                 raise ValueError("Expected satisfied and findings")
-            result = self.validate(response["satisfied"], response["findings"], set(task["check_ids"]), sources)
+            # Only absent arrays default to empty. validate still requires exact ID coverage.
+            result = self.validate(response.get("satisfied", []), response.get("findings", []),
+                                   set(task["check_ids"]), sources)
+            if local:
+                passed = set(result["satisfied_ids"])
+                result["satisfied_ids"] = [i for i in task["check_ids"] if i in passed]
         except ValueError as error:
             result = {"status": "UNKNOWN", "reason": "invalid_review", "diagnostic": str(error), "findings": []}
         return {**scope, **result, "turns": 1}
@@ -178,12 +255,14 @@ class ReviewGate:
         self.cache = {}
         self.confirmed = {}
         self.subjects = {}
+        self.pending = None
 
     def check(self, entry, task, changed, *, tree=None, consumers=None, can_repair=True):
         mode = self.settings.verifier_mode
         if mode == "off":
             return {"mode": mode, "status": "SKIPPED", "findings": [], "repair": False}
         history = entry.setdefault("verification_history", [])
+        pending, self.pending = self.pending, None
         try:
             if callable(task):
                 task = task()
@@ -214,7 +293,11 @@ class ReviewGate:
             else:
                 context = {**task, "previous_findings": previous.get("findings", [])}
                 if files:
-                    result = ImplementationVerifier(self.layer, files, model=self.model).review(context)
+                    verifier = ImplementationVerifier(self.layer, files, model=self.model)
+                    if pending and previous.get("digest") == pending[0] and previous.get("repair"):
+                        result = verifier.review(context, baseline=pending[1])
+                    else:
+                        result = verifier.review(context)
                 else:
                     result = {"status": "UNKNOWN", "reason": "empty_source_scope", "findings": []}
                 result = {**result, "digest": digest}
@@ -232,6 +315,10 @@ class ReviewGate:
             old.get("repair") and old.get("digest") == digest for old in history
         )
         repair = bool(violations and mode == "repair" and can_repair and not repeated)
+        if repair and len(violations) == len(result["findings"]) and not related and result.get("supplied_files"):
+            # Retain only the immediate candidate in memory, never in history or prompts.
+            design = {k: v for k, v in task.items() if k != "changed_paths"}
+            self.pending = (digest, (deepcopy(design), files, result["supplied_files"]))
         verdict = {**result, "mode": mode, "repair": repair}
         if not history or history[-1] != verdict:
             history.append(verdict)

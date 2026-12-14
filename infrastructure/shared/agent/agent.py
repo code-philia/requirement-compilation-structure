@@ -149,7 +149,10 @@ class BaseAgent:
                 handler = self.tools[name].handler
                 inspect.signature(handler).bind(**arguments)
                 value = handler(**arguments)
-                result = {"ok": True, "result": value}
+                if name in {"read_file", "search_files", "list_files"} and isinstance(value, dict) and value.get("error"):
+                    result = {"ok": False, "error": value["error"]}
+                else:
+                    result = {"ok": True, "result": value}
             except Exception as error:
                 result = {"ok": False, "error": self.tool_error_feedback(call, error)}
                 name = getattr(getattr(call, "function", None), "name", None)
@@ -183,11 +186,13 @@ class BaseAgent:
                 "FILE_ALREADY_EXISTS": "Read that file and edit the affected span. Retry create only for a new path.",
                 "OLD_CONTENT_NOT_FOUND": "Read the current range and copy its exact text for old_content.",
                 "OLD_CONTENT_NOT_UNIQUE": "Add neighboring lines to old_content until it identifies one span.",
-                "WHOLE_FILE_REPLACEMENT_NOT_ALLOWED": "Use the affected ranges in suggested_spans and preserve unrelated code.",
-                "LARGE_REPLACEMENT_NOT_ALLOWED": "Reduce the scope of the change and preserve unrelated code.",
                 "WRITE_NOT_ALLOWED": "Find a writable owner in the task scope or report the upstream blocker.",
                 "READ_NOT_ALLOWED": "Use the file scope or list_files to find an authorized source.",
             }.get(details.get("code"))
+            if details.get("code") in {"WHOLE_FILE_REPLACEMENT_NOT_ALLOWED", "LARGE_REPLACEMENT_NOT_ALLOWED"}:
+                result.pop("example", None)
+                guidance = ("suggested_spans are locations in the unchanged file. Keep the existing structure. "
+                            "For a large feature create a separate module and replace only the import and wiring.")
             if guidance:
                 result["instruction"] = guidance + " Keep earlier successful edits."
         if isinstance(error, TypeError) and call.function.name in self.tools:

@@ -291,15 +291,21 @@ class ImplementationAgent(BaseAgent):
 
     def start(self, input):
         super().start(input)
-        self.tools["read_context"] = AgentTool("read_context",
-            "Read a named section, batch-N, or id/<primitive ID> from other_batches. Continue JSON with next_offset.",
+        description = "Read only the exact section named by a read_context reference. Continue with next_offset."
+        if len(self.context.batches) > 1:
+            description += " Also accepts batch-N and id/<primitive ID> listed in other_batches."
+        self.tools["read_context"] = AgentTool("read_context", description,
             {"type": "object", "properties": {"section": {"type": "string"}, "offset": {"type": "integer"}},
              "required": ["section"], "additionalProperties": False}, self.context.read)
         return self.messages
 
     def request_messages(self, definitions):
-        return bounded_history(super().request_messages(definitions), definitions,
-                               self.file_tools, self.context.sections)
+        messages = bounded_history(super().request_messages(definitions), definitions,
+                                   self.file_tools, self.context.sections)
+        # History compression itself can create a section on any turn.
+        if not self.context.sections:
+            definitions[:] = [tool for tool in definitions if tool["function"]["name"] != "read_context"]
+        return messages
 
     def next_batch(self, summary):
         if self.context.advance():

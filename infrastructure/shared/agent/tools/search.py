@@ -4,6 +4,7 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import PurePosixPath
 
+from infrastructure.shared.agent.files import EXCLUDED
 from .files import FileToolError
 from .discovery_cache import refresh_paths, query_result
 
@@ -23,9 +24,14 @@ def matches_glob(path, pattern):
 
 
 def candidates(files, glob):
-    refresh_paths(files)
     # Validate even when the source inventory is empty.
     matches_glob('validation',glob)
+    for part in glob.split('/')[:-1]:
+        if part in EXCLUDED:
+            raise FileToolError("EXCLUDED_DIRECTORY",
+                f"{part} is outside the source inventory even with exclude_noise=false. "
+                "Use project examples or package manifests. Skip dependency and build directories.")
+    refresh_paths(files)
     return [path for path in sorted(files.available_paths)
         if files.can_read(path) and matches_glob(path,glob)]
 
@@ -35,9 +41,7 @@ def bounds(offset, limit):
         raise FileToolError("INVALID_SEARCH_BOUNDS", "offset >= 0 and 1 <= limit <= 100 are required")
 
 
-def _list_files(files, glob="**/*", offset=0, limit=30):
-    bounds(offset,limit)
-    paths = candidates(files,glob)
+def _list_files(paths, glob, offset, limit):
     chosen = paths[offset:offset+limit]
     return {"glob":glob, "paths":chosen, "total":len(paths), "offset":offset,
         "next_offset":offset+limit if offset+limit<len(paths) else None}
@@ -62,13 +66,7 @@ def _excerpt_line(number, line, query):
             "text_truncated": len(line) > start + 500}
 
 
-def _search_files(files, query, glob="**/*", offset=0, limit=20, context=2):
-    bounds(offset,limit)
-    if not isinstance(query,str) or not query.strip() or len(query)>256:
-        raise FileToolError("INVALID_SEARCH_QUERY", "Use a nonempty literal query of at most 256 characters")
-    if type(context) is not int or not 0 <= context <= 5:
-        raise FileToolError("INVALID_SEARCH_CONTEXT", "Use 0 <= context <= 5")
-    paths = candidates(files,glob)
+def _search_files(files, paths, query, glob, offset, limit, context):
     folded = query.casefold()
     matches, skipped, seen = [], [], 0
     scanned_bytes, excerpt_chars = 0, 0
@@ -111,7 +109,7 @@ def list_files(files, glob="**/*", offset=0, limit=30):
     bounds(offset, limit)
     paths = candidates(files, glob)
     return query_result(files, 'list_files', {'glob': glob, 'offset': offset, 'limit': limit},
-        paths, lambda: _list_files(files, glob, offset, limit))
+        paths, lambda: _list_files(paths, glob, offset, limit))
 
 
 def search_files(files, query, glob="**/*", offset=0, limit=20, context=2):
@@ -124,4 +122,4 @@ def search_files(files, query, glob="**/*", offset=0, limit=20, context=2):
     paths = candidates(files, glob)
     return query_result(files, 'search_files', {'query': query.casefold(), 'glob': glob,
         'offset': offset, 'limit': limit, 'context': context}, paths,
-        lambda: _search_files(files, query, glob, offset, limit, context))
+        lambda: _search_files(files, paths, query, glob, offset, limit, context))
