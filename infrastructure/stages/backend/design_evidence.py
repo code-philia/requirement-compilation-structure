@@ -2,6 +2,21 @@
 from infrastructure.shared.agent import AgentTool
 
 
+def design_requirement(rid, source):
+    """Present the same source steps and reviewed actions in both API design passes."""
+    effects = source.get("step_db_obligations", {})
+    steps = []
+    for step in source.get("steps", []):
+        sid = step["id"]
+        steps.append({"id": sid, "scenario": step.get("scenario", {}).get("name", ""),
+                      **{key: step.get(key, "") for key in ("Given", "When", "Then")},
+                      **({"references": step["references"]} if step.get("references") else {}),
+                      **({"obligation": effects[sid]} if sid in effects else {})})
+    return {"id": rid, "name": source.get("name", ""),
+            "description": source.get("source_description", source.get("description", "")),
+            "steps": steps, **{key: source[key] for key in ("ancestor_context", "data_actions") if source.get(key)}}
+
+
 def visual_tools(agent):
     records = {item["reference"]: item for item in agent.images}
     if not records:

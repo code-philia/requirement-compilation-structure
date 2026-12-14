@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 import re
 from .primitive_links import LINK_INSTRUCTION, ROUTE_RULES, check_host_route
-from .design_evidence import visual_tools
+from .design_evidence import design_requirement, visual_tools
 from infrastructure.stages.obligations import BACKEND_RULES, schema_context, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
@@ -56,7 +56,9 @@ Each DB Access primitive must have:
 
 3. **Completeness**:
    - Cover every persistent effect of When/Then. Given is context. UI-only steps need no API.
-   - Every required field must appear in obligations
+   - Compare data_actions with the source. Shared fields do not imply shared behavior.
+     Preserve distinct operations, including those without a scenario. Reuse an API
+     when its contract supports the operation. Do not create an API per step.
 
 4. **Field Format**:
    - Use dot notation: `{table}.{field}` (e.g., `user.username`)
@@ -123,34 +125,11 @@ class PrimitiveDeclarationAgent(BaseAgent):
 
     def build_user_prompt(self, task: dict) -> str:
         """Build Declaration Stage task prompt."""
-        # Extract step details
-        steps_detail = []
-        step_obligations = self.requirement.get("step_db_obligations", {})
-
-        for step in self.requirement.get("steps", []):
-            step_id = step["id"]
-            step_obl = step_obligations.get(step_id, {})
-
-            steps_detail.append({
-                "id": step_id,
-                "scenario": step.get("scenario", {}).get("name", ""),
-                "Given": step.get("Given", ""),
-                "When": step.get("When", ""),
-                "Then": step.get("Then", ""),
-                **({"references": step["references"]} if step.get("references") else {}),
-                **({"obligation": step_obl} if step_id in step_obligations else {}),
-            })
-
         req_obligation = self.requirement.get("db_obligation", {})
         prompt = {
             **schema_context("database_schema", schema_inventory(self.schema, self.requirement)),
             "task": "Declare API and DB Access primitives with signatures and obligations",
-            "requirement": {
-                "id": self.requirement_id,
-                "name": self.requirement.get("name", ""),
-                "description": self.requirement.get("description", ""),
-                "steps": steps_detail
-            },
+            "requirement": design_requirement(self.requirement_id, self.requirement),
             "requirement_obligation": {
                 "read": req_obligation.get("read", []),
                 "write": req_obligation.get("write", [])
@@ -158,7 +137,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
             "inherited_obligations": self.requirement.get("inherited_obligations", {}),
             "instructions": [
-                "1. Analyze each step (Given/When/Then) and its obligations",
+                "1. Cover the description, applicable parent rules and each scenario step",
                 "2. Declare API primitives with HTTP method + path",
                 "3. Declare DB Access primitives with function signatures",
                 "4. Ensure obligation conservation holds",

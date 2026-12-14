@@ -41,6 +41,8 @@ BACKEND_RULES += EVIDENCE_RULES + """
 Declare direct effects on API and DB access primitives. The host tracks
 inherited_obligations separately. Do not redeclare guard-only reads as business
 callees. Keep direct reads even when a guard uses the same field.
+Cover source actions even when they share field sets. Preserve distinct filters,
+ordering, state transitions and negative outcomes in the applicable contracts.
 For write APIs compare omitted, null and blank inputs separately with defaults,
 server-generated fields, uniqueness scope and rejection behavior. Include source or
 explicit assumption for inferred constraints in preconditions. Keep response fields,

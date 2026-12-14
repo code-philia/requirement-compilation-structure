@@ -81,18 +81,31 @@ def database_design(schema, requirement_ids, step_ids=None):
 
 
 
-def requirement_context(tree, rid: str) -> dict:
-    """Return one requirement with its own structured steps and their concatenated teaching/model context."""
+def _source_context(tree, rid):
     review = getattr(tree, "database_designs", {}).get(rid, {})
-    steps = getattr(tree, "db_obligations", {}).get("steps", {})
+    obligations = getattr(tree, "db_obligations", {})
+    steps = obligations.get("steps", {})
     return {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]],
+            "source_description": tree.raw[rid].get("description", ""),
+            "db_obligation": review.get("direct_obligation", obligations.get("requirements", {}).get(rid, {})),
+            "inherited_obligations": review.get("inherited_obligations", {}),
+            "db_assumptions": review.get("assumptions", []),
+            "step_db_obligations": {sid: steps[sid] for sid in tree.own_steps[rid] if sid in steps}}
+
+
+def design_context(tree, rid):
+    """Use only the current leaf and its parents, even when dependency evidence exists."""
+    review = tree.database_designs.get(rid, {})
+    return {**_source_context(tree, rid), "ancestor_context": tree.ancestor_context(rid),
+            "data_actions": review.get("data_actions", []),
+            "authorization_matrix": authorization_context(tree, rid)}
+
+
+def requirement_context(tree, rid: str) -> dict:
+    """Full implementation and test evidence."""
+    return {**_source_context(tree, rid),
         **({} if getattr(tree, "backend_evidence", {}).get("enabled")
            else {"ancestor_context": tree.ancestor_context(rid)}),
-        "source_description": tree.raw[rid].get("description", ""),
-        "db_obligation": review.get("direct_obligation", getattr(tree, "db_obligations", {}).get("requirements", {}).get(rid, {})),
-        "inherited_obligations": review.get("inherited_obligations", {}),
-        "db_assumptions": getattr(tree, "database_designs", {}).get(rid, {}).get("assumptions", []),
-        "step_db_obligations": {sid: steps[sid] for sid in tree.own_steps[rid] if sid in steps},
         "validation_data": data_context(getattr(tree,"validation_data",{}),rid),
         "independent_acceptance_findings": [item for item in getattr(tree,"acceptance_findings",[]) if rid in item["requirements"]],
         "backend_evidence": scoped_evidence(getattr(tree,"backend_evidence",{}),rid),

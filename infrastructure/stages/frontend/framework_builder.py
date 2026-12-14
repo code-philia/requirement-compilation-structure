@@ -38,7 +38,9 @@ states needed to complete actions and see their results. Read requirement_descri
 and the ordered Given/When/Then in scenarios. Use requests in api_contracts to align
 required input markers and validation. Use responses to decide which
 data-backed fields the UI exposes. Include search/filter controls, pagination, form
-actions, status and error states when required.
+actions, status and error states when required. Check description-only actions and
+alternate paths too. For reused pages explicitly reuse the controls needed here:
+the page root alone does not assign its children to this requirement.
 """ + SCREENSHOT_GUIDANCE + """
 Express the observed hierarchy through the existing page roots, parent links, components
 and static props. Give required controls stable element IDs. Group visual details that

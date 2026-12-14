@@ -243,7 +243,9 @@ Identify gaps:
 
 ONLY add what is clearly needed by these requirements.
 Do NOT remove existing entities/fields.
-Before finish_schema review source-backed states, defaults, compound uniqueness and FK scope.
+Before finish_schema check each leaf's description as well as its scenarios. Include
+fields for source-backed filters, ordering, state transitions and persisted results
+even when the example uses only one path. Review defaults, compound uniqueness and FK scope.
 Explain changed assumptions, conflicts and affected relationships in reason with exact
 requirement or ER source_refs. Check existing constraints in entities before changing them.
 Call finish_schema when done reviewing this batch.
@@ -480,7 +482,9 @@ screenshots with read_requirement_visuals in a preceding turn if needed.
 Provide step_obligations for EVERY supplied step ID, including pure observations with
 no DB access. Assign actual effects of the action and its resulting display, excluding
 Given setup. Requirement read/write include the union of steps plus effects required
-by the description outside the scenarios. Explain these in reason. Mark uses_request_session
+by the description outside the scenarios. In data_actions name distinct business
+operations concisely, including those sharing fields or lacking a scenario. Do not
+repeat field lists. Explain persistence decisions in reason. Mark uses_request_session
 explicitly. The compiler adds only these shared guard reads at requirement scope:
 {self.schema.get("request_session_read", [])}. If empty, include all required session
 and identity lookups directly in step and requirement reads.
@@ -614,7 +618,7 @@ def sync_requirement_support(schema, inserts):
                                       if review.get("uses_request_session") else {}),
             "step_obligations": steps,
             "assumptions": review.get("assumptions", []),
-            "requirement_only": {mode: sorted(set(obligation[mode]).difference(*(s[mode] for s in steps.values())))
+            "requirement_only": {mode: sorted(set(direct[mode]).difference(*(s[mode] for s in steps.values())))
                                  for mode in ("read", "write")},
             "authorization": review.get("authorization", {}),
             "data_actions": review.get("data_actions", [])}

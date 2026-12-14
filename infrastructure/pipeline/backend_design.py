@@ -20,7 +20,7 @@ from infrastructure.stages.backend.final_design import design_issues, preserve_c
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks, ROUTE_RULES, check_host_route, requirement_apis, route
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
-from infrastructure.stages.backend.context import load_context, requirement_context
+from infrastructure.stages.backend.context import design_context, load_context, requirement_context
 from infrastructure.shared.agent.design_repairs import DesignRepairExhausted, run_design_tools
 from infrastructure.shared.models.text import TextModel
 from infrastructure.utils.files import read_artifact, save_json
@@ -95,7 +95,7 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
             continue
 
         # Get requirement context and images
-        req_context = requirement_context(tree, rid)
+        req_context = design_context(tree, rid)
         req_images = get_requirement_images(tree, rid, compressed_images)
 
         # Stage 1 - Declaration: Declare primitives
@@ -151,7 +151,7 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
         )
 
         # Get context
-        req_context = requirement_context(tree, rid)
+        req_context = design_context(tree, rid)
         req_images = get_requirement_images(tree, rid, compressed_images)
 
         # Stage 2 - Completion: Complete primitives
@@ -256,7 +256,7 @@ def _finalize_contracts(report, tree, schema, links, images, console):
         # until the proposed owner has passed both native and global checks.
         draft = deepcopy(state)
         local = draft["requirements"][rid]
-        context = requirement_context(tree, rid)
+        context = design_context(tree, rid)
         context["final_repair"] = {
             "issues": issues, "correction": feedback,
             "instruction": "Keep accepted IDs, signatures, effects and wire contracts. Repair the local "

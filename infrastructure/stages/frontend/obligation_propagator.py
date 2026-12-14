@@ -28,8 +28,9 @@ Cover user-entered values, displayed results and state that must survive navigat
 refresh. Trace user inputs to actual request fields and persisted displays to actual
 response fields. The API primitive owns database reads and writes. Preserve the source
 meaning of identifiers, codes and values along this path.
-Map editable controls to user_write, displayed values to user_read, and collections to
-array bindings where appropriate. Every required value needs a binding or a concrete
+Bind each editable input, textarea and select on its own element, including local
+filters and editable prefilled values. Map input to user_write, display to user_read,
+and collections to array bindings where appropriate. Every required value needs a binding or a concrete
 unresolved item. A binding may include db as Entity.field when the supplied schema and
 API obligations establish that exact source or destination.
 
@@ -182,12 +183,25 @@ class UIObligationPropagator:
             analysis = ui["obligations"].get(rid)
             if analysis is None:
                 issues[rid] = [{"requirement": rid, "type": "missing_ui_analysis"}]
-            elif analysis.get("status") == "FAILED":
+                continue
+            if analysis.get("status") == "FAILED":
                 issues[rid] = [{"requirement": rid, "type": "obligation_analysis_failed",
                                 "diagnostics": analysis["diagnostics"], "repair_attempts": analysis["repair_attempts"]}]
-            elif analysis.get("unresolved"):
+                continue
+            if analysis.get("unresolved"):
                 issues[rid] = [{"requirement": rid, "type": "unresolved_bindings",
                                 "details": analysis["unresolved"]}]
+            # Inspect the final merged UI once per owner, after other consumers
+            # have had a chance to bind shared controls.
+            for eid in ui["requirements"].get(rid, []):
+                element = ui["elements"].get(eid, {})
+                if element.get("created_by", rid) != rid or element.get("type") not in ("input", "textarea", "select"):
+                    continue
+                props = element.get("prop", {})
+                if ("user_write" in element.get("mode", []) and not element.get("user_write")
+                        and not any(props.get(k) is True for k in ("disabled", "readOnly", "readonly"))):
+                    issues.setdefault(rid, []).append({"type": "missing_input_binding", "requirement": rid,
+                                                       "element": eid, "expected": "user_write"})
         return issues
 
     def _repair(self, ui, rid, issues, feedback):

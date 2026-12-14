@@ -47,7 +47,9 @@ Start from requirement_description and each ordered Given/When/Then in scenarios
 Treat references as context for the step. Use ui_elements and backend_apis to connect
 the required user action to its actual inputs, outputs and observable result.
 
-For each action-bearing scenario step, identify the actual source element and event
+Also cover actions required only by the description or incoming rules. Keep them
+at requirement scope without adding them to unrelated steps. For each action-bearing
+scenario step, identify the actual source element and event
 (such as mount, click, submit or change). Link every trigger needed to perform that step.
 Include every scenario step ID in step_triggers. Use [] for a step without a trigger,
 such as a pure observation. For a requirement with no steps, return an empty step_triggers

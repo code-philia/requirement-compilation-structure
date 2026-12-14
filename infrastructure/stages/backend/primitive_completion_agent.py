@@ -5,7 +5,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from .primitive_links import CONTRACT_FIELDS, LINK_INSTRUCTION, reference_local_contracts
-from .design_evidence import visual_tools, check_required
+from .design_evidence import design_requirement, visual_tools, check_required
 from infrastructure.stages.obligations import BACKEND_RULES, schema_context, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
@@ -159,30 +159,11 @@ class PrimitiveCompletionAgent(BaseAgent):
 
     def build_user_prompt(self, task: dict) -> dict:
         """Build Completion Stage task prompt."""
-        # Extract step details
-        step_effects = self.requirement.get("step_db_obligations", {})
-        steps_detail = []
-        for step in self.requirement.get("steps", []):
-            steps_detail.append({
-                "id": step["id"],
-                **({"obligation": step_effects[step["id"]]} if step["id"] in step_effects else {}),
-                "scenario": step.get("scenario", {}).get("name", ""),
-                "Given": step.get("Given", ""),
-                "When": step.get("When", ""),
-                "Then": step.get("Then", ""),
-                **({"references": step["references"]} if step.get("references") else {}),
-            })
-
         # Build schema inventory
         prompt = {
             **schema_context("database_schema", schema_inventory(self.schema, self.requirement, self.declared_primitives)),
             "task": "Complete primitives with Request/Response and Pre/Post conditions",
-            "requirement": {
-                "id": self.requirement_id,
-                "name": self.requirement.get("name", ""),
-                "description": self.requirement.get("source_description", self.requirement.get("description", "")),
-                "steps": steps_detail
-            },
+            "requirement": design_requirement(self.requirement_id, self.requirement),
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
             "inherited_obligations": self.requirement.get("inherited_obligations", {}),
             "declared_primitives": self.declared_primitives,
