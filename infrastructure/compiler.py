@@ -250,6 +250,14 @@ class Compiler:
                     if runtime.get("restored"):
                         self._invalidate_restored_acceptance(runtime)
             self.current_stage = None
+            if passes[-1][0] == "implement_frontend":
+                # Only the last pass can attest to the final workspace, including a restored one.
+                runtime = self.report["stages"]["implement_frontend"].get("runtime", {})
+                self.report["preview_ready"] = runtime.get("status") == "PASSED" and all(
+                    (self.output_dir / name).is_file() for name in (
+                        "package.json", "package-lock.json", "backend/dist/server.js", "frontend/dist/index.html"
+                    )
+                )
             incomplete = [name for name, result in self.report["stages"].items()
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED"}]
             warnings = [name for name, result in self.report["stages"].items()

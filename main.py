@@ -7,6 +7,7 @@ import sys
 from infrastructure.compiler import Compiler, PIPELINE, STAGE_MAP
 from infrastructure.pipeline.stages import canonical_stage
 from infrastructure.utils.cli import resolve_directories
+from infrastructure.utils.files import save_json
 from infrastructure.utils.presentation.logging import configure_console
 from infrastructure.utils.presentation.stages import stage_label
 
@@ -61,17 +62,32 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     compiler = Compiler(args.requirement_path, args.output_dir,
         model_log=args.model_log, port=args.port, pause=args.pause, predefined_login=args.predefined_login)
+    # The clone wrapper owns its own state. Standalone outputs use the same preview protocol.
+    state = args.output_dir / ".clone/task-state.json"
+    standalone = not args.dry_run and not (state.parent / "input.json").exists()
     try:
+        if standalone and state.exists():
+            save_json(state, {"state": "running"})
         compiler.compile(stage=args.stage, from_stage=args.from_stage,
                          resume_frontend=args.resume_frontend, dry_run=args.dry_run)
+        if standalone and ("preview_ready" in compiler.report or state.exists()):
+            save_json(state, {"state": "completed" if compiler.report.get("preview_ready") else "failed"})
     except KeyboardInterrupt:
+        if standalone and state.exists():
+            save_json(state, {"state": "interrupted"})
         print(f"Compilation interrupted at {compiler.current_stage or 'startup'}.", file=sys.stderr)
         raise SystemExit(130)
     except Exception as error:
+        if standalone and state.exists():
+            save_json(state, {"state": "failed"})
         print(f"Compilation failed at {compiler.current_stage or 'startup'}: {error}", file=sys.stderr)
         raise SystemExit(1)
-    if not args.dry_run and compiler.report["status"] == "COMPLETED_WITH_FAILURES":
+    if args.dry_run:
+        return
+    incomplete = compiler.report["status"] == "COMPLETED_WITH_FAILURES"
+    if incomplete:
         print(f"Compilation has incomplete stages. Report: {compiler.arc_dir / 'compilation.json'}", file=sys.stderr)
+    if not compiler.report.get("preview_ready", not incomplete):
         raise SystemExit(1)
 
 
