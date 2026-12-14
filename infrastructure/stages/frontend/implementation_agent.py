@@ -11,7 +11,8 @@ from pathlib import Path
 from infrastructure.stages.obligations import UI_RULES
 from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
 from infrastructure.config import load_compiler_config
-from infrastructure.shared.agent import BaseAgent, AgentTool
+from infrastructure.shared.agent import AgentTool
+from infrastructure.shared.agent.implementation_context import ImplementationAgent
 from infrastructure.shared.agent.context import implementation_sources, related_files
 from infrastructure.shared.agent.files import editable_application_path
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
@@ -140,7 +141,7 @@ def reference_local_triggers(consumers, triggers):
     if not shared:
         return consumers
     result = dict(shared)
-    for index, trigger in enumerate(triggers):
+    for trigger in triggers:
         tid = trigger.get("id")
         other = shared.get(tid)
         if not other or not tid or "trigger_ref" in other:
@@ -148,7 +149,7 @@ def reference_local_triggers(consumers, triggers):
         projection = {k: other[k] for k in trigger if k in other}
         if json.dumps(projection, sort_keys=True) == json.dumps(trigger, sort_keys=True):
             result[tid] = {**{k: v for k, v in other.items() if k not in trigger},
-                           "trigger_ref": f"design_constraints.triggers[{index}]"}
+                           "trigger_ref": tid}
     return {**consumers, "triggers": result}
 
 
@@ -174,10 +175,8 @@ def merge_excerpts(excerpts):
     return bodies, aliases
 
 
-class FrontendImplementationAgent(BaseAgent):
+class FrontendImplementationAgent(ImplementationAgent):
     """Frontend agent with global error analysis and batch fix capabilities."""
-
-    compact_history = True
 
     def __init__(self, requirement_id: str, ui_elements: dict, triggers: dict,
                  pages: dict, output_dir: Path, arc_dir: Path = None,
@@ -223,7 +222,7 @@ class FrontendImplementationAgent(BaseAgent):
         self.src_dir = self.frontend_dir / "src"
 
         self.implementation_complete = False
-        self.code_files = {}
+        self.code_files = []
         self.build_repair = False
         self.dependencies_installed = False
         self.file_tools = None
@@ -251,7 +250,6 @@ class FrontendImplementationAgent(BaseAgent):
     def build_user_prompt(self, task: dict) -> dict:
         """Build implementation task prompt."""
         prompt = {
-            "task": f"Implement {self.requirement.get('name') or self.requirement_id}",
             "requirement": {
                 "id": self.requirement_id,
                 "name": self.requirement.get("name", ""),
@@ -320,7 +318,7 @@ class FrontendImplementationAgent(BaseAgent):
             self.related_consumers, prompt["design_constraints"]["triggers"])
         if task:
             prompt["repair_feedback"] = task
-        return prompt
+        return self.prepare_context(prompt, repair=bool((task or {}).get("type") or self.source_only))
 
     def _entry_points(self):
         """Keep mounted state owners ahead of unrelated pages in the source budget."""
@@ -501,19 +499,13 @@ class FrontendImplementationAgent(BaseAgent):
 
         # Finish tool
         def finish_handler(summary: str):
-            self.submission_summary = summary
-            self.code_files = self._collect_code_files()
+            if pending := self.next_batch(summary):
+                return pending
+            self.submission_summary = " ".join([*self.batch_summaries, summary])
+            self.code_files = sorted(self.file_tools.changed_paths)
             self.implementation_complete = True
 
-            return {
-                "status": "complete",
-                "summary": summary,
-                "ui_elements_implemented": len(self.ui_elements),
-                "triggers_implemented": len(self.triggers),
-                "pages_implemented": len(self.pages),
-                "files_created": len(self.code_files),
-                "fix_attempts": self.fix_attempts
-            }
+            return {"status": "complete", "summary": summary}
 
         finish_tool = AgentTool(
             name="finish_implementation",
@@ -540,7 +532,8 @@ class FrontendImplementationAgent(BaseAgent):
                 return {"status": "UNAVAILABLE", "api_id": api_id,
                         "implementation": implementation,
                         "message": "No completed API design matches this trigger. Do not infer a replacement route."}
-            status = "AMBIGUOUS" if len(self._contract_brief(contracts)) > 1 else "FOUND"
+            contracts = self._contract_brief(contracts)
+            status = "AMBIGUOUS" if len(contracts) > 1 else "FOUND"
             return {"status": status, "api_id": api_id, "contracts": contracts, "implementation": implementation}
 
         api_tool = AgentTool("inspect_api_contract",
@@ -558,25 +551,11 @@ class FrontendImplementationAgent(BaseAgent):
             tools.append(analyze_tool)
         return tools
 
-    def _collect_code_files(self) -> dict:
-        """Collect all code files created."""
-        code_files = {}
-
-        if self.src_dir.exists():
-            for file_path in self.src_dir.rglob("*.tsx"):
-                rel_path = str(file_path.relative_to(self.output_dir))
-                code_files[rel_path] = file_path.read_text()
-            for file_path in self.src_dir.rglob("*.ts"):
-                rel_path = str(file_path.relative_to(self.output_dir))
-                code_files[rel_path] = file_path.read_text()
-
-        return code_files
-
     def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False) -> dict:
         """Run implementation or append validation feedback to its current session."""
         max_turns = self.max_turns if max_turns is None else max_turns
         self.implementation_complete = False
-        self.code_files = {}
+        self.code_files = []
         self.dependencies_installed = False
         self.build_repair = task.get("type") == "build_error" or task.get("status") == "BUILD_FAILED"
 
@@ -586,6 +565,7 @@ class FrontendImplementationAgent(BaseAgent):
             if resume:
                 if not self.messages:
                     raise RuntimeError("Start frontend implementation before resuming it")
+                self.focus_repair(task)
                 self.file_tools.changed_paths.clear()
                 self.messages.append({"role": "user", "content": (
                     "Latest host validation failure. Continue the current implementation, preserve the supplied "
@@ -602,15 +582,17 @@ class FrontendImplementationAgent(BaseAgent):
                 self.execute_tools(message)
                 if self.implementation_complete:
                     return {"status": "COMPLETE", "code_files": self.code_files, "summary": self.submission_summary,
+                            "implementation_batches": self.context.progress(),
                             "changed_paths": sorted(self.file_tools.changed_paths), "fix_attempts": self.fix_attempts,
                             "dependencies_installed": self.dependencies_installed}
-            changed = {path: self.file_tools.path(path).read_text(encoding="utf-8")
-                       for path in sorted(self.file_tools.changed_paths)}
+            changed = sorted(self.file_tools.changed_paths)
             return {
                 "status": status,
                 "error": error_message,
+                "implementation_batches": self.context.progress(),
+                "pending_batches": self.context.pending,
                 "code_files": changed,
-                "changed_paths": list(changed),
+                "changed_paths": changed,
                 "dependencies_installed": self.dependencies_installed,
                 "fix_attempts": self.fix_attempts
             }

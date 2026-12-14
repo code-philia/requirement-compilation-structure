@@ -98,7 +98,7 @@ def compact_implementation_history(messages):
             path, envelope, payload, record = reads[index]
             if last_write.get(path, -1) > index:
                 read = {key: value for key, value in record.items()
-                        if key not in {"content", "line_index", "index_reference"}}
+                        if key not in {"content", "line_index", "index_reference", "sha256"}}
                 read["next_action"] = "This snapshot predates a saved edit. Read the current file if needed."
                 projected = {**payload, "result": read} if "result" in payload else read
                 encoded = json.dumps({**envelope, "result": projected}, ensure_ascii=False, separators=(",", ":"))
@@ -106,3 +106,69 @@ def compact_implementation_history(messages):
                     encoded = json.dumps({"ok": True, "result": {"path": path, "superseded": True}})
                 result_messages[index] = {**message, "content": encoded}
     return result_messages
+
+
+# Conservative wire-text budget, not an endpoint-specific tokenizer. Account for
+# screenshots separately from base64 transport. Never split a native tool exchange.
+REQUEST_BYTES = 192_000
+
+
+def _weight(message):
+    content = message.get("content")
+    if isinstance(content, list):
+        return sum(4096 if part["type"] == "image_url" else _weight(part) for part in content)
+    return len(json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYTES):
+    """Keep intent, the latest validation and a suffix of whole tool turns."""
+    tool_cost = sum(map(_weight, definitions))
+    budget = limit - tool_cost
+    sizes = list(map(_weight, messages))
+    if sum(sizes) <= budget:
+        return messages
+    budget -= sum(sizes[:2])
+    latest = next((i for i in range(len(messages) - 1, 1, -1)
+                   if messages[i]["role"] == "user" and isinstance(messages[i]["content"], str)
+                   and messages[i]["content"].lower().startswith("latest host validation failure")), None)
+    pinned = messages[:2]
+    if latest is not None:
+        feedback = messages[latest]
+        if sizes[latest] > budget // 2:
+            key = f"feedback-{latest}"
+            sections[key] = feedback["content"]
+            feedback = {"role": "user", "content": (
+                f"Latest host validation failure. Read the full diagnostics with read_context('{key}').\n"
+                + feedback["content"][:max(0, min(1200, budget // 10))])}
+        pinned.append(feedback)
+        budget -= _weight(feedback)
+    paths = sorted(files.changed_paths)
+    notice = {"role": "user", "content":
+        "Earlier tool turns archived. Saved edits supersede initial sources. Read current ranges as needed. "
+        "Changed files: " + ", ".join(paths)}
+    budget -= _weight(notice)
+    end = len(messages)
+    start = (latest + 1) if latest is not None else 2
+    while end > start:
+        i = end - 1
+        while i > start and messages[i]["role"] == "tool":
+            i -= 1
+        cost = sum(sizes[i:end])
+        if cost > budget:
+            if end == len(messages):
+                # Even a single tool turn can return many large files. Its full
+                # evidence remains retrievable, without orphaning tool call IDs.
+                key = f"turn-{end}"
+                # Expose only tool results, never provider metadata or assistant reasoning.
+                sections[key] = [item["content"] for item in messages[i:end] if item["role"] == "tool"]
+                notice["content"] += f". Last exchange exceeds budget. Use read_context('{key}') for its results."
+            break
+        budget -= cost
+        end = i
+    projected = [*pinned, notice, *messages[end:]]
+    if sum(map(_weight, projected)) + tool_cost > limit:
+        raise ValueError("Implementation task and latest feedback exceed the request budget before tool history")
+    # A cache hit must never point to evidence the model can no longer see.
+    files.read_excerpts.clear()
+    files.discovery_cache.clear()
+    return projected

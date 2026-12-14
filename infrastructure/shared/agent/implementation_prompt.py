@@ -2,6 +2,14 @@
 
 IMPLEMENTATION_WORKFLOW = """
 Implementing primitives
+- Keep the full requirement and scenarios in view. Implement all records in the current
+  focus, including shared behavior. Other batches are linked by ID. Use read_context
+  for referenced sections or other batches when needed, especially before extending
+  an existing contract. Do not reimplement a shared dependency.
+- Call finish_implementation once the focused work is wired. If another batch follows,
+  the host replaces the focused records in the original task. Continue in the same files.
+  The source in the task is the initial snapshot. Saved edits supersede it. Validation
+  follows the last batch. On repair address only the reported failure.
 - Trace the given scenario from precondition through its trigger or entry point to its
   observable outcome. For each assigned primitive, identify the code that implements it,
   its inputs and outputs, and the calls that must actually run. Reuse existing behavior

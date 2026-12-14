@@ -44,6 +44,8 @@ def _has_changes(result: dict) -> bool:
 
 
 def _has_submission(result: dict) -> bool:
+    if result.get("pending_batches"):
+        return False
     return result["status"] == "COMPLETE" or (
         result["status"] in {"INCOMPLETE", "EXHAUSTED"} and _has_changes(result)
     )
@@ -230,7 +232,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     schema = read_artifact(arc_dir, "db_schema.json") if (arc_dir / "db_schema.json").is_file() else {}
     verifier = ReviewGate(output_dir, "frontend", settings)
 
-    def frontend_review_task(rid):
+    def frontend_review_task(rid, entry):
         ids = set(apis_by_requirement.get(rid, ()))
         for tid in trigger_primitives["requirements"].get(rid, []):
             trigger = trigger_primitives["triggers"].get(tid, {})
@@ -241,12 +243,18 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             for contract in api_contracts.get(aid, []):
                 if contract["primitive"] not in primitives:
                     primitives.append(contract["primitive"])
-        task = review_task(tree, schema, rid, primitives, ui=ui_primitives, triggers=trigger_primitives)
+        batches = entry.get("implementation_batches", {}).get("assignments", [])
+        assigned = [key for group in batches for key in group]
+        task = review_task(tree, schema, rid, primitives, ui=ui_primitives, triggers=trigger_primitives,
+                           assigned=assigned)
+        # Older checkpoints and incomplete designs may lack assignment records.
+        task["check_ids"] = list(dict.fromkeys([*task["check_ids"], *ui_primitives["requirements"].get(rid, []),
+            *trigger_primitives["requirements"].get(rid, []), *task["pages"], *sorted(ids)]))
         task["design_warnings"] = design_warnings.get(rid, [])
         return task
 
     def verify_frontend_obligations(rid, entry, changed, *, can_repair):
-        verdict = verifier.check(entry, lambda: frontend_review_task(rid), changed,
+        verdict = verifier.check(entry, lambda: frontend_review_task(rid, entry), changed,
                                  tree=tree, consumers=report["requirements"],
                                  can_repair=can_repair)
         console.show(f"Frontend review | {rid}", f"{verdict['mode']} / {verdict['status']}")
@@ -265,7 +273,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     reused = {rid for rid, item in entries.items() if item["status"] == "COMPLETE"}
     if settings.verifier_mode != "off":
         for rid in reused:
-            verifier.subjects[rid] = set(frontend_review_task(rid)["check_ids"]) - {rid}
+            verifier.subjects[rid] = set(frontend_review_task(rid, entries[rid])["check_ids"]) - {rid}
     budgets = settings.repair_budgets()
     if max_test_iterations is not None:
         budgets.update(build=max_test_iterations, test=max_test_iterations)
@@ -453,6 +461,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     repair_feedback["retained_files"] = sorted(retained)
             result = agent.run(repair_feedback, console=console, max_turns=max_turns)
 
+            if "implementation_batches" in result:
+                entry["implementation_batches"] = result["implementation_batches"]
+            changed_paths.update(result.get("changed_paths", []))
             entry["status"] = result["status"]
             if result.get("summary"):
                 entry["summary"] = result["summary"]
@@ -464,7 +475,6 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     console.show(f'Frontend Implementation | {rid} - Validating retained edits',
                                  result["error"])
                 repairs = entry["repair_iterations"] = dict.fromkeys(budgets, 0)
-                changed_paths.update(result.get("changed_paths", []))
                 session_exhausted = False
                 test_result = chain = None
                 while True:

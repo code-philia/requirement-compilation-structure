@@ -35,43 +35,73 @@ and collections to array bindings where appropriate. Every required value needs 
 unresolved item. A binding may include db as Entity.field when the supplied schema and
 API obligations establish that exact source or destination.
 
-Use local variables for genuinely local state or UI-derived values, such as a row number
-computed from list order. A derived value based on persisted data still needs its source
-API binding. For a derived value set api to the real source path,
-derivation to the calculation and dtype to the resulting type. Example for a complete
-unpaginated list: {"var":"draftCount","api":"api-list.output.items[].status",
-"derivation":"count draft rows","dtype":"integer"}. A client-side filter may use
-local state without a request field. Check completeness before local aggregation.
-Report missing sources as unresolved. Do not invent response fields or silently
-substitute constants. Omit a binding only for static decoration or existing data.
-Omit elements whose accepted bindings already support this requirement. For a changed
-element, return its complete binding list including bindings needed by related_consumers.
-Each var is unique within one element. Keep accepted var-to-API and var-to-DB
-pairs unchanged. If another flow populates the same display from a different API,
-add a separate, distinctly named user_read variable for the new source. Keep both
-bindings and use the source appropriate to each flow. Report unsupported paths as unresolved.
-
-Return a JSON object with only nonempty element records:
-{
-  "element_obligations": {
-    "UI-LOGIN-IDENTIFIER": {"data":[{"var":"identifier","api":"api-login.input.identifier","db":"user.username"}]},
-    "UI-LOGIN-ERROR": {"data":[{"var":"error","dtype":"string","access":["user_read"]}]}
-  }
-}
+Return one JSON object. element_obligations maps exact assigned element IDs to records.
+Each data list describes every variable of that element. Omit unchanged elements and
+static decoration. Preserve accepted variables, API/DB paths and access when extending
+a shared element. Use distinct variables for different sources of the same display.
+Example for a search form and an unpaginated root array response:
+{"element_obligations":{
+  "UI-QUERY":{"data":[{"var":"query","api":"api-list.input.q","constraints":["max 40 characters"]}]},
+  "UI-TABLE":{"data":[{"var":"rows","api":"api-list.output"},
+    {"var":"name","api":"api-list.output[].name","db":"product.name","access":["user_read"]}]},
+  "UI-TOTAL":{"data":[{"var":"total","api":"api-list.output","derivation":"count all rows","dtype":"integer"}]},
+  "UI-FILTER":{"data":[{"var":"localFilter","dtype":"string","access":["user_write"]}]}
+}}
 
 """ + DATA_RULE + """
-Each variable gives var and, when bound to an API, api in the form API_ID.input.path
-or API_ID.output.path. Supply dtype for local and derived values or when the API contract
-does not specify a single type. Add constraints only for source-backed UI validation.
-When the element has one mode the compiler uses it. Add access on variables whose
-direction differs from that mode or whose element has zero or two modes. Use [] for
-an internal variable. Never clear a binding used by an earlier consumer.
-
-Report unresolved semantic requirements as optional
-"unresolved":{"user_read":["variable"],"user_write":["variable"],"api_mapping":["variable.field"],"explanation":"..."}.
-The compiler derives requirement-level flow from bindings and API obligations.
-When retrying, return the complete corrected bindings.
+- var is a stable name unique on that element, e.g. query. Use local state only for
+  UI-only values such as a client filter. Persisted values need their real source.
+- api uses the exact API ID, input for request or output for response, then the wire
+  field. Object {"name":"A"} -> api-get.output.name. Root array [{"name":"A"}] ->
+  api-list.output for the collection, api-list.output[].name for a row field.
+  Wrapper {"rows":[{"name":"A"}]} -> api-list.output.rows or api-list.output.rows[].name.
+  Use items in the path only for a real JSON property named items. The same rules
+  apply to input, e.g. api-save.input[].name. Follow root_array_examples when supplied.
+- db is optional, e.g. product.name, and requires the API effect to cover that column.
+- access defaults to the element's single mode. Otherwise specify ["user_write"] for
+  input, ["user_read"] for display, both for editable prefilled data, [] for internal state.
+- dtype is inferred from the wire type. Supply it for local, ambiguous or derived
+  values, e.g. "string" or "integer". derivation explains a calculation from api,
+  e.g. "count all rows". Only aggregate a complete collection.
+- constraints are optional validation strings backed by the requirement, e.g. ["required"].
+- For missing evidence add optional unresolved with missing display names (user_read),
+  input names (user_write), unmapped paths (api_mapping) and a concrete explanation:
+  {"unresolved":{"user_read":["price"],"user_write":["quantity"],"api_mapping":["row.price"],
+  "explanation":"The response lacks price and the form lacks a quantity input."}}
+Return the complete corrected proposal on retry. The compiler derives the aggregate flow.
 """
+
+
+def _root_array(schema):
+    if not isinstance(schema, dict):
+        return False
+    kind = schema.get("type")
+    return kind == "array" or (isinstance(kind, list) and "array" in kind and set(kind) <= {"array", "null"})
+
+
+def root_array_examples(apis):
+    """One real wire path per root array, shared by first attempts and repairs."""
+    examples = []
+    for aid, api in apis.items():
+        for direction, key in (("input", "request"), ("output", "response")):
+            schema = api.get(key) or {}
+            if not _root_array(schema):
+                continue
+            root = f"{aid}.{direction}"
+            item = schema.get("items")
+            fields = item.get("properties") if isinstance(item, dict) else None
+            examples.append(f"{root}[].{next(iter(fields))}" if fields else root)
+    return examples
+
+
+def canonical_binding(mapping, apis):
+    """Keep older implicit row-field paths equivalent to explicit root array paths."""
+    aid, direction, path = parse_api_binding(mapping)
+    key = "request" if direction == "input" else "response"
+    schema = apis.get(aid, {}).get(key) or {}
+    if path and not path.startswith("[]") and _root_array(schema):
+        return f"{aid}.{direction}[].{path}"
+    return mapping
 
 
 class UIObligationPropagator:
@@ -239,6 +269,8 @@ class UIObligationPropagator:
         backend_apis = self._get_related_apis(rid)
         payload = {**self.tree.design_source(rid), **rule_context(self.ui_primitives, rid),
                    "ui_elements": ui_elements, "backend_apis": backend_apis}
+        if examples := root_array_examples(backend_apis):
+            payload["root_array_examples"] = examples
         if final:
             payload["database_schema"] = field_evidence(
                 self.schema, *(api.get("data_obligation") for api in backend_apis.values()))
@@ -387,16 +419,18 @@ class UIObligationPropagator:
                 if mapping is not None:
                     if not isinstance(mapping, str):
                         raise ValueError(f"{eid}.{var}: api must be a contract field path")
-                    api_id, _, _ = parse_api_binding(mapping)
+                    api_id, direction, _ = parse_api_binding(mapping)
                     if api_id not in backend_apis:
                         raise ValueError(f"{eid}.{var}: invalid API binding {mapping!r}; use the supplied API "
                                          "ID and its input/output field path")
-                    obligation["api_mapping"][var] = mapping
+                    obligation["api_mapping"][var] = canonical_binding(mapping, backend_apis)
                     schemas = self._api_field_schemas(mapping, backend_apis)
                     if not schemas:
-                        raise ValueError(f"{eid}.{var}: unknown contract path {mapping!r}. Use [] for array "
-                                         "items, bind a real source for derived values or report unresolved.")
-                    if derivation and parse_api_binding(mapping)[1] != "output":
+                        examples = root_array_examples({api_id: backend_apis[api_id]})
+                        hint = f" Root array examples: {', '.join(examples)}." if examples else ""
+                        raise ValueError(f"{eid}.{var}: unknown contract path {mapping!r}.{hint} "
+                                         "Use a real wire field or report unresolved.")
+                    if derivation and direction != "output":
                         raise ValueError(f"{eid}.{var}: derive displayed values from an API output")
                     wire_types = set()
                     for schema in schemas:
@@ -436,7 +470,8 @@ class UIObligationPropagator:
                     raise ValueError(f"{eid}: preserve previously accepted {key} variables {sorted(lost)}")
             for key in ("api_mapping", "db_mapping"):
                 for var, path in previous.get(key, {}).items():
-                    if obligation[key].get(var) != path:
+                    expected = canonical_binding(path, backend_apis) if key == "api_mapping" else path
+                    if obligation[key].get(var) != expected:
                         raise ValueError(f"{eid}: preserve accepted shared binding {var} -> {path}. "
                                          "For another source append a binding with a distinct var and its access.")
             obligations[eid] = obligation
@@ -447,8 +482,8 @@ class UIObligationPropagator:
         calls = {aid: {"input_vars": set(), "output_vars": set()} for aid in backend_apis}
         for element in elements:
             for var, mapping in element.get("api_mapping", {}).items():
-                api_id, direction, path = parse_api_binding(mapping)
-                if api_id in calls and direction in ("input", "output") and path:
+                api_id, direction, _ = parse_api_binding(mapping)
+                if api_id in calls and direction in ("input", "output"):
                     calls[api_id][f"{direction}_vars"].add(var)
         flow = {f"user_{label}_vars": sorted({var for element in elements for var in element.get(field, [])})
                 for label, field in (("input", "user_write"), ("display", "user_read"))}
@@ -489,7 +524,14 @@ class UIObligationPropagator:
         if not api_id:
             return []
         contract = backend_apis.get(api_id, {}).get("request" if direction == "input" else "response")
-        return list(UIObligationPropagator._schemas_at_path(contract, path.split(".")))
+        resolve = UIObligationPropagator._schemas_at_path
+        if not path or path == "[]" or path.startswith("[]."):
+            arrays = [s for s in resolve(contract, []) if _root_array(s)]
+            if not path:
+                return arrays
+            rest = path.split(".")[1:]
+            return [field for array in arrays for field in resolve(array.get("items"), rest)]
+        return list(resolve(contract, path.split(".")))
 
     def _apply_analysis(self, analysis):
         """Apply bindings for assigned elements."""

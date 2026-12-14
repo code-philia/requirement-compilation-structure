@@ -102,11 +102,19 @@ def collect_sources(files, task, limit=SOURCE_LIMIT):
     focused = bool(direct or linked or parents) and sum(map(len, files.values())) > SUPPORT_LIMIT
     candidates = focus | parents | linked | named | nested if focused else files
 
-    tiers = (changed, prior, shared, direct, parents, schema, named, linked)
+    # Prefer providers used by the entry points over incidental imports from
+    # bootstrap modules. Shared dependencies have stronger evidence of relevance.
+    entry_points = (changed | direct | shared) & files.keys()
+    providers = {dep for path in entry_points for dep in dependencies[path]}
+    consumers = entry_points | providers | parents
+    # A provider reached through both a focused module and its wiring is
+    # stronger evidence than an unrelated import of the same wiring.
+    common = {path for path in candidates if callers[path] & providers and len(callers[path] & consumers) >= 2}
+    tiers = (changed, prior, shared, direct, parents, providers, common, schema, named, linked)
 
     def priority(path):
         tier = next((rank for rank, paths in enumerate(tiers) if path in paths), len(tiers))
-        return (tier, -len(callers[path] & focus), len(files[path]), path)
+        return (tier, -len(callers[path] & consumers), len(files[path]), path)
 
     sources = {}
     used = 0
@@ -128,7 +136,10 @@ def collect_sources(files, task, limit=SOURCE_LIMIT):
             # they exceed the secondary budget. Avoid pulling every sibling
             # page or service through a shared registry.
             standalone = any(len(dependencies[owner]) <= 2 for owner in callers[path] & focus)
-            if len(numbered) > support and path not in named and not standalone:
+            # Let one shared provider finish the remaining soft budget. The
+            # hard source limit above still applies to every file.
+            finish_provider = path in common and support > 0
+            if len(numbered) > support and path not in named and not finish_provider and not standalone:
                 continue
             support -= len(numbered)
         sources[path] = numbered

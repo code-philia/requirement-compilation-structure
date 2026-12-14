@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from infrastructure.shared.project.build_cache import WorkspaceBuildCache
-from infrastructure.stages.backend.primitive_links import PrimitiveLinks
+from infrastructure.stages.backend.primitive_links import PrimitiveLinks, implementation_primitives
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.backend.context import authorization_context, load_context, requirement_context
 from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
@@ -202,7 +202,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             return None
         result = checks.tests(suite["files"], accounts=accounts)
         entry["checks"]["test"] = result
-        expected = {case["id"] for case in suite["cases"]}
+        expected = {api["id"] for api in api_primitives(primitives)}
         missing = sorted(expected - set(result.get("covered_api_ids", [])))
         try:
             require_green(result)
@@ -279,7 +279,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         fallback = req_design.get("status") not in {"COMPLETE", "PARTIAL"} or (
             req_design.get("status") == "PARTIAL" and not req_design.get("primitives")
             and not req_design.get("no_api_reason"))
-        primitives = req_design.get("primitives", []) if not fallback else []
+        primitives = implementation_primitives(design, rid)
         entry = report["requirements"][rid] = {
             "status": "IMPLEMENTING", "primitives_count": len(primitives),
             **({"design_fallback": {"status": req_design.get("status", "MISSING"),
@@ -293,7 +293,9 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             suite = {"http_tests": entry["test_generation"]["files"]}
             result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=max_turns)
             entry.update(result)
-            if result["status"] in {"COMPLETE", "INCOMPLETE", "EXHAUSTED"}:
+            if result.get("pending_batches"):
+                entry["status"] = "INCOMPLETE"
+            elif result["status"] in {"COMPLETE", "INCOMPLETE", "EXHAUSTED"}:
                 repairs = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
                 entry["repair_iterations"] = repairs
                 remaining = {layer: max(0, limit - repairs[layer]) for layer, limit in budgets.items()}
@@ -375,7 +377,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         last_rid = next((rid for rid in reversed(order)
                          if report["requirements"].get(rid, {}).get("changed_files")), accepted[-1])
         entry = report["requirements"][last_rid]
-        primitives = design["requirements"].get(last_rid, {}).get("primitives", [])
+        primitives = implementation_primitives(design, last_rid)
         repairs = entry.setdefault("repair_iterations", dict.fromkeys(budgets, 0))
         agent = make_agent(last_rid, primitives, max_turns=max_turns)
         for attempt in range(1, budgets["build"] - repairs["build"] + 1):
@@ -396,7 +398,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 for rid in accepted:
                     test_author = None
                     item = report["requirements"][rid]
-                    primitives = design["requirements"].get(rid, {}).get("primitives", [])
+                    primitives = implementation_primitives(design, rid)
                     while True:
                         failure = validation_failure(rid, primitives, item)
                         item["status"] = failure[1] if failure and failure[0] != "obligation" else "COMPLETE"
@@ -411,14 +413,14 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                         if not repair_tests(rid, primitives, item, failure[2]):
                             break
                 def validate_regression(owner, item, can_repair):
-                    contracts = design["requirements"].get(owner, {}).get("primitives", [])
+                    contracts = implementation_primitives(design, owner)
                     failure = validation_failure(owner, contracts, item, allow_repair=can_repair)
                     return failure[2] if failure and failure[0] != "obligation" else None
 
                 repair_regressions(output, "backend", report["requirements"], accepted, budgets,
                                    test_failures=test_failures,
-                                   make_agent=lambda owner, item: make_agent(owner, design["requirements"].get(
-                                       owner, {}).get("primitives", []), max_turns=max_turns),
+                                   make_agent=lambda owner, item: make_agent(
+                                       owner, implementation_primitives(design, owner), max_turns=max_turns),
                                    validate=validate_regression, console=console, max_turns=max_turns)
                 all_passed = final_build()
                 break

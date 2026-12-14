@@ -47,9 +47,14 @@ def page_candidates(pages, source, dependencies=(), limit=24):
 
 
 def parse_api_binding(mapping: str) -> tuple[str, str, str]:
-    """Split the binding while preserving dots in the primitive ID."""
-    match = re.fullmatch(r"(.+?)\.(input|output)\.(.+)", mapping)
-    return match.groups() if match else ("", "", "")
+    """Return API, direction and path. Empty path binds the whole root array."""
+    match = re.fullmatch(r"(.+?)\.(input|output)(\[\])?(?:\.(.+))?", mapping)
+    if not match:
+        return "", "", ""
+    aid, direction, array, field = match.groups()
+    if array:
+        return aid, direction, "[]" + (f".{field}" if field else "")
+    return aid, direction, field or ""
 
 
 # UI Element Primitive Schema

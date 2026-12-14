@@ -88,15 +88,18 @@ class BaseAgent:
         self.sent_images.update(item["reference"] for item in attachments)
         return self.messages
 
+    def request_messages(self, definitions):
+        if self.compact_history:
+            from .implementation_history import compact_implementation_history
+            return compact_implementation_history(self.messages)
+        return self.messages
+
     def step(self, *, tool_choice: str | dict = "auto"):
         """Request one native response and retain its IDs and reasoning metadata."""
         if not self.messages:
             raise RuntimeError("Call start(input) before step()")
         definitions = [tool.definition() for tool in self.tools.values()]
-        messages = self.messages
-        if self.compact_history:
-            from .implementation_history import compact_implementation_history
-            messages = compact_implementation_history(messages)
+        messages = self.request_messages(definitions)
         message = self.model.chat(messages, tools=definitions, tool_choice=tool_choice)
         record = message.model_dump(mode="json", exclude_none=True)
         self.messages.append(record)
@@ -136,7 +139,7 @@ class BaseAgent:
                     print(f"\n{'='*80}", flush=True)
                     print(f"JSON PARSING ERROR in tool '{name}'", flush=True)
                     print(f"Error: {json_error}", flush=True)
-                    print(f"Raw arguments (first 1000 chars):", flush=True)
+                    print("Raw arguments (first 1000 chars):", flush=True)
                     print(raw_args[:1000], flush=True)
                     print(f"{'='*80}\n", flush=True)
                     raise json_error

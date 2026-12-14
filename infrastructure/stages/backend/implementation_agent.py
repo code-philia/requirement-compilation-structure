@@ -5,7 +5,8 @@ from pathlib import Path
 from infrastructure.stages.obligations import BACKEND_RULES, schema_context, schema_inventory
 from infrastructure.config import load_compiler_config
 from infrastructure.stages.backend.primitive_links import reference_local_contracts
-from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
+from infrastructure.shared.agent import AgentTool, AgentLoopExhausted
+from infrastructure.shared.agent.implementation_context import ImplementationAgent
 from infrastructure.shared.agent.context import implementation_sources, inline_sources, suite_source_index
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
@@ -60,10 +61,8 @@ reads and writes aligned with each primitive's obligations and wire its declared
 """ + IMPLEMENTATION_WORKFLOW
 
 
-class BackendImplementationAgent(BaseAgent):
+class BackendImplementationAgent(ImplementationAgent):
     """Agent for implementing backend code with flexible architecture."""
-
-    compact_history = True
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
                  output_dir: Path, *, max_turns: int | None = None, check_types=None,
@@ -91,7 +90,7 @@ class BackendImplementationAgent(BaseAgent):
         self.defer_checks = defer_checks
 
         self.implementation_complete = False
-        self.code_files = {}
+        self.code_files = []
         self.tool_adapter = None
 
     def build_system_prompt(self) -> str:
@@ -106,13 +105,11 @@ class BackendImplementationAgent(BaseAgent):
             source["related_design"] = reference_local_contracts(related, self.primitives, "primitives")
         prompt = {
             **schema_context("database_schema", schema_inventory(self.schema, self.source_context, self.primitives)),
-            "task": f"Implement backend APIs for {self.source_context.get('name') or self.requirement_id}",
             "requirement_id": self.requirement_id,
             "requirement_source": source,
             "primitives": self.primitives,
             "file_scope": file_scope,
-            "existing_files": {path: {"writable": self.file_tools.can_write(path)}
-                               for path in existing_files},
+            "existing_files": existing_files,
             "current_sources": implementation_sources(self.file_tools, (
                 "backend/src/api/register.ts", "backend/src/api/endpoint.ts",
                 "backend/src/api/types.ts", "backend/src/api/protected.ts",
@@ -145,7 +142,7 @@ class BackendImplementationAgent(BaseAgent):
                 "transaction. Session-only and public routes require source evidence for that classification. "
                 "A local database design summary cannot narrow or replace global role grants."
             )
-        return prompt
+        return self.prepare_context(prompt, repair=bool((task or {}).get("type") or self.source_only))
 
     def build_tools(self) -> list:
         """Build tools using unified tool system."""
@@ -166,6 +163,8 @@ class BackendImplementationAgent(BaseAgent):
 
         # Define finish_implementation tool
         def finish_handler(summary: str):
+            if pending := self.next_batch(summary):
+                return pending
             if self.check_types is not None and not self.defer_checks:
                 result = self.check_types()
                 if result["returncode"]:
@@ -173,14 +172,13 @@ class BackendImplementationAgent(BaseAgent):
                     return {"status": "NEEDS_REPAIR", "diagnostics": self.last_diagnostics,
                             "next_action": "Read the reported locations together and apply local fixes before finishing again."}
             # Collect all written code files
-            self.code_files = self.collect_code_files()
+            self.code_files = sorted(self.file_tools.changed_paths)
 
-            self.submission_summary = summary
+            self.submission_summary = " ".join([*self.batch_summaries, summary])
             self.implementation_complete = True
             return {
                 "status": "complete",
                 "summary": summary,
-                "primitives_implemented": len(self.primitives),
             }
 
         finish_tool_def = ToolDefinition(
@@ -236,21 +234,6 @@ class BackendImplementationAgent(BaseAgent):
             tools.extend(self.design_links.tools(self.requirement_id, allow_updates=False))
         return tools
 
-    def collect_code_files(self) -> dict:
-        """Collect all TypeScript files in backend/src directory."""
-        code_files = {}
-        backend_src = self.output_dir / "backend/src"
-
-        if backend_src.exists():
-            for file_path in backend_src.rglob("*.ts"):
-                relative_path = file_path.relative_to(self.output_dir)
-                try:
-                    code_files[str(relative_path)] = file_path.read_text(encoding='utf-8')
-                except Exception:
-                    pass
-
-        return code_files
-
     def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False) -> dict:
         """Run implementation process.
 
@@ -266,13 +249,13 @@ class BackendImplementationAgent(BaseAgent):
         if max_turns is None:
             max_turns = self.max_turns
         self.implementation_complete = False
-        self.code_files = {}
+        self.code_files = []
         self.last_diagnostics = ""
 
         if console:
             console.show(
                 f"Backend Implementation | {self.requirement_id}",
-                f"Implementing {len(self.primitives)} API primitives"
+                f"Implementing {len(self.primitives)} primitives"
             )
 
         try:
@@ -281,6 +264,8 @@ class BackendImplementationAgent(BaseAgent):
             if not self.implementation_complete:
                 return {
                     "status": "INCOMPLETE",
+                    "implementation_batches": self.context.progress(),
+                    "pending_batches": self.context.pending,
                     "error": str(error),
                     "diagnostics": self.last_diagnostics,
                     "changed_files": sorted(self.file_tools.changed_paths),
@@ -289,8 +274,8 @@ class BackendImplementationAgent(BaseAgent):
         result = {
             "status": "COMPLETE",
             "requirement_id": self.requirement_id,
-            "primitives_implemented": len(self.primitives),
-            "code_files": list(self.code_files.keys()),
+            "implementation_batches": self.context.progress(),
+            "code_files": self.code_files,
             "changed_files": sorted(self.file_tools.changed_paths),
             "summary": self.submission_summary,
         }
@@ -298,7 +283,7 @@ class BackendImplementationAgent(BaseAgent):
         if console:
             console.show(
                 f"Backend Implementation Complete | {self.requirement_id}",
-                f"Implemented {len(self.primitives)} APIs"
+                f"Submitted {len(self.primitives)} primitives for validation"
             )
 
         return result
@@ -310,6 +295,7 @@ class BackendImplementationAgent(BaseAgent):
         if resume:
             if not self.messages:
                 raise RuntimeError("Start backend implementation before resuming it")
+            self.focus_repair(input)
             self.messages.append({"role": "user", "content": self._repair_message(input)})
         else:
             self.start(input)

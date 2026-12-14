@@ -184,7 +184,7 @@ class BackendTestGenerationAgent(BaseAgent):
         seeds = [f"backend/src/db/seeds/{name}.sql" for name in task["database_entities"]]
         suites = [path for path in existing if path.endswith(".test.ts")]
         sources = inline_sources(self.files, [SUPPORT_PATH, *tables, *suites], field="supplied_sources", limit=14000)
-        return {"supplied_sources": sources, **task, "test_directory_files": existing,
+        return {"requirement": task["requirement"], **task, "supplied_sources": sources, "test_directory_files": existing,
                 "relevant_seed_files": [path for path in seeds if path in paths]}
 
     def build_tools(self):

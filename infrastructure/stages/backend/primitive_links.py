@@ -89,6 +89,30 @@ def requirement_apis(design, diagnostics=None):
     return result
 
 
+def implementation_primitives(design, rid):
+    """Resolve explicit reuse for HTTP tests, implementation and review without editing owners."""
+    entries = design["requirements"]
+    entry = entries.get(rid, {})
+    if entry.get("status") not in {"COMPLETE", "PARTIAL"}:
+        return []
+    records = {p["id"]: p for p in entry.get("primitives", [])}
+    for ref in entry.get("primitive_references", []):
+        if ref.get("usage") != "reuse":
+            continue
+        owner = entries.get(ref["requirement_id"], {})
+        if owner.get("status") not in {"COMPLETE", "PARTIAL"}:
+            continue
+        external = {p["id"]: p for p in owner.get("primitives", [])}
+        target = external.get(ref["primitive_id"])
+        if not target or target["type"] != ref.get("type"):
+            continue
+        local = records.setdefault(target["id"], target)
+        for key in local.get("callees", []):
+            if key in external:
+                records.setdefault(key, external[key])
+    return list(records.values())
+
+
 def reference_local_contracts(related, primitives, collection):
     """Point only identical contracts at the local copy. Keep each owner's usage and reason."""
     def key(primitive, contract):
