@@ -50,8 +50,13 @@ authentication.enabled indicates the starter only. Disabled does not rule out ap
 Keep fixtures independent and avoid relying on a separate test's changes. Do not import implementation,
 reset the database, contact external origins, spawn processes, mock responses, or embed credentials.
 
-Use supplied_sources for the actual test harness and relevant table definitions. Read additional
-files only for missing facts. The host compiles strict TypeScript and runs node:test. Skip broad
+Use supplied_sources for the actual test harness and table definitions. test_directory_files
+lists existing suite files at task start. An empty list means create the first suite directly.
+When revisiting a suite, read any missing test sources before editing. Preserve valid
+assertions and scenarios, adapting only what the accepted contract or evidence requires.
+support_helpers gives actual signatures from backend/tests/support/helpers.ts. Use these
+without rediscovery. Read relevant_seed_files only for missing fixture facts.
+The host compiles strict TypeScript and runs node:test. Skip broad
 exploration of manifests, boot scripts, seed files and route implementations. Check a specific
 fixture or dependency only when its details matter. Batch independent reads. Batch related edits and
 call finish_tests last in that response with all runnable files for this requirement. The host checks
@@ -157,8 +162,13 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
 
     def build_user_prompt(self, task):
         tables = [f"backend/src/db/tables/{name}.sql" for name in task["database_entities"]]
-        sources = inline_sources(self.files, [SUPPORT_PATH, *tables], field="supplied_sources", limit=14000)
-        return {**task, "supplied_sources": sources}
+        paths = self.files.available_paths
+        existing = sorted(path for path in paths if path.startswith(self.directory + "/"))
+        seeds = [f"backend/src/db/seeds/{name}.sql" for name in task["database_entities"]]
+        suites = [path for path in existing if path.endswith(".test.ts")]
+        sources = inline_sources(self.files, [SUPPORT_PATH, *tables, *suites], field="supplied_sources", limit=14000)
+        return {**task, "supplied_sources": sources, "test_directory_files": existing,
+                "relevant_seed_files": [path for path in seeds if path in paths]}
 
     def build_tools(self):
         examples = {path for row in self.examples for path in row["files"]}
@@ -250,9 +260,12 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                     or not re.fullmatch(r"/(?!/)[^\s\\#]*", signature[1]) or api["id"] in seen):
                 raise ValueError(f"Invalid or duplicate HTTP signature for {api.get('id')}")
             seen.add(api["id"])
+        repair = {"latest_host_feedback": feedback or {"type": "api_contract_changed"},
+                  "instruction": "Preserve every valid failing assertion. For a proven test defect record the old "
+                                 "expectation and source evidence for the correction in a test comment. "
+                                 "Never relax expectations to match a failing implementation. Resubmit."}
         if self.messages:
-            message = {"latest_host_feedback": feedback or {"type": "api_contract_changed"},
-                       "accepted_api_primitives": apis, "instruction": "Preserve every valid failing assertion. For a proven test defect record the old expectation and source evidence for the correction in a test comment. Never relax expectations to match a failing implementation. Resubmit."}
+            message = {**repair, "accepted_api_primitives": apis}
             self.messages.append({"role": "user", "content": json.dumps(message, ensure_ascii=False)})
         else:
             entity_names = {symbol.split(".", 1)[0] for p in primitives for symbol in fields(p)}
@@ -262,7 +275,8 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
             entity_names.update({"user", "user_session", "user_role", "record_access", "unit"})
             authentication = contract(self.output)
             self.examples = shared_suites(prior or {}, self.requirement_id, apis)
-            self.start({"support_helpers": helper_index(self.output), "prior_suites": self.examples,
+            self.start({**(repair if feedback else {}),
+                        "support_helpers": helper_index(self.output), "prior_suites": self.examples,
                         "requirement": requirement, "accepted_api_primitives": apis, "test_directory": self.directory,
                         "database_entities": {name: self.schema["entities"][name] for name in sorted(entity_names)
                                               if name in self.schema["entities"]},

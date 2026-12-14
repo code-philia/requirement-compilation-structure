@@ -69,7 +69,8 @@ Before declaring a route that may already exist, look it up by method and path u
 `search_backend_primitives` when available. If the contract already serves the same
 behavior, use `reuse_backend_primitive` with the returned owner and ID.
 
-Call `finish_declaration` when all primitives are declared.
+Batch independent lookups in one response. Once the evidence is sufficient,
+submit related declarations together with `finish_declaration` last in that response.
 """
 
 
@@ -79,7 +80,9 @@ class PrimitiveDeclarationAgent(BaseAgent):
     def __init__(self, requirement_id: str, requirement: dict, schema: dict,
                  images: list = None, model: TextModel = None, links=None, **options):
         super().__init__(model=model, **options)
-        self.links = links
+        # The external registry is stable during a declaration. With no prior
+        # primitives, every cross-requirement search would return an empty list.
+        self.links = links if links and any(links.iter_recall_records()) else None
         self.primitive_references = []
         self.requirement_id = requirement_id
         self.requirement = requirement
@@ -113,7 +116,10 @@ class PrimitiveDeclarationAgent(BaseAgent):
         return {"status": "declared", "primitive_id": primitive["id"]}
 
     def build_system_prompt(self) -> str:
-        return BACKEND_RULES + PRIMITIVE_DECLARATION_PROMPT + ROUTE_RULES + LINK_INSTRUCTION
+        return BACKEND_RULES + PRIMITIVE_DECLARATION_PROMPT + ROUTE_RULES + (
+            LINK_INSTRUCTION if self.links else
+            "\nNo prior primitives are available for lookup. Declare the required primitives directly."
+        )
 
     def build_user_prompt(self, task: dict) -> str:
         """Build Declaration Stage task prompt."""
@@ -164,7 +170,8 @@ class PrimitiveDeclarationAgent(BaseAgent):
             prompt["visual_references"] = [{"reference": item["reference"], "name": item.get("name", "")}
                                            for item in self.images]
         if self.links:
-            prompt["related_design"] = self.links.context(self.requirement_id, self.get_primitives())
+            prompt["related_design"] = self.links.context(
+                self.requirement_id, self.get_primitives(), include_instruction=False)
         return json.dumps(prompt, ensure_ascii=False, separators=(",", ":"))
 
     def build_tools(self) -> list[AgentTool]:

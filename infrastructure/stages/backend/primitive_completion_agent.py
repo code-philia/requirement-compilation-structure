@@ -204,7 +204,8 @@ class PrimitiveCompletionAgent(BaseAgent):
             prompt["visual_references"] = [{"reference": item["reference"], "name": item.get("name", "")}
                                            for item in self.images]
         if self.links:
-            prompt["related_design"] = self.links.context(self.requirement_id, self.declared_primitives)
+            prompt["related_design"] = self.links.context(
+                self.requirement_id, self.declared_primitives, include_instruction=False)
         return prompt
 
     def propose_completion(self, task):

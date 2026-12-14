@@ -104,10 +104,14 @@ class PrimitiveLinks:
                 for rid, entry in self.design.get("requirements", {}).items()
                 for primitive in entry.get("primitives", [])]
 
+    def iter_recall_records(self):
+        for rid, entry in self.design.get("requirements", {}).items():
+            if entry.get("status") in {None, "PRIMITIVES_DECLARED", "COMPLETE", "PARTIAL"}:
+                for primitive in entry.get("primitives", []):
+                    yield {"requirement_id": rid, "primitive": primitive}
+
     def recall_records(self):
-        requirements = self.design.get("requirements", {})
-        return [row for row in self.records()
-                if requirements[row["requirement_id"]].get("status") in {None, "PRIMITIVES_DECLARED", "COMPLETE", "PARTIAL"}]
+        return list(self.iter_recall_records())
 
     def _business_effects(self, primitive):
         read, write = effects(primitive)
@@ -184,9 +188,11 @@ class PrimitiveLinks:
             selected.append(row)
         return selected
 
-    def context(self, rid, primitives=(), *, related=None):
+    def context(self, rid, primitives=(), *, related=None, include_instruction=True):
         related = self.related(rid, primitives) if related is None else related
-        context = {"instruction": LINK_INSTRUCTION, "required": [], "confirmed": []}
+        context = {"required": [], "confirmed": []}
+        if include_instruction:
+            context["instruction"] = LINK_INSTRUCTION
         for row in related:
             primitive = row["primitive"]
             entry = {"requirement_id": row["requirement_id"], **identity(primitive), "reason": row["reason"],
@@ -225,7 +231,7 @@ class PrimitiveLinks:
 
     def locate(self, requirement_id, primitive_id):
         owners = []
-        for row in self.recall_records():
+        for row in self.iter_recall_records():
             if row["primitive"]["id"] == primitive_id:
                 if row["requirement_id"] == requirement_id:
                     return row["primitive"]
@@ -257,7 +263,7 @@ class PrimitiveLinks:
             terms = re.findall(r"[^\W_]+", query)
             dependencies = set(self.tree.leaf_dependencies.get(rid, []))
             hits = []
-            for row in self.recall_records():
+            for row in self.iter_recall_records():
                 primitive = row["primitive"]
                 if kind is not None and primitive["type"] != kind:
                     continue

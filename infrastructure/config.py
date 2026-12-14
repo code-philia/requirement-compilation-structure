@@ -16,6 +16,7 @@ class CompilerConfig:
     model_request_timeout_seconds: int = 180
 
     verifier_mode: str = "audit"
+    ui_binding_batch_size: int = 1
 
     def repair_budgets(self) -> dict[str, int]:
         return {
@@ -40,6 +41,11 @@ def load_compiler_config() -> CompilerConfig:
         settings = config.get(section)
         if not isinstance(settings, dict):
             raise ValueError(f"Compiler config.toml must contain a [{section}] table")
+        if section == "design":
+            size = settings.pop("ui_binding_batch_size", 1)
+            if type(size) is not int or size not in (1, 2):
+                raise ValueError("[design] ui_binding_batch_size must be 1 or 2")
+            values["ui_binding_batch_size"] = size
         if unknown := settings.keys() - set(names):
             raise ValueError(f"Unknown [{section}] settings: {', '.join(sorted(unknown))}")
         for name in names:

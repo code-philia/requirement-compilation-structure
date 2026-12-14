@@ -33,7 +33,7 @@ def refresh_ui_flows(ui, backend):
             for eid, element in elements.items()}
 
 
-def frontend_consumers(tree, ui, triggers, rid, extra_trigger_ids=()):
+def frontend_consumers(tree, ui, triggers, rid, extra_trigger_ids=(), *, element_owners=None):
     """Recall a bounded set of direct consumers for model context."""
     elements = set(ui.get("requirements", {}).get(rid, []))
     trigger_ids = set(triggers.get("requirements", {}).get(rid, [])) | set(extra_trigger_ids)
@@ -42,7 +42,10 @@ def frontend_consumers(tree, ui, triggers, rid, extra_trigger_ids=()):
             if action.get("kind") == "api" and action.get("api")}
     apis.update(parse_api_binding(mapping)[0] for eid in elements
                 for mapping in ui.get("elements", {}).get(eid, {}).get("api_mapping", {}).values())
-    direct_owners = {owner for owner, ids in ui.get("requirements", {}).items() if elements.intersection(ids)}
+    if element_owners is None:
+        direct_owners = {owner for owner, ids in ui.get("requirements", {}).items() if elements.intersection(ids)}
+    else:
+        direct_owners = {owner for eid in elements for owner in element_owners.get(eid, ())}
     owners = set(direct_owners)
     related_triggers = {}
     for owner, ids in triggers.get("requirements", {}).items():

@@ -138,6 +138,15 @@ def build_baseline_schema(sources, root_data, arc_dir, authentication):
     return schema
 
 
+def locked_database_input(schema, inserts):
+    """Send a small startup snapshot inline. Larger IRs remain queryable by ID or table."""
+    prompt = {"entities": schema["entities"]}
+    rows = inserts.document["rows"]
+    if len(json.dumps(rows, ensure_ascii=False, separators=(",", ":"))) <= 4096:
+        prompt["startup_rows"] = rows
+    return prompt
+
+
 class StartupDataAgent(DatabaseDesignAgent):
     """Map source data facts to insertion rows after schema refinement."""
 
@@ -157,20 +166,22 @@ Map the supplied startup data evidence to the locked schema.
 For root_description, include every explicitly provided initial account or record.
 If no initial content is specified, finish without inserting anything. Evidence can be prose,
 structured records, or observed partial fields. Resolve entity and field aliases by
-meaning against retrieve_entity; preserve source business values and provenance.
-Use an existing compatible row when available. Emit only schema-bound insertion rows
-for the supplied sources; scenario-specific prerequisites are reviewed later.
+meaning against the complete definitions in entities. Preserve business values and provenance.
+Use startup_rows when supplied or read_insert_rows for missing details. Reuse existing
+compatible rows. Emit only schema-bound insertion rows for the supplied sources.
+Scenario-specific prerequisites are reviewed later.
 When a source has bootstrap_user_id, the login module already creates that identity.
 Use the supplied ID for profile foreign keys and seed only the remaining business data.
 If an input describes data created by a scenario or derived later, record that
-lifecycle instead of preloading it. Call finish_startup_data once every source is resolved.
+lifecycle instead of preloading it. Batch independent edits and call finish_startup_data
+last in the same response once every source is resolved.
 """
+
+    def build_user_prompt(self, input):
+        return {**input, **locked_database_input(self.schema, self.inserts)}
 
     def build_tools(self):
         return [
-            AgentTool("retrieve_entity", "Read canonical field and key definitions from the locked schema.",
-                      {"type": "object", "properties": {"names": STRINGS}, "required": ["names"],
-                       "additionalProperties": False}, self.retrieve_entity),
             *self.inserts.tools(allow_source_classification=True),
             AgentTool("finish_startup_data", "Validate startup data coverage and save the insertion IR.",
                       {"type": "object", "properties": {}, "additionalProperties": False}, self.finish_startup_data),
@@ -233,7 +244,7 @@ ONLY add what is clearly needed by these requirements.
 Do NOT remove existing entities/fields.
 Before finish_schema review source-backed states, defaults, compound uniqueness and FK scope.
 Explain changed assumptions, conflicts and affected relationships in reason with exact
-requirement or ER source_refs. Use retrieve_entity before changing existing constraints.
+requirement or ER source_refs. Check existing constraints in entities before changing them.
 Call finish_schema when done reviewing this batch.
 """
 
@@ -434,31 +445,36 @@ def set_request_session_reads(schema, read):
 
 
 class ObligationRecordingAgent(DatabaseDesignAgent):
-    """Record obligations for a batch of requirements with locked schema."""
+    """Submit one leaf review with its complete locked schema and current startup evidence."""
 
-    completion_tool_name = "finish_batch_obligations"
+    completion_tool_name = "record_database_review"
     repair_response_contract = (
-        "Use record_database_review with a complete review for the current requirement ID. Keep reviews "
-        "already recorded in this batch. Fix referenced startup rows with the insertion IR tools."
+        "Use the insertion IR tools for necessary startup corrections. Submit a complete "
+        "record_database_review for current_requirement, including every step ID."
     )
 
-    def __init__(self, schema, sources, batch_nodes, visuals, stored, inserts,
+    def __init__(self, schema, node, visuals, stored, inserts,
                  authorization_by_requirement, workflow_by_requirement, **options):
-        super().__init__(schema, sources, mode="obligation", **options)
-        self.batch_nodes = batch_nodes
+        super().__init__(schema, {}, mode="obligation", **options)
+        self.node = node
         self.visuals = visuals
         self.stored = stored
         self.inserts = inserts
+        # IR edits replace whole records. A shallow snapshot detects edits and
+        # allows invalid changes to be rolled back if repair runs out of turns.
+        self.initial_rows = dict(inserts.document["rows"])
+        self.initial_changes = len(inserts.document["changes"])
         self.authorization_by_requirement = authorization_by_requirement
         self.workflow_by_requirement = workflow_by_requirement
-        self.pending_images = []
-        self.cursor = 0
 
     def build_system_prompt(self):
         return DATA_RULES + EVIDENCE_RULES + INSERT_RULES + f"""
 OBLIGATION RECORDING - SCHEMA LOCKED
 
-Schema is LOCKED. Record read/write obligations for {len(self.batch_nodes)} requirements.
+Use the full locked schema in entities. Analyze only current_requirement.
+If startup_rows is present, it contains the current startup IR rows at task start.
+Use read_insert_rows for missing details or after changing rows. Request relevant
+screenshots with read_requirement_visuals in a preceding turn if needed.
 
 Provide step_obligations for EVERY supplied step ID, including pure observations with
 no DB access. Assign actual effects of the action and its resulting display, excluding
@@ -473,20 +489,12 @@ In reason distinguish navigation-only behavior, local derivations (name inputs),
 and persistent actions (identify the effect and its source). Use existing_ir_rows
 for rows, allowed_root_seed_ids for insert source_refs. Never duplicate bootstrap users.
 A .description ID refers only to explicit initial content in the root requirement.
-For each requirement:
-1. Analyze description and scenarios
-2. Identify table.field symbols READ (existing values needed)
-3. Identify table.field symbols WRITTEN (created/updated/deleted)
-4. Record authorization if applicable
-5. Record workflow if applicable
-
-Use ONLY existing schema entities: {list(self.schema['entities'].keys())}
-
-Use retrieve_entity for field details and read_requirement_visuals for visual evidence. Do not change the locked schema. If a required
-effect has no canonical field, describe the gap in assumptions and reason. Keep
-all supported effects. Never record a guessed field or a seed as a runtime write.
-Call record_database_review for each requirement.
-After all requirements, call finish_batch_obligations.
+Record the applicable authorization and workflow evidence. If a required effect has
+no canonical field, describe the gap in assumptions and reason. Keep all supported effects.
+Never record a guessed field or a seed as a runtime write.
+When the evidence is sufficient, submit record_database_review directly. It validates
+the review and startup data and finishes the task. Batch any needed IR edits before
+that call in the same response when their inputs are already known.
 """
 
     def requirement_input(self, node):
@@ -497,22 +505,11 @@ After all requirements, call finish_batch_obligations.
                 "startup_evidence": self.inserts.startup_context()}
 
     def build_user_prompt(self, input):
-        prompt = super().build_user_prompt(input)
-        if self.cursor < len(self.batch_nodes):
-            node = self.batch_nodes[self.cursor]
-            prompt["current_requirement"] = self.requirement_input(node)
-            prompt["progress"] = f"{self.cursor + 1}/{len(self.batch_nodes)}"
-        return prompt
+        return {**input, **locked_database_input(self.schema, self.inserts),
+                "current_requirement": self.requirement_input(self.node)}
 
     def build_tools(self):
         return [
-            AgentTool(
-                "retrieve_entity",
-                "Get entity definition from locked schema",
-                {"type": "object", "properties": {"names": {"type": "array", "items": {"type": "string"}}},
-                 "required": ["names"], "additionalProperties": False},
-                self.retrieve_entity
-            ),
             AgentTool(
                 "read_requirement_visuals",
                 "Read screenshots for specific requirement",
@@ -527,14 +524,7 @@ After all requirements, call finish_batch_obligations.
                 {"type": "object", "properties": REVIEW_FIELDS,
                  "required": ["requirement_id", "entities", "read", "write", "rows", "reason", "step_obligations", "uses_request_session"],
                  "additionalProperties": False},
-                self.record_review
-            ),
-            AgentTool(
-                "finish_batch_obligations",
-                "Complete obligation recording for this batch",
-                {"type": "object", "properties": {"summary": STRING},
-                 "required": ["summary"], "additionalProperties": False},
-                self.finish_batch
+                self.submit_review
             )
         ]
 
@@ -543,74 +533,64 @@ After all requirements, call finish_batch_obligations.
         self.pending_images.extend(attach_images(self.stored, [{"reference": ref} for ref in evidence]))
         return {"visual_evidence": evidence}
 
+    def submit_review(self, requirement_id, **review):
+        if any(item["reference"] not in self.sent_images for item in self.pending_images):
+            raise ValueError("Inspect the requested screenshots before submitting the review")
+        return self.record_review(requirement_id, **review)
+
     def record_review(self, requirement_id, **review):
-        if self.cursor >= len(self.batch_nodes):
-            raise ValueError("All requirements in batch already recorded")
-        current = self.batch_nodes[self.cursor]
-        if current["id"] != requirement_id:
-            raise ValueError(f"Expected {current['id']}, got {requirement_id}")
-
+        if self.node["id"] != requirement_id:
+            raise ValueError(f"Expected {self.node['id']}, got {requirement_id}")
+        # Mapping and stage finalization check the whole IR. Recheck it here
+        # only after edits. save_review always validates the individual review.
+        if self.inserts.document["rows"] != self.initial_rows:
+            self.inserts.validate()
         aliases = save_review(self.inserts, requirement_id, **review)
-        self.cursor += 1
+        return {**self.finish_batch(review["reason"]), "normalized_startup_refs": aliases}
 
-        if self.cursor < len(self.batch_nodes):
-            node = self.batch_nodes[self.cursor]
-            next_requirement = self.requirement_input(node)
-        else:
-            next_requirement = "call finish_batch_obligations"
-        return {"recorded": requirement_id, "next": next_requirement, "normalized_startup_refs": aliases}
+    def discard_invalid_edits(self):
+        document = self.inserts.document
+        if document["rows"] != self.initial_rows:
+            try:
+                self.inserts.validate()
+            except ValueError:
+                document["rows"] = self.initial_rows
+                del document["changes"][self.initial_changes:]
+                self.inserts.save()
 
     def finish_batch(self, summary):
-        if self.cursor != len(self.batch_nodes):
-            raise ValueError(f"Only recorded {self.cursor}/{len(self.batch_nodes)}")
-        self.inserts.validate()
-        self.completed = {"summary": summary, "recorded": self.cursor}
+        """Finalize locally once the leaf has been validated and persisted."""
+        if self.node["id"] not in self.inserts.document["requirement_reviews"]:
+            raise ValueError("No accepted database review")
+        self.completed = {"recorded": 1, "summary": summary}
         return self.completed
 
 
 def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
                                   authorization_by_requirement, workflow_by_requirement, authentication):
-    """Record obligations for all requirements, organized by module."""
+    """Keep document order and one independent, resumable submission per leaf."""
     tree = RequirementTree(raw)
-    batches = list(obligation_batches(raw))
-
     console = DemoConsole(False)
-    console.show("Obligation Recording", f"Processing {len(batches)} modules")
-
     if authentication["enabled"] and "request_session_read" not in schema:
         set_request_session_reads(schema, authentication["request_session_read"])
 
-    batches = [(module, [node]) for module, nodes in batches for node in nodes]
-    for idx, (module, atomic_nodes) in enumerate(batches, 1):
-        atomic_nodes = [node for node in atomic_nodes if node["id"] not in inserts.document["requirement_reviews"]]
-        if not atomic_nodes:
-            continue
+    max_turns = load_compiler_config().agent_max_turns
+    for module, nodes in obligation_batches(raw):
         module_name = module.get("name", module["id"])
-        console.show(f"Module {idx}/{len(batches)}: {module_name}",
-                    f"Recording {len(atomic_nodes)} atomic requirements")
-
-        agent = ObligationRecordingAgent(
-            schema=schema,
-            sources={},  # Schema locked, no need for ER sources
-            batch_nodes=atomic_nodes,
-            visuals=visuals,
-            stored=stored,
-            inserts=inserts,
-            authorization_by_requirement=authorization_by_requirement,
-            workflow_by_requirement=workflow_by_requirement,
-            persist=lambda: None  # No schema changes
-        )
-
-        try:
-            agent.run({
-                "ancestor_context": tree.ancestor_context(atomic_nodes[0]["id"]),
-                "task": f"Record obligations for module '{module_name}'"
-            }, max_turns=load_compiler_config().agent_max_turns)
-        except Exception as error:
-            schema.setdefault("design_failures", []).append({
-                "requirement_id": atomic_nodes[0]["id"], "error": str(error)})
-        inserts.save()
-
+        for node in nodes:
+            rid = node["id"]
+            if rid in inserts.document["requirement_reviews"]:
+                continue
+            console.show(f"Obligation Recording | {module_name} | {rid}", "Recording database effects")
+            agent = ObligationRecordingAgent(schema, node, visuals, stored, inserts,
+                                             authorization_by_requirement, workflow_by_requirement)
+            try:
+                agent.run({"ancestor_context": tree.ancestor_context(rid),
+                           "task": f"Record obligations for {rid} in module '{module_name}'"},
+                          max_turns=max_turns)
+            except Exception as error:
+                agent.discard_invalid_edits()
+                schema.setdefault("design_failures", []).append({"requirement_id": rid, "error": str(error)})
     return inserts
 
 

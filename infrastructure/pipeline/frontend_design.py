@@ -7,6 +7,7 @@ data-flow obligations before any code generation.
 
 from pathlib import Path
 
+from infrastructure.config import load_compiler_config
 from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
@@ -114,7 +115,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         console.show("Frontend Design | Phase 2: Obligation Propagation", "Propagating data-flow obligations")
 
         propagator = UIObligationPropagator(ui_framework, requirements, schema, backend, model, console)
-        ui_primitives = propagator.propagate(arc_dir)
+        ui_primitives = propagator.propagate(arc_dir, batch_size=load_compiler_config().ui_binding_batch_size)
 
         # Save Phase 2 output (final primitives)
         save_json(arc_dir / "ui_primitives.json", ui_primitives)
@@ -185,6 +186,11 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             "api_actions": trigger_validation.get("stats", {}).get("api_actions", 0),
             "ui_actions": trigger_validation.get("stats", {}).get("ui_actions", 0)
         }
+        if batches := ui_primitives.get("binding_batches"):
+            stats["binding_batches"] = batches
+            console.show("Frontend Design | UI binding batches",
+                         f"{batches['pairs']} pairs attempted, {batches['accepted_leaves']} leaves accepted, "
+                         f"{batches['fallback_leaves']} leaves retried individually")
 
         console.show("Frontend Design | Statistics",
                     f"Pages: {stats['pages']}, "

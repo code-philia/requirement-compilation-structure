@@ -31,6 +31,10 @@ agent_max_turns = 40
 # Backend test authoring accepts at most 1 + this many submissions per invocation.
 design_repair_iterations = 5
 
+# Use 2 to trial paired proposals for small independent sibling UI bindings.
+# Each fallback retains its full single-leaf repair budget.
+ui_binding_batch_size = 1
+
 [model]
 # Retries of the identical request after connection/timeout, incomplete stream,
 # rate-limit or transient server errors. Applied once at the transport boundary,

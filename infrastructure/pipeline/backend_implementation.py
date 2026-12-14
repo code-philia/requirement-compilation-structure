@@ -117,18 +117,20 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         budgets["test"] = max_test_fix_iterations
     budgets["test_authoring"] = budgets["test"]
     accounts = _test_accounts(output, read_artifact(arc_dir, "requirements.json"))
-    test_agents = {}
+    test_author = None
 
     def generate_tests(rid, primitives, entry, *, feedback=None):
+        nonlocal test_author
         entry.pop("checks", None)
         entry.pop("verification", None)
         if api_primitives(primitives) or entry.get("design_fallback"):
-            if rid not in test_agents:
+            # Retain only the active repair session. Revisits see current files and contracts.
+            if test_author is None:
                 sources = BackendApiSources(output)
-                test_agents[rid] = BackendTestGenerationAgent(output, schema, rid, checks,
+                test_author = BackendTestGenerationAgent(output, schema, rid, checks,
                     model=TextModel(json_mode=False), recover_design=bool(entry.get("design_fallback")),
                     links=PrimitiveLinks(design, tree, schema, source_lookup=sources.locate_primitive))
-            generator = test_agents[rid]
+            generator = test_author
             action = "Revising HTTP tests in their original session" if generator.messages else "Authoring HTTP tests"
             console.show(f"Backend Tests | {rid}", action)
             try:
@@ -274,6 +276,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     change_cursor = len(design.get("changes", []))
 
     for idx, rid in enumerate(order, 1):
+        test_author = None
         visits[rid] = visits.get(rid, 0) + 1
         console.show(
             f'Backend Implementation | {rid} ({idx}/{len(order)})',
@@ -426,6 +429,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             if all_passed:
                 # A build-only recovery cannot promote a requirement that failed HTTP validation.
                 for rid in accepted:
+                    test_author = None
                     item = report["requirements"][rid]
                     primitives = design["requirements"].get(rid, {}).get("primitives", [])
                     while True:

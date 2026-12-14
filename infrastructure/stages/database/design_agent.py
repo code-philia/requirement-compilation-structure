@@ -49,8 +49,9 @@ bare "target", or null. The host normalizes equivalent forms, defers forward ref
 and resolves bare targets ONLY from a known single-column primary key. Never assume id.
 Inspect normalized/pending feedback; do not resend already saved fields merely to expand
 a resolved FK. At finish, unresolved/ambiguous references are returned together.
-Use upsert_entity for one table at a time or many calls together. Updates merge fields
-and preserve omitted earlier fields; retrieve unseen definitions before revising them.
+The entities input contains all canonical definitions at task start. Use upsert_entity
+for one table at a time or many calls together. Updates merge fields and preserve
+omitted earlier fields. Use retrieve_entity for definitions changed during this task.
 Only change existing definitions to repair a concrete evidence-backed defect. Include
 all field properties for added fields; supplied properties replace those of existing
 fields. Composite keys and entity.unique_constraints are supported. Use nullable=false
@@ -197,12 +198,8 @@ class DatabaseDesignAgent(BaseAgent):
         return SCHEMA_RULES + "\n" + OBLIGATION_RULES
 
     def build_user_prompt(self, input):
-        return {**input, "er_sources": {path: {"content": text}
-                for path, text in self.sources.items()},
-            "entity_inventory": {name: {"description": entity["description"],
-                "fields": list(entity["fields"]), "origin": entity.get("origin", "agent"),
-                "source_refs": entity.get("source_refs", [])}
-                for name, entity in self.schema["entities"].items()}}
+        return {**input, "entities": self.schema["entities"],
+                "er_sources": {path: {"content": text} for path, text in self.sources.items()}}
 
     def build_tools(self):
         tools = [AgentTool("retrieve_entity", "Read complete canonical definitions for several named entities together.",

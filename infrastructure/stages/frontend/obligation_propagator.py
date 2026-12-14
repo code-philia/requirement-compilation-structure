@@ -69,6 +69,16 @@ When retrying, return the complete corrected bindings.
 """
 
 
+PAIR_PROMPT = """
+For this two-requirement request, the format above describes ONE value in the result.
+Apply the binding rules independently to each entry in requirements. Both entries
+use the shared ancestor_context and database_schema. Within each entry use only
+its own steps, ui_elements and backend_apis. Return one JSON object keyed by the
+two exact requirement IDs. Each value is a complete binding proposal in the format
+above. Preserve unresolved items separately for each requirement.
+"""
+
+
 class UIObligationPropagator:
     """Propagates obligations with validation and retry."""
 
@@ -89,13 +99,22 @@ class UIObligationPropagator:
         }
         if framework.get("app_shell"):
             self.ui_primitives["app_shell"] = dict(framework["app_shell"])
+        # Only data bindings change in this phase. Element ownership is fixed.
+        self.element_owners = {}
+        for owner, ids in self.ui_primitives["requirements"].items():
+            for eid in ids:
+                self.element_owners.setdefault(eid, set()).add(owner)
 
-    def propagate(self, arc_dir):
+    def propagate(self, arc_dir, *, batch_size=1):
         """Propagate obligations for all requirements with retry."""
         if self.console:
             self.console.show("UI Obligation Propagator | Phase 2: Obligation Propagation",
                             f"Processing {len(self.tree.leaves)} leaf requirements")
 
+        pending = {}
+        stats = {"pairs": 0, "accepted_leaves": 0, "fallback_leaves": 0}
+        if batch_size == 2:
+            self.ui_primitives["binding_batches"] = stats
         for idx, rid in enumerate(self.tree.leaves, 1):
             requirement = self.tree.requirements[rid]
 
@@ -111,9 +130,21 @@ class UIObligationPropagator:
                                     "No UI elements assigned")
                 continue
 
-            # Analyze with retry
+            # Only proposals are paired. Publish and checkpoint in the original leaf order.
+            if batch_size == 2 and not pending and idx < len(self.tree.leaves):
+                other = self.tree.leaves[idx]
+                try:
+                    if self._can_pair(rid, other):
+                        pending = self._paired_proposals(rid, other, stats)
+                except (TypeError, KeyError, ValueError, AttributeError) as error:
+                    # Never let speculative preparation of the next leaf fail this one.
+                    pending = {rid: None, other: None}
+                    if self.console:
+                        self.console.show("UI binding fallback", str(error))
             try:
-                obligation_analysis = self._analyze_with_retry(requirement, element_ids, rid)
+                obligation_analysis = pending.pop(rid, None)
+                if obligation_analysis is None:
+                    obligation_analysis = self._analyze_with_retry(rid, element_ids)
             except Exception as error:
                 obligation_analysis = {"element_obligations": {}, "status": "FAILED",
                                        "diagnostics": [str(error)], "repair_attempts": 0}
@@ -141,23 +172,110 @@ class UIObligationPropagator:
 
         return self.ui_primitives
 
-    def _analyze_with_retry(self, requirement, element_ids, rid, max_repairs=MAX_DESIGN_REPAIRS):
-        """Analyze with retry on validation failure."""
+    def _can_pair(self, first, second):
+        # Adjacent leaves are in topological order. Any dependency path with an
+        # intermediate leaf would have placed that leaf between these two.
+        tree = self.tree
+        if (tree.parents.get(first) != tree.parents.get(second) or first in tree.leaf_dependencies[second]
+                or len(tree.own_steps[first]) + len(tree.own_steps[second]) > 6
+                or self.framework.get("validation", {}).get("errors")
+                or any(rid in self.framework.get("proposal_failures", {}) for rid in (first, second))
+                or any(rid not in self.backend["requirements"] for rid in (first, second))):
+            return False
+        assigned = self.framework["requirements"]
+        left, right = assigned[first], assigned.get(second, [])
+        if not left or not right or len(left) + len(right) > 24 or not set(left).isdisjoint(right):
+            return False
+        apis = self.backend["requirements"]
+        api_ids = set(apis[first]) | set(apis[second])
+        if not set(apis[first]).isdisjoint(apis[second]) or api_ids - self.backend["apis"].keys():
+            return False
+        for issue in self.backend.get("diagnostics", []):
+            if issue.get("requirement") in (first, second) or issue.get("api_id") in api_ids:
+                return False
+        elements = self.ui_primitives["elements"]
+        binding_keys = ("data", "user_read", "user_write", "api_mapping", "db_mapping")
+        for ids in (left, right):
+            if any(eid not in elements or any(elements[eid].get(key) for key in binding_keys) for eid in ids):
+                return False
+            if not any(elements[eid].get("mode") for eid in ids):
+                return False
+        return True
 
-        # Get UI elements detail
+    def _paired_proposals(self, first, second, stats):
+        """Attempt once. Invalid members use the normal single-leaf path and budget."""
+        requests = {rid: self._binding_input(rid, self.framework["requirements"][rid], shared=True)
+                    for rid in (first, second)}
+        payload = {"database_schema": {"entities": self.schema.get("entities", {})},
+                   "ancestor_context": self.tree.ancestor_context(first), "requirements": requests}
+        if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 40_000:
+            return {}
+        stats["pairs"] += 1
+        accepted = dict.fromkeys(requests)
+        if self.console:
+            self.console.show(f"Obligation Propagator | {first} + {second}", "Proposing independent bindings")
+        try:
+            result = self.model.generate_json(OBLIGATION_ANALYSIS_PROMPT + PAIR_PROMPT, payload)
+        except (ValueError, ModelRequestError, IncompleteModelStreamError) as error:
+            if self.console:
+                self.console.show("UI binding fallback", str(error))
+            result = None
+        if isinstance(result, dict) and result.keys() <= requests.keys():
+            for rid, task in requests.items():
+                try:
+                    if rid not in result:
+                        raise ValueError("No proposal for this requirement")
+                    analysis = self._expand_analysis(result[rid], task["ui_elements"], task["backend_apis"])
+                    if not self._covers_pair_member(task, analysis):
+                        raise ValueError("Unresolved bindings or incomplete access/API coverage")
+                    accepted[rid] = analysis
+                except (ValueError, TypeError, KeyError) as error:
+                    if self.console:
+                        self.console.show(f"UI binding fallback | {rid}", str(error))
+        elif result is not None and self.console:
+            self.console.show("UI binding fallback", "Unexpected requirement IDs or response format")
+        count = sum(item is not None for item in accepted.values())
+        stats["accepted_leaves"] += count
+        stats["fallback_leaves"] += len(accepted) - count
+        return accepted
+
+    @staticmethod
+    def _covers_pair_member(task, analysis):
+        """Prefer a fresh individual proposal over accepting possible omissions."""
+        if analysis["unresolved"]:
+            return False
+        bindings = analysis["element_obligations"]
+        for eid, element in task["ui_elements"].items():
+            if any(not bindings.get(eid, {}).get(mode) for mode in element.get("mode", [])):
+                return False
+        mapped = {parse_api_binding(path)[0] for item in bindings.values() for path in item["api_mapping"].values()}
+        return task["backend_apis"].keys() <= mapped
+
+    def _binding_input(self, rid, element_ids, *, shared=False):
         elements = self.ui_primitives["elements"]
         ui_elements = {eid: elements[eid] for eid in element_ids if eid in elements}
 
         backend_apis = self._get_related_apis(rid)
-        db_schema = self._get_relevant_schema(requirement, backend_apis)
-        payload = {**self.tree.design_source(rid), "ui_elements": ui_elements,
-                   "backend_apis": backend_apis, "database_schema": db_schema,
-                   "related_consumers": frontend_consumers(self.tree, self.ui_primitives, {}, rid),
-                   "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
+        payload = {**self.tree.design_source(rid), "ui_elements": ui_elements, "backend_apis": backend_apis}
+        if shared:
+            del payload["ancestor_context"]
+        else:
+            payload["database_schema"] = self._get_relevant_schema(backend_apis)
+        payload["related_consumers"] = frontend_consumers(
+            self.tree, self.ui_primitives, {}, rid, element_owners=self.element_owners)
+        implementations = self.backend.get("implementations", {})
+        payload["backend_implementation"] = {aid: implementations.get(aid, {}) for aid in backend_apis}
         if inherited := self.backend.get("inherited_obligations", {}).get(rid):
             payload["inherited_obligations"] = inherited
         if rid in self.backend.get("step_obligations", {}):
             payload["step_db_obligations"] = self.backend["step_obligations"][rid]
+        return payload
+
+    def _analyze_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS):
+        """Analyze with retry on validation failure."""
+        payload = self._binding_input(rid, element_ids)
+        ui_elements = payload["ui_elements"]
+        backend_apis = payload["backend_apis"]
         feedback = {}
         pending = None
         for attempt in range(max_repairs + 1):
@@ -407,7 +525,7 @@ class UIObligationPropagator:
             api_ids.update(parse_api_binding(mapping)[0] for mapping in element.get("api_mapping", {}).values())
         return {aid: self.backend["apis"][aid] for aid in sorted(api_ids) if aid in self.backend["apis"]}
 
-    def _get_relevant_schema(self, requirement, backend_apis):
+    def _get_relevant_schema(self, backend_apis):
         """Get relevant database schema."""
         relevant_entities = {}
         for api in backend_apis.values():
