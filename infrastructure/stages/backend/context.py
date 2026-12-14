@@ -28,7 +28,8 @@ def load_context(arc_dir: Path, *, validate_seeds=True):
             if item.get("status") == "OPEN":tree.acceptance_findings.append(item)
     foundation_path = arc_dir / "backend_foundation.json"
     tree.backend_foundation = read_artifact(arc_dir, foundation_path.name) if foundation_path.is_file() else {"enabled":False}
-    schema = read_artifact(arc_dir, "db_schema.json")
+    schema = (read_artifact(arc_dir, "db_schema.json") if (arc_dir / "db_schema.json").is_file()
+              else {"entities": {}, "requirement_support": {}, "status": "PARTIAL"})
     tree.database_designs, tree.database_design_errors = database_design(schema, tree.leaves, tree.own_steps)
     tree.db_obligations = {"requirements": {rid: entry["obligation"] for rid, entry in tree.database_designs.items()}}
     tree.db_obligations["steps"] = {sid: effect for entry in tree.database_designs.values()

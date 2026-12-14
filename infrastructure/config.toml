@@ -19,7 +19,7 @@ obligation_repair_iterations = 5
 test_repair_iterations = 5
 
 # Model/tool rounds per agent invocation for design, implementation, repairs, backend
-# test authoring and integration recovery. One model response can batch multiple tools.
+# test authoring and end-of-stage repairs. One model response can batch multiple tools.
 # This limit applies anew to each invocation, including when a conversation resumes.
 agent_max_turns = 40
 
@@ -28,6 +28,8 @@ agent_max_turns = 40
 # backend declarations/contracts, UI structure, bindings, and triggers.
 # A rejected tool batch or invalid proposal consumes one repair. Zero disables
 # repairs. Native design agents also respect agent_max_turns, including repair turns.
+# When enabled, failed UI bindings and triggers get one final design-only pass.
+# Missing HTTP contracts may use up to this many fallback proposals at design time.
 # Backend test authoring accepts at most 1 + this many submissions per invocation.
 design_repair_iterations = 5
 

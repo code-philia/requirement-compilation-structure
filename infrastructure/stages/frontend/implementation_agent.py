@@ -89,9 +89,10 @@ and shared components.
 - End the turn by calling finish_implementation as soon as the current batch of edits is
   ready. Skip a final review, repeated reads, and self-initiated builds or test runs. The
   host builds the app and runs the supplied E2E checks after submission.
-- If implementation reveals an incorrect UI binding or trigger contract, use
-  update_frontend_primitive to record the correction and update its related call sites.
-  Preserve all related_consumers when editing shared components or API clients.
+- Published UI, trigger and API designs are read-only. Resolve implementation defects in
+  frontend source only. Report a conflict with a frozen input in the finish summary.
+  For accepted consumers preserve the referenced elements' behavior, state bindings,
+  guards, ordered actions and effects. Keep existing contracts and working call sites.
   Use read_frontend_primitive to inspect omitted owners or triggers by exact ID.
   Include unresolved evidence conflicts, affected behavior and both sources in the finish summary.
 - In a repair batch, address the host's reported failure and submit the edits immediately
@@ -198,6 +199,7 @@ class FrontendImplementationAgent(BaseAgent):
         """
         super().__init__(**options)
         self.related_consumers = related_consumers or {}
+        self.source_only = False
         self.design_links = design_links
         self.shared_layout = shared_layout
         self.requirement_id = requirement_id
@@ -313,9 +315,6 @@ class FrontendImplementationAgent(BaseAgent):
             )
         prompt["related_consumers"] = reference_local_triggers(
             self.related_consumers, prompt["design_constraints"]["triggers"])
-        if self.design_links:
-            prompt["design_changes"] = [change for change in self.design_links.changes
-                                        if self.requirement_id in change["affected_requirements"]]
         if task:
             prompt["repair_feedback"] = task
         return prompt
@@ -499,6 +498,7 @@ class FrontendImplementationAgent(BaseAgent):
 
         # Finish tool
         def finish_handler(summary: str):
+            self.submission_summary = summary
             self.code_files = self._collect_code_files()
             self.implementation_complete = True
 
@@ -546,9 +546,11 @@ class FrontendImplementationAgent(BaseAgent):
              "required": ["api_id"], "additionalProperties": False}, inspect_api_contract)
         dependency_tool = npm_dependency_tool(self.output_dir, "frontend",
                                               lambda: setattr(self, "dependencies_installed", True))
-        tools = self.tool_adapter.get_agent_tools() + [api_tool, dependency_tool, finish_tool]
+        tools = self.tool_adapter.get_agent_tools() + [api_tool, finish_tool]
+        if not self.source_only:
+            tools.append(dependency_tool)
         if self.design_links:
-            tools.extend(self.design_links.tools(self.requirement_id))
+            tools.extend(self.design_links.tools())
         if self.build_repair:
             tools.append(analyze_tool)
         return tools
@@ -596,7 +598,7 @@ class FrontendImplementationAgent(BaseAgent):
                     break
                 self.execute_tools(message)
                 if self.implementation_complete:
-                    return {"status": "COMPLETE", "code_files": self.code_files,
+                    return {"status": "COMPLETE", "code_files": self.code_files, "summary": self.submission_summary,
                             "changed_paths": sorted(self.file_tools.changed_paths), "fix_attempts": self.fix_attempts,
                             "dependencies_installed": self.dependencies_installed}
             changed = {path: self.file_tools.path(path).read_text(encoding="utf-8")

@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 from infrastructure.shared.project.build_cache import WorkspaceBuildCache
 from infrastructure.shared.agent.files import EXCLUDED
+from infrastructure.shared.project.authorization_matrix import MATRIX_FILES
 from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.processes import start_process, stop_process
@@ -127,6 +128,17 @@ class ApplicationRecovery:
         if not restore or not manifest.is_file():
             return result
         accepted = read_artifact(self.snapshot, "manifest.json")
+        stage = label.split("/", 1)[0]
+        def owned(relative):
+            if stage == "implement_frontend":
+                return relative.startswith("frontend/") or relative == "package-lock.json"
+            if stage == "implement_backend":
+                return relative == "package-lock.json" or (
+                    relative.startswith("backend/") and not relative.startswith("backend/src/db/")
+                    and relative not in MATRIX_FILES
+                )
+            return True
+
         rejected = self.directory / f"rejected-{time.time_ns()}"
         current = application_files(self.output)
         for relative in current:
@@ -135,12 +147,17 @@ class ApplicationRecovery:
             shutil.copy2(self.output / relative, target)
         save_json(rejected / "failure.json", {"label": label, "verification": result})
         for relative in set(current) - set(accepted["files"]):
-            (self.output / relative).unlink()
+            if owned(relative):
+                (self.output / relative).unlink()
         for relative in accepted["files"]:
+            if not owned(relative):
+                continue
             target = self.output / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(self.snapshot / "files" / relative, target)
         for relative in ("backend/dist", "frontend/dist"):
+            if not owned(relative):
+                continue
             directory = self.output / relative
             if directory.is_dir() and not directory.is_symlink():
                 shutil.rmtree(directory)

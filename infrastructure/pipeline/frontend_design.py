@@ -8,6 +8,7 @@ data-flow obligations before any code generation.
 from pathlib import Path
 
 from infrastructure.config import load_compiler_config
+from infrastructure.pipeline.backend_design import load_backend_design
 from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
@@ -42,8 +43,9 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         # Load inputs
         console.show("Frontend Design | Loading inputs", "Reading requirements, schema, and backend design")
         requirements = read_artifact(arc_dir, "requirements.json")
-        schema = read_artifact(arc_dir, "db_schema.json")
-        backend_design = read_artifact(arc_dir, "backend_design.json")
+        schema = (read_artifact(arc_dir, "db_schema.json") if (arc_dir / "db_schema.json").is_file()
+                  else {"entities": {}, "requirement_support": {}, "status": "PARTIAL"})
+        backend_design = load_backend_design(arc_dir)
 
         # Convert backend_design to the format expected by frontend stages
         backend = {

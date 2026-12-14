@@ -2,14 +2,9 @@
 
 import re
 
-from infrastructure.shared.agent.files import editable_application_path, source_paths
-from infrastructure.stages.backend.context import authorization_context, load_context
-from infrastructure.stages.backend.implementation_agent import BackendImplementationAgent
-from infrastructure.stages.backend.testing import BackendChecks
-from infrastructure.stages.backend.primitive_links import PrimitiveLinks
+from infrastructure.shared.agent.files import source_paths
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
-from infrastructure.stages.verifier import ReviewGate, review_task
-from infrastructure.utils.files import read_source, read_artifact
+from infrastructure.utils.files import read_source
 
 
 def _matches(signature, request):
@@ -107,82 +102,3 @@ def report_chain(chain):
 
 def confirmed_backend_failure(chain):
     return any(link["issue"] == "backend_http_failure" for link in chain["apis"])
-
-
-def repair_backend(output, arc_dir, rid, contracts, chain, feedback, *, max_turns, console, settings):
-    """Run a bounded backend repair using only app-owned files implicated by the evidence."""
-    candidates = [link for link in chain["apis"] if link["issue"] == "backend_http_failure"]
-    if not candidates:
-        candidates = [link for link in chain["apis"] if link["issue"]]
-    if not candidates:
-        return {"status": "NO_BACKEND_EVIDENCE",
-                "finding": "No observed request to a linked API can guide backend diagnosis."}
-    apis = [contracts[link["api_id"]][0]["primitive"] for link in candidates]
-    files = {"backend/src/api/register.ts", "backend/src/app.ts", "backend/src/auth-extensions.ts"}
-    files.update(item["path"] for link in candidates for item in link["implementation"]["excerpts"])
-    files = {path for path in files if (output / path).is_file() and editable_application_path(output, path)}
-    report = {"apis": [link["api_id"] for link in candidates],
-              "signatures": [link["signature"] for link in candidates],
-              "diagnosis": [{"api": link["api_id"], "issue": link["issue"]} for link in candidates]}
-    original = {path: (output / path).read_bytes() for path in files}
-    report["status"] = "FAILED"
-    build_attempted = False
-    try:
-        checks = BackendChecks(output)
-        tree, schema = load_context(arc_dir)
-        source = {**tree.requirements[rid], "steps": [tree.steps[sid] for sid in tree.own_steps[rid]]}
-        sources = BackendApiSources(output)
-        links = PrimitiveLinks(read_artifact(arc_dir, "backend_design.json"), tree, schema,
-                               source_lookup=sources.locate_primitive)
-        related = links.related(rid, apis)
-        source["related_design"] = links.context(rid, related=related)
-        source["related_implementation"] = sources.context(related)
-        if authorization := authorization_context(tree, rid):
-            source["authorization_matrix"] = authorization
-        agent = BackendImplementationAgent(rid, apis, schema, output, source_context=source,
-                                           check_types=lambda: checks.typecheck([]),
-                                           repair_files=files, max_turns=max_turns,
-                                           design_links=links, correct_contracts=False)
-        result = agent.run({"type": "e2e_backend_repair", "failure": feedback, "chain": chain,
-                            "instruction": "Find the broken link using frontend requests, backend registrations and "
-                                           "the primitive contracts. Fix only a confirmed backend implementation defect. "
-                                           "For an incorrect frontend request or inconclusive evidence, submit without edits "
-                                           "and explain the cause in the finish_implementation summary."},
-                           console=console, max_turns=max_turns)
-        report["finding"] = result.get("summary") or result.get("error", "")
-        report["changed_files"] = result.get("changed_files", [])
-        if result["status"] == "COMPLETE":
-            if not report["changed_files"]:
-                report["status"] = "NO_BACKEND_CHANGE"
-                return report
-            build_attempted = True
-            build = checks.build()
-            report["verification"] = {"build_passed": build["returncode"] == 0}
-            if build["returncode"] == 0:
-                report["status"] = "BACKEND_REPAIRED"
-                def repaired_api_task():
-                    return {**review_task(tree, schema, rid, apis),
-                            "check_ids": list(dict.fromkeys(api["id"] for api in apis))}
-
-                report["obligation_review"] = ReviewGate(output, "backend", settings).check(
-                    report, repaired_api_task, report["changed_files"], can_repair=False)
-            else:
-                report["verification"]["build_error"] = build["output"][-3000:]
-    except (ValueError, RuntimeError, OSError) as error:
-        report["finding"] = str(error)
-    finally:
-        if report["status"] == "FAILED":
-            reverted = []
-            for path, content in original.items():
-                target = output / path
-                if not target.exists() or target.read_bytes() != content:
-                    target.write_bytes(content)
-                    reverted.append(path)
-            if reverted:
-                report["reverted_files"] = sorted(reverted)
-                if build_attempted:
-                    try:
-                        report["restored_build_passed"] = checks.build()["returncode"] == 0
-                    except (ValueError, RuntimeError, OSError) as error:
-                        report["restored_build_error"] = str(error)
-    return report

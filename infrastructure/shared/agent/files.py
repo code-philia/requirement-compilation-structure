@@ -33,7 +33,7 @@ def source_paths(output: Path, root: str) -> list[str]:
 
 def editable_application_path(output, relative):
     """One ownership rule for existing and newly created application helpers."""
-    if relative in MATRIX_FILES and (output / relative).is_file():
+    if relative in MATRIX_FILES:
         return False
     templates = Path(__file__).resolve().parents[1] / "project/templates"
     login_templates = templates.with_name("predefined_login")

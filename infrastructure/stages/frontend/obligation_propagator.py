@@ -157,6 +157,35 @@ class UIObligationPropagator:
             if arc_dir and idx % 10 == 0:
                 save_json(arc_dir / "ui_primitives_intermediate.json", self.ui_primitives)
 
+        # All shared elements and API bindings are now known. Try one final local
+        # correction only for unresolved owners, without discarding usable bindings.
+        if MAX_DESIGN_REPAIRS:
+            for rid, old in self.ui_primitives["obligations"].items():
+                if old.get("status") != "FAILED" and not old.get("unresolved"):
+                    continue
+                try:
+                    ids = self.ui_primitives["requirements"].get(rid, [])
+                    if not ids:
+                        continue
+                    payload = self._binding_input(rid, ids)
+                    payload["previous_issues"] = old.get("unresolved") or old.get("diagnostics")
+                    proposal = self.model.generate_json(OBLIGATION_ANALYSIS_PROMPT, payload)
+                    candidate = self._expand_analysis(proposal, payload["ui_elements"], payload["backend_apis"])
+                    if candidate["unresolved"] or not candidate["element_obligations"]:
+                        continue
+                    if all(all(payload["ui_elements"][eid].get(k) == v for k, v in binding.items())
+                           for eid, binding in candidate["element_obligations"].items()):
+                        continue
+                    bindings = candidate["element_obligations"]
+                    if any(previous not in binding["data"] for eid, binding in bindings.items()
+                           for previous in payload["ui_elements"][eid].get("data", [])):
+                        continue
+                    self._apply_analysis(candidate)
+                    for eid, prior in old["element_obligations"].items():
+                        bindings.setdefault(eid, prior)
+                    self.ui_primitives["obligations"][rid] = candidate
+                except Exception as error:
+                    old["final_repair_error"] = str(error)
         refresh_ui_flows(self.ui_primitives, self.backend)
         self.ui_primitives["analysis_issues"] = [
             {"requirement": rid, "type": "obligation_analysis_failed", "diagnostics": analysis["diagnostics"],

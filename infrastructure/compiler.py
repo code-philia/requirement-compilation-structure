@@ -124,10 +124,8 @@ class Compiler:
     def _missing_prerequisites(self, stage):
         required = {
             "build_database": [".arc/requirements.json", "backend/package.json"],
-            "design_backend": [".arc/requirements.json", ".arc/db_schema.json"],
-            "implement_backend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_design.json"],
-            "design_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/backend_design.json"],
-            "implement_frontend": [".arc/requirements.json", ".arc/db_schema.json", ".arc/ui_primitives.json", ".arc/trigger_primitives.json"],
+            **{name: [".arc/requirements.json"] for name in
+               ("design_backend", "implement_backend", "design_frontend", "implement_frontend")},
         }
         missing = [path for path in required.get(stage, []) if not (self.output_dir / path).is_file()]
         if stage != "project_initialization" and self.report["stages"].get("project_initialization", {}).get("status") == "FAILED":
@@ -135,39 +133,22 @@ class Compiler:
         return missing
 
     def _invalidate_restored_acceptance(self, runtime):
-        # Source restoration can cross stages. Keep historical results but require revalidation.
+        # Only the owning stage may invalidate its own acceptance report.
         from infrastructure.utils.files import read_artifact
-        for filename in ("backend_implementation.json", "frontend_implementation.json"):
-            if not (self.arc_dir / filename).is_file():
-                continue
-            report = read_artifact(self.arc_dir, filename)
-            for entry in report.get("requirements", {}).values():
-                if entry.get("status") == "COMPLETE":
-                    entry.update(status="REVALIDATION_REQUIRED", prior_status="COMPLETE")
-            report["runtime_recovery"] = runtime
-            report["status"] = "COMPLETED_WITH_FAILURES"
-            if "summary" in report:
-                report["summary"]["completed"] = 0
-                report["summary"]["failed"] = report["summary"]["total"] - report["summary"].get("skipped", 0)
-            save_json(self.arc_dir / filename, report)
-            stage = "implement_backend" if filename.startswith("backend") else "implement_frontend"
-            if stage in self.report["stages"]:
-                self.report["stages"][stage]["status"] = "COMPLETED_WITH_FAILURES"
-
-    def _ensure_optional_artifacts(self):
-        """Absent design is explicit incomplete input, allowing requirement-driven work."""
-        if not (self.arc_dir / "requirements.json").is_file():
+        filename = {"implement_backend": "backend_implementation.json",
+                    "implement_frontend": "frontend_implementation.json"}.get(self.current_stage)
+        if not filename or not (self.arc_dir / filename).is_file():
             return
-        defaults = {
-            "db_schema.json": {"entities": {}, "requirement_support": {}},
-            "backend_design.json": {"requirements": {}},
-            "ui_primitives.json": {"pages": {}, "elements": {}, "requirements": {}},
-            "trigger_primitives.json": {"triggers": {}, "requirements": {}, "steps": {}},
-        }
-        for filename, value in defaults.items():
-            if not (self.arc_dir / filename).is_file():
-                save_json(self.arc_dir / filename, {**value, "status": "PARTIAL",
-                    "diagnostics": ["Design unavailable; continue from source requirements"]})
+        report = read_artifact(self.arc_dir, filename)
+        for entry in report.get("requirements", {}).values():
+            if entry.get("status") == "COMPLETE":
+                entry.update(status="REVALIDATION_REQUIRED", prior_status="COMPLETE")
+        report["runtime_recovery"] = runtime
+        report["status"] = "COMPLETED_WITH_FAILURES"
+        if "summary" in report:
+            report["summary"]["completed"] = 0
+            report["summary"]["failed"] = report["summary"]["total"] - report["summary"].get("skipped", 0)
+        save_json(self.arc_dir / filename, report)
 
     def _blocked(self, stage, missing):
         event = begin_stage(stage)
@@ -237,25 +218,24 @@ class Compiler:
         try:
             compiler_config = None
             for name, function, _ in passes:
-                self._ensure_optional_artifacts()
                 missing = self._missing_prerequisites(name)
                 if missing:
                     self._blocked(name, missing)
                     continue
                 if function is project_initialization:
-                    result = self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause,
+                    self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause,
                                        predefined_login=self.predefined_login)
                 elif function in (implement_backend, implement_frontend):
                     if compiler_config is None:
                         compiler_config = load_compiler_config()
                     arguments = (self.input_dir, self.arc_dir) if function is implement_frontend else (self.arc_dir,)
                     options = {"previous_requirements": resume.requirements} if resume else {}
-                    result = self._run(name, function, *arguments, pause=self.pause,
+                    self._run(name, function, *arguments, pause=self.pause,
                                        compiler_config=compiler_config, builds=builds, **options)
                 elif function in (design_backend, design_frontend):
-                    result = self._run(name, function, self.arc_dir, pause=self.pause)
+                    self._run(name, function, self.arc_dir, pause=self.pause)
                 else:
-                    result = self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
+                    self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
                 if name in {"project_initialization", "build_database", "implement_backend", "implement_frontend"}:
                     try:
                         install_dependencies(self.output_dir)

@@ -10,10 +10,11 @@ Stage 2: Complete primitives
 Result: API and DB Access primitives with complete data-flow and control-flow obligations
 """
 
+import re
 from pathlib import Path
 
 from infrastructure.config import load_compiler_config
-from infrastructure.stages.backend.primitive_links import PrimitiveLinks, route
+from infrastructure.stages.backend.primitive_links import PrimitiveLinks, ROUTE_RULES, check_host_route, route
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
 from infrastructure.stages.backend.context import load_context, requirement_context
@@ -179,10 +180,12 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
                 )
 
         except Exception as error:
-            req_entry['status'] = 'ERROR'
-            req_entry['phase'] = 'phase2'
-            req_entry['error'] = str(error)
-            report['summary']['failed'] += 1
+            if req_entry.get("status") == "COMPLETE":
+                report.setdefault("propagation_warnings", []).append(
+                    {"requirement": rid, "error": f"Consumer review interrupted: {error}"})
+            else:
+                req_entry.update(status="ERROR", phase="phase2", error=str(error))
+                report["summary"]["failed"] += 1
             console.show(f'Backend Design | Stage 2 - Completion | {rid} - ERROR', str(error))
 
         changes = report.get("changes", [])[change_cursor:]
@@ -198,6 +201,8 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
                     "error": "Design changed after the bounded consumer review pass"})
         # Save checkpoint
         save_json(arc_dir / 'backend_design.json', report)
+
+    _recover_missing_contracts(report, tree, links, schema, console)
 
     # Recompute checks after incremental edits to earlier declarations and contracts.
     from infrastructure.stages.backend.primitive_obligation_verifier import verify_primitive_obligations
@@ -432,6 +437,89 @@ def get_requirement_images(tree, requirement_id: str, compressed_images: dict) -
                             })
 
     return requirement_images
+
+
+def _fallback_contracts(proposal, links, rid):
+    """Validate a provisional HTTP surface without inventing verified DB effects."""
+    api_contracts = proposal.get("api_contracts")
+    reason = proposal.get("no_api_reason")
+    if api_contracts == [] and isinstance(reason, str) and reason.strip():
+        return []
+    if not isinstance(api_contracts, list) or not api_contracts:
+        raise ValueError("Supply api_contracts or an empty list and a source-backed no_api_reason")
+    apis = []
+    seen = set()
+    routes = set()
+    for item in api_contracts:
+        if not isinstance(item, dict):
+            raise ValueError("Each API contract must be an object")
+        for key in ("id", "signature", "precondition", "postcondition"):
+            if not isinstance(item.get(key), str) or not item[key].strip():
+                raise ValueError(f"API contract needs a nonempty {key}")
+        if not re.fullmatch(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /(?!/)[^\s\\#]*", item["signature"]):
+            raise ValueError("signature must be METHOD /path")
+        check_host_route(item["signature"])
+        endpoint = route({"type": "api", "signature": item["signature"]})
+        if (endpoint in routes or item["id"] in seen or
+                not all(isinstance(item.get(key), dict) for key in ("request", "response"))):
+            raise ValueError("Contracts need distinct IDs and request/response JSON schema objects")
+        seen.add(item["id"])
+        routes.add(endpoint)
+        api = {key: item[key] for key in ("id", "signature", "request", "response", "precondition", "postcondition")}
+        api.update(type="api", obligation_status="UNKNOWN")
+        for row in links.recall_records():
+            existing = row["primitive"]
+            if row["requirement_id"] == rid or existing.get("type") != "api":
+                continue
+            if existing["id"] == api["id"] or route(existing) == route(api):
+                if existing["id"] != api["id"] or existing["signature"] != api["signature"] or any(
+                        existing.get(key) != api.get(key) for key in ("request", "response")):
+                    raise ValueError(f"Reuse the accepted contract {row['requirement_id']}/{existing['id']}")
+                api = dict(existing)
+        apis.append(api)
+    return apis
+
+
+def _recover_missing_contracts(report, tree, links, schema, console):
+    """Last design-only fallback for missing contracts. Never replace a usable design."""
+    rounds = load_compiler_config().design_repair_iterations
+    for rid, entry in report["requirements"].items():
+        if not rounds or entry.get("status") == "COMPLETE" or (
+                entry.get("status") == "PARTIAL" and (entry.get("primitives") or entry.get("no_api_reason"))):
+            continue
+        try:
+            context = requirement_context(tree, rid)
+            symbols = context["db_obligation"]
+            entities = {field.split(".", 1)[0] for mode in ("read", "write") for field in symbols.get(mode, [])}
+            payload = {"requirement": context, "diagnostic": entry.get("error"),
+                       "partial_primitives": entry.get("primitives", []),
+                       "published_routes": sorted({(p["id"], p["signature"]) for row in links.recall_records()
+                                                   if (p := row["primitive"]).get("type") == "api"}),
+                       "existing": links.context(rid, include_instruction=False),
+                       "tables": {k: v for k, v in schema["entities"].items() if k in entities}}
+            model = TextModel(json_mode=True)
+            for attempt in range(rounds):
+                proposal = model.generate_json(ROUTE_RULES + """
+Recover only this missing HTTP design from the requirement and existing database.
+Reuse accepted IDs, routes and schemas. Return JSON with api_contracts containing
+id, signature (METHOD /path), request and response JSON schemas, precondition and
+postcondition. For a UI-only requirement return api_contracts=[] and no_api_reason.
+Preserve existing consumers. Never invent storage or test fixtures.""", payload)
+                try:
+                    contracts = _fallback_contracts(proposal, links, rid)
+                except (TypeError, ValueError, KeyError, AttributeError) as error:
+                    payload["correction"] = entry["recovery_error"] = str(error)
+                    continue
+                if not contracts and any(symbols.get(k) for k in ("read", "write")):
+                    payload["correction"] = entry["recovery_error"] = "Direct database effects require an API"
+                    continue
+                entry.pop("recovery_error", None)
+                entry.update(status="PARTIAL", primitives=contracts, recovery="design_http_fallback",
+                             design_verified=False, no_api_reason=proposal.get("no_api_reason"))
+                console.show(f"Backend design | {rid}", "Recovered provisional HTTP contracts")
+                break
+        except Exception as error:
+            entry["recovery_error"] = str(error)
 
 
 def load_backend_design(arc_dir: Path) -> dict:

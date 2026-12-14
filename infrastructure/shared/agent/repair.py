@@ -1,12 +1,11 @@
 """Bound no-progress retries within one failed validation, never across requirements."""
 import hashlib
-import json
 
 from infrastructure.shared.agent.files import source_paths
 
 
-def repair_inputs(root, layer, design_changes):
-    digest = hashlib.sha256(json.dumps(design_changes, sort_keys=True, ensure_ascii=False).encode())
+def repair_inputs(root, layer):
+    digest = hashlib.sha256()
     paths = set(source_paths(root, layer))
     paths.update(("package.json", "package-lock.json", "npm-shrinkwrap.json", "node_modules/.package-lock.json"))
     for name in sorted(paths):
@@ -16,9 +15,9 @@ def repair_inputs(root, layer, design_changes):
     return digest.hexdigest()
 
 
-def repair_once(agent, feedback, *, root, layer, design_changes, console, max_turns, retry=False):
+def repair_once(agent, feedback, *, root, layer, console, max_turns, retry=False):
     """Compare actual bytes, including edits that were undone in the same round."""
-    before = repair_inputs(root, layer, design_changes)
+    before = repair_inputs(root, layer)
     # Detect returns to an earlier failing implementation even after intervening edits.
     # Keep the repair budget intact and let the agent choose a different correction.
     key = (feedback.get("type"), before)
@@ -33,5 +32,5 @@ def repair_once(agent, feedback, *, root, layer, design_changes, console, max_tu
                     "hypothesis and make a minimal correction. Avoid repeating the previous edit."}
     result = agent.run(feedback, console=console, max_turns=max_turns, resume=True)
     changed = (result.get("dependencies_installed") or result["status"] == "ERROR"
-               or before != repair_inputs(root, layer, design_changes))
+               or before != repair_inputs(root, layer))
     return result, changed

@@ -135,6 +135,23 @@ class TriggerDesigner:
             if arc_dir and index % 10 == 0:
                 save_json(arc_dir / "trigger_framework_intermediate.json", self.trigger_framework)
 
+        if MAX_DESIGN_REPAIRS:
+            # Retry against the finished trigger inventory. A second fallback must
+            # never replace the original accepted subset.
+            for failure in failures.copy():
+                rid = failure["requirement_id"]
+                try:
+                    candidate, errors = self._design_with_retry(
+                        rid, self.ui_primitives["requirements"][rid], max_repairs=0,
+                        previous_issues=failure["diagnostics"])
+                    retained = set(self.trigger_framework["requirements"].get(rid, []))
+                    if candidate is not None and not errors and retained.issubset(
+                            candidate["requirements"].get(rid, [])):
+                        self.trigger_framework = candidate
+                        failures.remove(failure)
+                except Exception as error:
+                    failure["final_repair_error"] = str(error)
+
         validation = validate_trigger_framework(self.trigger_framework, self.ui_primitives, self.backend)
         validation["errors"].extend(failures)
         validation["valid"] = not validation["errors"]
@@ -144,7 +161,7 @@ class TriggerDesigner:
                               f"{validation['stats']['triggers']} validated triggers, {len(validation['errors'])} errors")
         return self.trigger_framework
 
-    def _design_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS):
+    def _design_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS, *, previous_issues=None):
         all_elements = self.ui_primitives["elements"]
         ui_elements = {eid: all_elements[eid] for eid in element_ids if eid in all_elements}
         targets = {element["id"]: element["prop"]["target_route"] for element in ui_elements.values()
@@ -180,6 +197,9 @@ class TriggerDesigner:
                    "required_apis": required_apis, "existing_triggers": existing,
                    "related_consumers": consumers,
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
+        if previous_issues:
+            payload["previous_issues"] = previous_issues
+            payload["retain_trigger_ids"] = self.trigger_framework["requirements"].get(rid, [])
         payload["canonical_fields"] = field_evidence(self.schema, *(api.get("data_obligation") for api in backend_apis.values()))
         feedback = {}
         errors = []

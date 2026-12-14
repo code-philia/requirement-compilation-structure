@@ -12,7 +12,7 @@ from infrastructure.shared.agent.files import source_paths
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.project.authentication import contract
 from infrastructure.shared.tools import create_file_tools_for_agent
-from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS, ROUTE_RULES, check_host_route, fields, route
+from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS, fields
 from infrastructure.utils.files import save_bytes, save_json
 
 
@@ -128,14 +128,11 @@ def api_primitives(primitives):
 class BackendTestGenerationAgent(BaseAgent):
     compact_history = True
 
-    def __init__(self, output, schema, requirement_id, checks, *, model, links=None, recover_design=False):
+    def __init__(self, output, schema, requirement_id, checks, *, model, links=None):
         super().__init__(model=model)
         self.links = links
-        self.recover_design = recover_design
         self.requirement_id = requirement_id
-        self.apis = []
         self.examples = []
-        self.no_api_reason = None
         self.output = output
         self.schema = schema
         self.checks = checks
@@ -150,17 +147,7 @@ class BackendTestGenerationAgent(BaseAgent):
         self.diagnostics = None
 
     def build_system_prompt(self):
-        return PROMPT + (ROUTE_RULES + """
-The requirement's backend design is unavailable. Establish its HTTP contract from the source
-requirement and scenarios while authoring tests. Inspect existing routes with search_backend_primitives
-and source files to reuse existing IDs, paths and contracts. Pass the complete api_contracts array to
-finish_tests with each API's id, signature (METHOD /path), request and response JSON schemas,
-precondition and postcondition. These contracts will constrain the implementation and its frontend.
-A partial rejected design is diagnostic evidence. Preserve accepted external contracts. Tests must
-exercise these real HTTP boundaries and business assertions using createContractTest.
-For a requirement with no HTTP behavior, submit api_contracts=[], files=[] and a
-source-backed no_api_reason. Do not invent an API solely to make a frontend-only requirement testable.
-""" if self.recover_design else "")
+        return PROMPT
 
     def build_user_prompt(self, task):
         tables = [f"backend/src/db/tables/{name}.sql" for name in task["database_entities"]]
@@ -186,59 +173,12 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
         tools.append(AgentTool("finish_tests", "Submit all runnable .test.ts files for this requirement.", {
             "type": "object", "properties": {
                 "files": {"type": "array", "items": {"type": "string"}},
-                **({"api_contracts": {"type": "array", "items": {"type": "object", "properties": {
-                        "id": {"type": "string"}, "signature": {"type": "string"},
-                        "request": {"type": "object"}, "response": {"type": "object"},
-                        "precondition": {"type": "string"}, "postcondition": {"type": "string"}},
-                        "required": ["id", "signature", "request", "response", "precondition", "postcondition"]},
-                     "description": "Complete HTTP contracts established from the requirement when design is unavailable."},
-                    "no_api_reason": {"type": "string", "description": "Source-backed reason for a frontend-only requirement."}}
-                   if self.recover_design else {}),
             },
             "required": ["files"], "additionalProperties": False,
         }, self.finish))
         return tools
 
-    def finish(self, files, api_contracts=None, no_api_reason=None):
-        if self.recover_design:
-            if api_contracts == [] and files == [] and isinstance(no_api_reason, str) and no_api_reason.strip():
-                self.apis = []
-                self.no_api_reason = no_api_reason
-                self.submission = []
-                return {"status": "READY", "files": [], "no_api_reason": no_api_reason}
-            if not isinstance(api_contracts, list) or not api_contracts:
-                raise ValueError("Supply the complete api_contracts array alongside the runnable tests")
-            apis = []
-            seen = set()
-            routes = set()
-            for item in api_contracts:
-                if not isinstance(item, dict):
-                    raise ValueError("Each API contract must be an object")
-                for key in ("id", "signature", "precondition", "postcondition"):
-                    if not isinstance(item.get(key), str) or not item[key].strip():
-                        raise ValueError(f"API contract needs a nonempty {key}")
-                if not re.fullmatch(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /(?!/)[^\s\\#]*", item["signature"]):
-                    raise ValueError("signature must be METHOD /path")
-                check_host_route(item["signature"])
-                if item["signature"] in routes or item["id"] in seen or not all(isinstance(item.get(key), dict) for key in ("request", "response")):
-                    raise ValueError("Contracts need distinct IDs and request/response JSON schema objects")
-                seen.add(item["id"])
-                routes.add(item["signature"])
-                api = {key: item[key] for key in ("id", "signature", "request", "response", "precondition", "postcondition")}
-                api.update(type="api", obligation_status="UNKNOWN")
-                for row in self.links.recall_records() if self.links else []:
-                    existing = row["primitive"]
-                    if row["requirement_id"] == self.requirement_id or existing.get("type") != "api":
-                        continue
-                    if existing["id"] == api["id"] or route(existing) == route(api):
-                        if existing["id"] != api["id"] or route(existing) != route(api) or any(
-                                existing.get(key) != api.get(key) for key in ("request", "response")):
-                            raise ValueError(f"Reuse the accepted contract {row['requirement_id']}/{existing['id']}")
-                        api = dict(existing)
-                apis.append(api)
-            self.apis = apis
-        elif api_contracts is not None:
-            raise ValueError("Accepted API contracts are read-only during test repair")
+    def finish(self, files):
         if (not isinstance(files, list) or not files or any(not isinstance(path, str) for path in files)
                 or len(files) != len(set(files))):
             raise ValueError("Submit a nonempty list of distinct test paths")
@@ -254,7 +194,6 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
 
     def run(self, requirement, primitives, accounts, *, attempts, max_turns, feedback=None, prior=None):
         apis = api_primitives(primitives)
-        self.apis = apis
         seen = set()
         for api in apis:
             signature = api.get("signature", "").split()
@@ -262,7 +201,7 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                     or not re.fullmatch(r"/(?!/)[^\s\\#]*", signature[1]) or api["id"] in seen):
                 raise ValueError(f"Invalid or duplicate HTTP signature for {api.get('id')}")
             seen.add(api["id"])
-        repair = {"latest_host_feedback": feedback or {"type": "api_contract_changed"},
+        repair = {"latest_host_feedback": feedback or {"type": "resubmit_tests"},
                   "instruction": "Preserve every valid failing assertion. For a proven test defect record the old "
                                  "expectation and source evidence for the correction in a test comment. "
                                  "Never relax expectations to match a failing implementation. Resubmit."}
@@ -289,7 +228,6 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                         "authentication": {key: authentication[key] for key in ("enabled", "api", "response")
                                            if key in authentication}})
         self.submission = self.diagnostics = None
-        self.no_api_reason = None
         snapshot = {path: self.files.path(path).read_bytes() for path in source_paths(self.output, self.directory)
                     if self.files.can_write(path)}
         self.files.changed_paths.clear()
@@ -301,7 +239,6 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                 results = self.execute_tools(message, design_completion_tool="finish_tests")
                 submitted += sum(call.function.name == "finish_tests" for call in message.tool_calls or [])
                 if self.submission is not None:
-                    apis = self.apis
                     contracts = {}
                     for api in apis:
                         method, path = api["signature"].split()
@@ -312,7 +249,7 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                     accepted = True
                     return {"status": "READY", "attempts": submitted, "files": self.submission,
                             "cases": [{"id": api["id"], "signature": api["signature"]} for api in apis],
-                            "api_contracts": apis, "no_api_reason": self.no_api_reason}
+                            "api_contracts": apis}
                 if submitted >= attempts:
                     break
                 if not results:

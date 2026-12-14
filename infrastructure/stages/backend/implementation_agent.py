@@ -10,6 +10,7 @@ from infrastructure.shared.agent.context import implementation_sources, inline_s
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
+from infrastructure.shared.agent.files import editable_application_path
 from infrastructure.shared.project.authentication import protected_api_contract
 from infrastructure.shared.tools import (
     create_file_tools_for_agent,
@@ -23,6 +24,7 @@ Implement the assigned backend primitives in the generated application. Follow t
 signatures, request and response contracts, preconditions and postconditions. Keep database
 reads and writes aligned with each primitive's obligations and wire its declared callees.
 
+- Treat published designs as read-only. Report incompatible constraints in the summary.
 - Read related_design and related_implementation before changing existing functions. Reuse existing
   implementations and preserve all related consumers' contracts and pre/postconditions. Apply
   incremental edits and update affected call sites in the same batch.
@@ -65,7 +67,7 @@ class BackendImplementationAgent(BaseAgent):
 
     def __init__(self, requirement_id: str, primitives: list, schema: dict,
                  output_dir: Path, *, max_turns: int | None = None, check_types=None,
-                 source_context=None, repair_files=None, design_links=None, correct_contracts=True,
+                 source_context=None, design_links=None,
                  defer_checks=False, **options):
         """Initialize implementation agent.
 
@@ -83,10 +85,9 @@ class BackendImplementationAgent(BaseAgent):
         self.output_dir = output_dir
         self.max_turns = load_compiler_config().agent_max_turns if max_turns is None else max_turns
         self.check_types = check_types
-        self.repair_files = repair_files
+        self.source_only = False
         self.source_context = source_context or {}
         self.design_links = design_links
-        self.correct_contracts = correct_contracts
         self.defer_checks = defer_checks
 
         self.implementation_complete = False
@@ -155,7 +156,7 @@ class BackendImplementationAgent(BaseAgent):
             files={"package.json", "package-lock.json"},
             requirements=[self.requirement_id],
             stage='backend_implementation',
-            writable=self.repair_files,
+            allow_write=lambda path: path.startswith("backend/src/") and editable_application_path(self.output_dir, path),
             discovery=True
         )
         self.file_tools = file_tools
@@ -211,7 +212,7 @@ class BackendImplementationAgent(BaseAgent):
 
         # Get all tools (file tools + finish tool)
         tools = self.tool_adapter.get_agent_tools()
-        if self.repair_files is None:
+        if not self.source_only:
             tools.append(npm_dependency_tool(self.output_dir, "backend"))
 
         def inspect_db_entity(entity: str):
@@ -232,7 +233,7 @@ class BackendImplementationAgent(BaseAgent):
                 "Run the workspace backend TypeScript check and return diagnostics without submitting the requirement.",
                 {"type": "object", "properties": {}, "additionalProperties": False}, check_backend_types))
         if self.design_links:
-            tools.extend(self.design_links.tools(self.requirement_id, allow_updates=self.correct_contracts))
+            tools.extend(self.design_links.tools(self.requirement_id, allow_updates=False))
         return tools
 
     def collect_code_files(self) -> dict:
