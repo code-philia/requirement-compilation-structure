@@ -85,6 +85,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.dry_run:
         return
     incomplete = compiler.report["status"] == "COMPLETED_WITH_FAILURES"
+    if compiler.report.get("warning_stages") and compiler.report.get("preview_ready"):
+        print(f"Application generated with warnings. Report: {compiler.arc_dir / 'compilation.json'}")
     if incomplete:
         print(f"Compilation has incomplete stages. Report: {compiler.arc_dir / 'compilation.json'}", file=sys.stderr)
     if not compiler.report.get("preview_ready", not incomplete):

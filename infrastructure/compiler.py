@@ -8,7 +8,7 @@ from infrastructure.pipeline.project_initialization import project_initializatio
 from infrastructure.pipeline.database_build import build_database
 from infrastructure.pipeline.backend_design import design_backend
 from infrastructure.config import load_compiler_config
-from infrastructure.shared.project.recovery import ApplicationRecovery
+from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
 from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.pipeline.backend_implementation import implement_backend
 from infrastructure.pipeline.frontend_design import design_frontend
@@ -218,24 +218,30 @@ class Compiler:
         try:
             compiler_config = None
             for name, function, _ in passes:
-                missing = self._missing_prerequisites(name)
-                if missing:
-                    self._blocked(name, missing)
-                    continue
-                if function is project_initialization:
-                    self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause,
-                                       predefined_login=self.predefined_login)
-                elif function in (implement_backend, implement_frontend):
-                    if compiler_config is None:
-                        compiler_config = load_compiler_config()
-                    arguments = (self.input_dir, self.arc_dir) if function is implement_frontend else (self.arc_dir,)
-                    options = {"previous_requirements": resume.requirements} if resume else {}
-                    self._run(name, function, *arguments, pause=self.pause,
-                                       compiler_config=compiler_config, builds=builds, **options)
-                elif function in (design_backend, design_frontend):
-                    self._run(name, function, self.arc_dir, pause=self.pause)
-                else:
-                    self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
+                try:
+                    missing = self._missing_prerequisites(name)
+                    if missing:
+                        self._blocked(name, missing)
+                        continue
+                    if function is project_initialization:
+                        self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause,
+                                           predefined_login=self.predefined_login)
+                    elif function in (implement_backend, implement_frontend):
+                        if compiler_config is None:
+                            compiler_config = load_compiler_config()
+                        arguments = (self.input_dir, self.arc_dir) if function is implement_frontend else (self.arc_dir,)
+                        options = {"previous_requirements": resume.requirements} if resume else {}
+                        self._run(name, function, *arguments, pause=self.pause,
+                                           compiler_config=compiler_config, builds=builds, **options)
+                    elif function in (design_backend, design_frontend):
+                        self._run(name, function, self.arc_dir, pause=self.pause)
+                    else:
+                        self._run(name, function, self.input_dir, self.arc_dir, pause=self.pause)
+                except Exception as error:
+                    self.report["stages"][name] = {
+                        "status": "FAILED", "error": str(error), "traceback": traceback.format_exc(),
+                    }
+                    print(f"[WARNING] {name}: {error}", flush=True)
                 if name in {"project_initialization", "build_database", "implement_backend", "implement_frontend"}:
                     try:
                         install_dependencies(self.output_dir)
@@ -248,11 +254,20 @@ class Compiler:
                             name == "project_initialization" and self.report["stages"][name]["status"] == "FAILED"):
                         self.report["stages"][name]["status"] = "COMPLETED_WITH_FAILURES"
                     if runtime.get("restored"):
-                        self._invalidate_restored_acceptance(runtime)
+                        try:
+                            self._invalidate_restored_acceptance(runtime)
+                        except Exception as error:
+                            self.report["stages"][name]["error"] = str(error)
             self.current_stage = None
             if passes[-1][0] == "implement_frontend":
                 # Only the last pass can attest to the final workspace, including a restored one.
-                runtime = self.report["stages"]["implement_frontend"].get("runtime", {})
+                final = self.report["stages"]["implement_frontend"]
+                runtime = final.get("runtime")
+                if runtime is None or (runtime.get("status") != "PASSED" and not runtime.get("phase")):
+                    # A blocked pass or a failed checkpoint may still leave a working application.
+                    runtime = verify_application(self.output_dir, builds)
+                    self.report["runtime"] = runtime
+                    final["final_probe"] = runtime
                 self.report["preview_ready"] = runtime.get("status") == "PASSED" and all(
                     (self.output_dir / name).is_file() for name in (
                         "package.json", "package-lock.json", "backend/dist/server.js", "frontend/dist/index.html"
@@ -262,15 +277,19 @@ class Compiler:
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED"}]
             warnings = [name for name, result in self.report["stages"].items()
                 if result["status"] == "READY_WITH_WARNINGS"]
+            ready = self.report.get("preview_ready")
+            if ready:
+                warnings.extend(incomplete)
             if warnings:
                 self.report["warning_stages"] = warnings
-            self.report["status"] = "COMPLETED_WITH_FAILURES" if incomplete else "GREEN"
+            success = ready if ready is not None else not incomplete
+            self.report["status"] = "GREEN" if success else "COMPLETED_WITH_FAILURES"
             save_json(self.arc_dir / "compilation.json", self.report)
             show_panel("[DONE] Requirement compilation | " + self.report["status"],
                 f"Application: {self.output_dir}\nReport: {self.arc_dir / 'compilation.json'}"
-                + ("\nIncomplete stages: " + ", ".join(incomplete) if incomplete else "")
+                + ("\nIncomplete stages: " + ", ".join(incomplete) if incomplete and not success else "")
                 + ("\nStages with warnings: " + ", ".join(warnings) if warnings else ""),
-                tone="error" if incomplete else "success")
+                tone="success" if success else "error")
             return self.output_dir
         except BaseException as error:
             self.report["status"] = "INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED"
@@ -285,12 +304,15 @@ class Compiler:
                 if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED", "INTERRUPTED"}]
             # Use debugging module checkpoint
             if self.debug_session:
-                self.debug_session.checkpoint(
-                    f"[compiler] pipeline: Publish final compilation report ({self.report['status']})",
-                    stage="compiler", task="pipeline", action="Publish final compilation report",
-                    status=self.report["status"], stages=self.report["stages"],
-                    incomplete_stages=incomplete, finished_at=self.report.get("finished_at")
-                )
+                try:
+                    self.debug_session.checkpoint(
+                        f"[compiler] pipeline: Publish final compilation report ({self.report['status']})",
+                        stage="compiler", task="pipeline", action="Publish final compilation report",
+                        status=self.report["status"], stages=self.report["stages"],
+                        incomplete_stages=incomplete, finished_at=self.report.get("finished_at")
+                    )
+                except Exception as error:
+                    print(f"[DEBUG SESSION WARNING] Final checkpoint unavailable: {error}", flush=True)
 
             # Close debugging session and generate diagnostic report
             if self.debug_session:
