@@ -32,8 +32,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Restore the previous completed stage checkpoint and run this stage; old substage names alias their merged stage")
     stages.add_argument("--from-stage", type=canonical_stage, choices=list(STAGE_MAP), metavar="STAGE",
         help="Restore the previous completed stage checkpoint, clear build outputs, and run from this stage to the end")
+    stages.add_argument("--resume-frontend", action="store_true",
+        help="Continue unfinished frontend requirements in the existing output without rolling back")
+    parser.add_argument("--dry-run", action="store_true",
+        help="With --resume-frontend, inspect the checkpoint without writing files or calling models")
     parser.add_argument("--pause", action="store_true", help="Wait for Enter after each display stage")
     args = parser.parse_args(argv)
+    if args.dry_run and not args.resume_frontend:
+        parser.error("--dry-run requires --resume-frontend")
     try:
         if not 1 <= args.port <= 65535:
             raise ValueError("--port must be between 1 and 65535")
@@ -56,15 +62,16 @@ def main(argv: list[str] | None = None) -> None:
     compiler = Compiler(args.requirement_path, args.output_dir,
         model_log=args.model_log, port=args.port, pause=args.pause, predefined_login=args.predefined_login)
     try:
-        compiler.compile(stage=args.stage, from_stage=args.from_stage)
+        compiler.compile(stage=args.stage, from_stage=args.from_stage,
+                         resume_frontend=args.resume_frontend, dry_run=args.dry_run)
     except KeyboardInterrupt:
         print(f"Compilation interrupted at {compiler.current_stage or 'startup'}.", file=sys.stderr)
         raise SystemExit(130)
     except Exception as error:
         print(f"Compilation failed at {compiler.current_stage or 'startup'}: {error}", file=sys.stderr)
         raise SystemExit(1)
-    if compiler.report["status"] == "COMPLETED_WITH_FAILURES":
-        print(f"Compilation stopped after a failed pass. Report: {compiler.arc_dir / 'compilation.json'}", file=sys.stderr)
+    if not args.dry_run and compiler.report["status"] == "COMPLETED_WITH_FAILURES":
+        print(f"Compilation has incomplete stages. Report: {compiler.arc_dir / 'compilation.json'}", file=sys.stderr)
         raise SystemExit(1)
 
 

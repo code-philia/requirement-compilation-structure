@@ -17,6 +17,7 @@ from infrastructure.shared.agent.files import editable_application_path
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
+from infrastructure.shared.models.text import ModelRequestError
 from infrastructure.stages.requirements.images import attach_images, read_compressed
 from infrastructure.utils.files import read_source
 from .error_analyzer import TypeScriptErrorAnalyzer
@@ -610,6 +611,9 @@ class FrontendImplementationAgent(BaseAgent):
             }
 
         except Exception as error:
+            if isinstance(error, ModelRequestError) and error.status_code == 402:
+                # The stage can checkpoint once and stop dispatching more requirements.
+                raise
             import traceback
             return {
                 "status": "ERROR",

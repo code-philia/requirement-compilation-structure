@@ -9,6 +9,8 @@ import subprocess
 import traceback
 from pathlib import Path
 
+from infrastructure.pipeline.frontend_resume import REUSABLE
+from infrastructure.shared.models.text import ModelRequestError
 from infrastructure.shared.project.build_cache import WorkspaceBuildCache
 from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
 from infrastructure.stages.obligations import field_evidence
@@ -106,7 +108,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         max_test_iterations: Optional E2E repair limit for direct calls
         max_build_iterations: Optional build repair limit for direct calls
         max_obligation_iterations: Optional obligation repair limit for direct calls
-        previous_requirements: Outcomes from this run's first pass, for one recovery sweep
+        previous_requirements: Saved outcomes to continue in the current workspace
         compiler_config: Shared implementation budgets for this compiler run
 
     Returns:
@@ -213,10 +215,12 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         console.show('Frontend Implementation | Backend not found',
                     'Backend implementation artifact missing - continuing anyway')
 
+    # Publish a complete snapshot even if the first retry precedes many accepted leaves.
+    previous_requirements = previous_requirements or {}
+    entries = {rid: dict(previous_requirements[rid]) for rid in tree.leaves if rid in previous_requirements}
     report = {
         "status": "RUNNING",
-        "requirements": {},
-        "summary": {"total": len(tree.leaves), "completed": 0, "failed": 0, "skipped": 0},
+        "requirements": entries,
     }
     schema = read_artifact(arc_dir, "db_schema.json") if (arc_dir / "db_schema.json").is_file() else {}
     verifier = ReviewGate(output_dir, "frontend", settings)
@@ -243,8 +247,20 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         console.show(f"Frontend review | {rid}", f"{verdict['mode']} / {verdict['status']}")
         return verdict
 
-    previous_requirements = previous_requirements or {}
-    reused = []
+    def checkpoint():
+        completed = sum(item["status"] == "COMPLETE" for item in entries.values())
+        skipped = sum(item["status"] == "SKIPPED" for item in entries.values())
+        report["summary"] = {"total": len(tree.leaves), "completed": completed, "skipped": skipped,
+                             "failed": len(entries) - completed - skipped}
+        if len(entries) < len(tree.leaves):
+            report["summary"]["pending"] = len(tree.leaves) - len(entries)
+        report["verifier"] = review_summary(report, settings)
+        save_json(arc_dir / "frontend_implementation.json", report)
+
+    reused = {rid for rid, item in entries.items() if item["status"] == "COMPLETE"}
+    if settings.verifier_mode != "off":
+        for rid in reused:
+            verifier.subjects[rid] = set(frontend_review_task(rid)["check_ids"]) - {rid}
     budgets = settings.repair_budgets()
     if max_test_iterations is not None:
         budgets.update(build=max_test_iterations, test=max_test_iterations)
@@ -254,6 +270,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         budgets["obligation"] = max_obligation_iterations
     report["repair_budgets"] = budgets
     report["agent_max_turns"] = max_turns
+    checkpoint()
 
     console.show('Frontend Implementation | Preparing tests', 'Setting up E2E test environment')
     test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir, tree)
@@ -262,7 +279,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     except Exception as error:
         report["test_preparation"] = {"status": "FAILED", "error": str(error)}
         test_manager.preparation_error = str(error)
-        save_json(arc_dir / 'frontend_implementation.json', report)
+        checkpoint()
     console.show('Frontend Implementation | Tests',
                  f"{report['test_preparation'].get('test_count', 0)} bound E2E spec files")
 
@@ -294,14 +311,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     for idx, rid in enumerate(order, 1):
         visits[rid] = visits.get(rid, 0) + 1
         previous = previous_requirements.get(rid, {}) if rid not in invalidated else {}
-        if previous.get("status") in {"COMPLETE", "SKIPPED"}:
-            report["requirements"][rid] = dict(previous)
-            if previous["status"] == "COMPLETE":
-                reused.append(rid)
-                report["summary"]["completed"] += 1
-            else:
-                report["summary"]["skipped"] += 1
+        if previous.get("status") in REUSABLE:
             continue
+        reused.discard(rid)
         requirement = {**tree.requirements[rid], "ancestor_context": tree.ancestor_context(rid)}
         requirement_name = requirement.get("name", rid)
 
@@ -317,7 +329,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         # Get UI elements for this requirement
         element_ids = ui_primitives.get("requirements", {}).get(rid, [])
         warnings = design_warnings.get(rid, [])
-        if not element_ids or any(warning.get("type") == "ui_proposal_rejected" for warning in warnings):
+        if (not element_ids or rid not in trigger_primitives.get("requirements", {})
+                or any(warning.get("type") == "ui_proposal_rejected" for warning in warnings)):
             entry["design_fallback"] = True
             warnings = [*warnings, {"type": "requirement_driven_implementation",
                 "instruction": "Design is incomplete. Implement this requirement from its source, screenshots, "
@@ -369,6 +382,9 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         edits = app_shell.get("edits", {}).get(rid, []) if app_shell else []
         requires_layout = rid in layout_consumers or bool(edits)
         shell_before = shell_sources() if app_shell else {}
+        retained = {path for path in previous.get("changed_files", []) if (output_dir / path).is_file()}
+        changed_paths = set()
+        agent = None
         try:
             images = requirement_image_records(tree, rid)
             layout_context = None
@@ -423,6 +439,12 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
 
             repair_feedback = {key: previous[key] for key in ("status", "error", "build", "test_result")
                                if key in previous}
+            if previous.get("status") == "ERROR" and previous.get("error", "").startswith("Text model request failed"):
+                repair_feedback = {}
+            if previous:
+                repair_feedback["continue"] = "Inspect existing code, keep working edits and finish this requirement."
+                if retained:
+                    repair_feedback["retained_files"] = sorted(retained)
             result = agent.run(repair_feedback, console=console, max_turns=max_turns)
             
             entry["status"] = result["status"]
@@ -434,7 +456,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     console.show(f'Frontend Implementation | {rid} - Validating retained edits',
                                  result["error"])
                 repairs = entry["repair_iterations"] = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
-                changed_paths = set(result.get("changed_paths", []))
+                changed_paths.update(result.get("changed_paths", []))
                 session_exhausted = False
                 test_result = chain = None
                 while True:
@@ -458,7 +480,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                                             console=console, max_turns=max_turns, resume=True)
                             changed_paths.update(fix.get("changed_paths", []))
                             continue
-                        entry["changed_files"] = sorted(changed_paths)
+                        entry["changed_files"] = sorted(retained | changed_paths)
                         # The first, last and post-handoff runs always collect all failures.
                         probing = (0 < repairs["test"] < budgets["test"] and not session_exhausted
                                    and "backend_repair" not in entry)
@@ -469,7 +491,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                             entry["backend_repair"]["e2e_status"] = outcome
                         if outcome in {"PASSED", "NO_TESTS"}:
                             entry["obligation"] = obligation = verify_frontend_obligations(
-                                rid, entry, changed_paths, can_repair=repairs["obligation"] < budgets["obligation"])
+                                rid, entry, entry["changed_files"], can_repair=repairs["obligation"] < budgets["obligation"])
                             if not obligation["repair"]:
                                 break
                             layer, status = "obligation", "OBLIGATION_FAILED"
@@ -479,7 +501,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                             entry["status"] = status
                             if report["test_preparation"]["status"] == "FAILED":
                                 break
-                            chain = inspect_chain(output_dir, contracts, test_result, changed_paths)
+                            chain = inspect_chain(output_dir, contracts, test_result, retained | changed_paths)
                             entry["integration_diagnostics"] = report_chain(chain)
                             feedback = {
                                 "type": "test_failure",
@@ -561,7 +583,6 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         entry["error"] = "Retained edits built successfully; no bound E2E confirms the unfinished submission."
                     else:
                         entry["status"] = _e2e_status(test_result)
-                report["summary"]["completed" if entry["status"] == "COMPLETE" else "failed"] += 1
                 console.show(f'Frontend Implementation | {rid} - {entry["status"]}',
                              f'E2E: {test_result["status"] if test_result else "NOT_RUN"}')
             elif result["status"] == "NOT_IMPLEMENTED":
@@ -570,16 +591,13 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 paths = test_manager.test_paths(rid)
                 if paths:
                     entry["test_result"] = {"status": "NOT_RUN", "test_paths": paths}
-                report["summary"]["failed" if paths else "skipped"] += 1
             elif result["status"] == "EXHAUSTED":
                 entry["error"] = result.get("error", "Max turns reached")
-                report["summary"]["failed"] += 1
                 console.show(f'Frontend Implementation | {rid} - EXHAUSTED',
                             f'Reached max turns ({max_turns})')
             else:
                 entry["error"] = result.get("error", "Unknown error")
                 entry["traceback"] = result.get("traceback")
-                report["summary"]["failed"] += 1
                 console.show(f'Frontend Implementation | {rid} - ERROR',
                             str(result.get("error", "Unknown"))[:100])
         
@@ -587,7 +605,10 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             entry["status"] = "ERROR"
             entry["error"] = str(error)
             entry["traceback"] = traceback.format_exc()
-            report["summary"]["failed"] += 1
+            if isinstance(error, ModelRequestError) and error.status_code == 402:
+                report["interruption"] = {"requirement": rid, "http_status": 402, "error": str(error)}
+                if agent is not None and agent.file_tools is not None:
+                    changed_paths.update(agent.file_tools.changed_paths)
             console.show(f'Frontend Implementation | {rid} - ERROR',
                         str(error)[:100])
         
@@ -600,16 +621,26 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             entry["runtime"] = {"status": "FAILED", "diagnostics": str(error)}
             entry["status"] = "RUNTIME_FAILED"
 
-        report["requirements"][rid] = entry
+        if retained or changed_paths:
+            entry["changed_files"] = sorted(retained | changed_paths)
+        entries[rid] = entry
         if app_shell and shell_sources() != shell_before:
             recheck_after_layout.update(owner for owner in layout_consumers - {rid}
                                         if report["requirements"].get(owner, {}).get("status") == "COMPLETE")
+        # Keep interrupted regression work in the same checkpoint as the source edits.
+        for owner in reused | recheck_after_layout | recheck_after_repair:
+            if (owner in recheck_after_layout or owner in recheck_after_repair
+                    or changed_paths.intersection(entries[owner].get("changed_files", []))):
+                entries[owner]["review_pending"] = True
         
         changes = links.changes[change_cursor:]
         change_cursor += len(changes)
         affected = {owner for change in changes for owner in change["affected_requirements"]}
         invalidated.update(affected - {rid})
         for owner in sorted(affected - {rid}):
+            if owner in entries and entries[owner]["status"] in REUSABLE:
+                entries[owner]["status"] = "DESIGN_UPDATE_PENDING"
+                entries[owner]["error"] = f"Shared design changed during {rid}"
             if not visits.get(owner) or owner in order[idx:]:
                 continue
             if visits[owner] < 2:
@@ -618,9 +649,13 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 report["requirements"][owner]["status"] = "DESIGN_UPDATE_PENDING"
                 report["requirements"][owner]["error"] = "Design changed after the bounded consumer repair pass"
         entry["implementation_passes"] = visits[rid]
-        report["verifier"] = review_summary(report, settings)
-        # Save checkpoint
-        save_json(arc_dir / 'frontend_implementation.json', report)
+        if "interruption" in report:
+            report["status"] = "COMPLETED_WITH_FAILURES"
+            checkpoint()
+            console.show("Frontend Implementation | Paused",
+                         "Model HTTP 402. Restore provider balance and use --resume-frontend.")
+            return report
+        checkpoint()
     
     recheck = [rid for rid in report["requirements"]
                if (rid in reused or rid in recheck_after_repair or rid in recheck_after_layout) and report["requirements"][rid]["status"] in
@@ -629,12 +664,11 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         build = check_build(bool(set(recheck) & layout_consumers))
         for rid in recheck:
             entry = report["requirements"][rid]
-            was_complete = entry["status"] == "COMPLETE"
             entry["build"] = build
-            entry.pop("obligation", None)
             if build["status"] == "FAILED":
                 entry["status"] = "BUILD_FAILED"
                 entry.pop("test_result", None)
+                entry.pop("obligation", None)
             else:
                 try:
                     result = test_manager.run_requirement_tests(rid)
@@ -642,16 +676,16 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     result = {"status": "EXECUTION_FAILED", "details": [str(error)]}
                 entry["test_result"] = result
                 entry["status"] = _e2e_status(result)
-                if entry["status"] == "COMPLETE":
+                if entry["status"] != "COMPLETE":
+                    entry.pop("obligation", None)
+                elif entry.pop("review_pending", False):
                     entry["obligation"] = verify_frontend_obligations(
                         rid, entry, entry.get("changed_files", []), can_repair=False)
             if rid in recheck_after_repair:
                 entry["rechecked_after_backend_repair"] = True
             if rid in recheck_after_layout:
                 entry["rechecked_after_layout_change"] = True
-            is_complete = entry["status"] == "COMPLETE"
-            report["summary"]["completed"] += int(is_complete) - int(was_complete)
-            report["summary"]["failed"] += int(was_complete) - int(is_complete)
+        checkpoint()
 
     workspace_build_failed = False
     if design_has_warnings:
@@ -661,15 +695,11 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         console.show("Frontend Implementation | Workspace build",
                      build.get("stderr") or build.get("error") or "Frontend and backend built successfully")
 
-    report["summary"]["completed"] = sum(item.get("status") == "COMPLETE" for item in report["requirements"].values())
-    report["summary"]["skipped"] = sum(item.get("status") == "SKIPPED" for item in report["requirements"].values())
-    report["summary"]["failed"] = report["summary"]["total"] - report["summary"]["completed"] - report["summary"]["skipped"]
-    report["verifier"] = review_summary(report, settings)
-    if report["summary"]["failed"] or workspace_build_failed:
+    if report["summary"]["failed"] or report["summary"].get("pending") or workspace_build_failed:
         report["status"] = "COMPLETED_WITH_FAILURES"
     else:
         report["status"] = "COMPLETE"
-    save_json(arc_dir / 'frontend_implementation.json', report)
+    checkpoint()
     
     console.show('Frontend Implementation | Complete',
                 f"Implemented {report['summary']['completed']}/{report['summary']['total']} requirements")

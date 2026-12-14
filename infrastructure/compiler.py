@@ -13,6 +13,7 @@ from infrastructure.shared.project.dependencies import install_dependencies
 from infrastructure.pipeline.backend_implementation import implement_backend
 from infrastructure.pipeline.frontend_design import design_frontend
 from infrastructure.pipeline.frontend_implementation import implement_frontend
+from infrastructure.pipeline.frontend_resume import plan_frontend_resume
 from infrastructure.pipeline.stages import canonical_stage
 from infrastructure.utils.presentation.console import show_panel
 from infrastructure.utils.presentation.logging import console_log
@@ -176,11 +177,17 @@ class Compiler:
         save_json(self.arc_dir / 'compilation.json', self.report)
         show_panel('[BLOCKED] ' + stage, '\n'.join(missing) + '\nContinuing independent planning/tasks.', tone='waiting')
 
-    def compile(self, stage: str | None = None, *, from_stage: str | None = None) -> Path:
-        """Run selected passes after restoring their previous successful checkpoint."""
+    def compile(self, stage: str | None = None, *, from_stage: str | None = None,
+                resume_frontend: bool = False, dry_run: bool = False) -> Path:
+        """Run selected passes or continue frontend implementation in place."""
         passes = PIPELINE
-        if stage is not None and from_stage is not None:
-            raise ValueError("stage and from_stage are mutually exclusive")
+        if sum((stage is not None, from_stage is not None, resume_frontend)) > 1:
+            raise ValueError("stage, from_stage and resume_frontend are mutually exclusive")
+        if dry_run and not resume_frontend:
+            raise ValueError("dry_run requires resume_frontend")
+        resume = None
+        if resume_frontend:
+            stage = "implement_frontend"
         stage = canonical_stage(stage)
         from_stage = canonical_stage(from_stage)
         selected = stage if stage is not None else from_stage
@@ -194,10 +201,14 @@ class Compiler:
                 if self.predefined_login is not None:
                     from infrastructure.shared.project.authentication import ensure_login_mode
                     ensure_login_mode(self.output_dir, self.predefined_login)
-                # TODO: Implement rollback using debugging module
-                # For now, skip rollback functionality
-                print(f"[WARNING] Stage rollback not yet implemented in debugging module", flush=True)
-                restored = None
+                if resume_frontend:
+                    resume = plan_frontend_resume(self.input_dir, self.arc_dir)
+                    print(resume.describe(), flush=True)
+                    if dry_run or resume.finished:
+                        self.report = resume.compilation
+                        return self.output_dir
+                else:
+                    print("[WARNING] Stage rollback not yet implemented in debugging module", flush=True)
             passes = (STAGE_MAP[selected],) if stage is not None else PIPELINE[index:]
         self.report = {"status": "RUNNING", "stages": {}}
         show_panel("Requirement compiler | Pipeline",
@@ -206,6 +217,10 @@ class Compiler:
         builds = WorkspaceBuildCache(self.output_dir)
         self.report["build_cache"] = builds.stats
         self.report["selection"] = {"stage": stage, "from_stage": from_stage, "restored": restored}
+        if resume:
+            self.report["stages"].update(resume.compilation["stages"])
+            self.report["selection"].update(resume_frontend=True, pending=resume.pending,
+                                            previous_run_id=resume.compilation.get("run_id"))
         self.report.update(run_id=run_id, started_at=timestamp())
 
         # Initialize debugging session
@@ -234,8 +249,9 @@ class Compiler:
                     if compiler_config is None:
                         compiler_config = load_compiler_config()
                     arguments = (self.input_dir, self.arc_dir) if function is implement_frontend else (self.arc_dir,)
+                    options = {"previous_requirements": resume.requirements} if resume else {}
                     result = self._run(name, function, *arguments, pause=self.pause,
-                                       compiler_config=compiler_config, builds=builds)
+                                       compiler_config=compiler_config, builds=builds, **options)
                 elif function in (design_backend, design_frontend):
                     result = self._run(name, function, self.arc_dir, pause=self.pause)
                 else:
