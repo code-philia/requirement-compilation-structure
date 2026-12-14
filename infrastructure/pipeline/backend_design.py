@@ -11,9 +11,12 @@ Result: API and DB Access primitives with complete data-flow and control-flow ob
 """
 
 import re
+from copy import deepcopy
 from pathlib import Path
 
 from infrastructure.config import load_compiler_config
+from infrastructure.shared.agent.final_design import repair_design
+from infrastructure.stages.backend.final_design import design_issues, preserve_contracts, reuse_callees, verify_owner
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks, ROUTE_RULES, check_host_route, route
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
@@ -204,17 +207,13 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
 
     _recover_missing_contracts(report, tree, links, schema, console)
 
-    # Recompute checks after incremental edits to earlier declarations and contracts.
-    from infrastructure.stages.backend.primitive_obligation_verifier import verify_primitive_obligations
-    for rid, entry in report['requirements'].items():
-        if entry.get('status') == 'COMPLETE':
-            entry['obligation_verification'] = verify_primitive_obligations(
-                tree.database_designs[rid].get("direct_obligation", tree.db_obligations["requirements"][rid]),
-                entry["primitives"])
-            if not entry['obligation_verification']['passed']:
-                report.setdefault('propagation_warnings', []).append({"requirement": rid,
-                    "error": "Incremental design has unresolved obligation differences",
-                    "verification": entry['obligation_verification']})
+    report = _finalize_contracts(report, tree, schema, links, compressed_images, console)
+    for rid, entry in report["requirements"].items():
+        if entry["status"] == "COMPLETE":
+            entry["obligation_verification"] = verify_owner(tree, rid, entry)
+    for rid, issues in design_issues(report, tree).items():
+        report.setdefault("propagation_warnings", []).append({
+            "requirement": rid, "error": "Unresolved final design checks", "issues": issues})
     report['summary']['primitives_completed'] = sum(entry.get('status') == 'COMPLETE'
                                                     for entry in report['requirements'].values())
     report['summary']['failed'] = len(tree.leaves) - report['summary']['primitives_completed']
@@ -229,6 +228,63 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
     )
 
     return report
+
+
+def _finalize_contracts(report, tree, schema, links, images, console):
+    if not load_compiler_config().design_repair_iterations:
+        return report
+
+    def inspect(state):
+        return design_issues(state, tree)
+
+    def replace(state, rid, entry):
+        return {**state, "requirements": {**state["requirements"], rid: entry}}
+
+    def propose(state, rid, issues, feedback):
+        entry = state["requirements"][rid]
+        repaired = reuse_callees(state, tree, rid, issues)
+        if repaired:
+            return replace(state, rid, repaired)
+        # A route or wire conflict alone cannot be resolved without changing a published identity.
+        if not any(i["type"] in {"provisional_contracts", "missing_api_effects", "callee_effects"} for i in issues):
+            raise ValueError("Conflicting API identity or contract requires review by its owners")
+        # Native tools may publish changes to every copy. Keep those writes private
+        # until the proposed owner has passed both native and global checks.
+        draft = deepcopy(state)
+        local = draft["requirements"][rid]
+        context = requirement_context(tree, rid)
+        context["final_repair"] = {
+            "issues": issues, "correction": feedback,
+            "instruction": "Keep accepted IDs, signatures, effects and wire contracts. Repair the local "
+                           "call graph. Reuse matching DB access primitives and their contracts where possible."}
+        local_links = PrimitiveLinks(draft, tree, schema, source_lookup=links.source_lookup)
+        refs = get_requirement_images(tree, rid, images)
+        context["final_repair"]["existing"] = entry["primitives"]
+        declared = declare_primitives(rid, context, schema, refs, console, links=local_links)
+        if declared["status"] != "PRIMITIVES_DECLARED":
+            raise ValueError(declared.get("error", "Declaration failed"))
+        # Retain validated wire fields so the completion agent can reuse them.
+        existing = {item["id"]: item for item in entry["primitives"]}
+        declared["primitives"] = [
+            {**existing.get(item["id"], {}), **item} for item in declared["primitives"]
+        ]
+        local.update(declared)
+        context["final_repair"].pop("existing")
+        completed = complete_primitives(rid, context, schema, refs, local["primitives"], console, links=local_links)
+        if completed["status"] != "COMPLETE":
+            raise ValueError(completed.get("error", "Completion failed"))
+        preserve_contracts(entry["primitives"], completed["primitives"])
+        if any(other != rid and item != state["requirements"][other]
+               for other, item in draft["requirements"].items()):
+            raise ValueError("Repair must preserve all other requirement designs")
+        repaired = {**local, **completed, "design_verified": True}
+        for key in ("error", "diagnostics", "no_api_reason"):
+            repaired.pop(key, None)
+        return replace(state, rid, repaired)
+
+    # Allow one deterministic improvement followed by one bounded native repair.
+    return repair_design(report, tree.leaves, inspect, propose, limit=2, retry_rejected=False,
+                         console=console, label="Backend contracts")
 
 
 def declare_primitives(
@@ -474,7 +530,8 @@ def _fallback_contracts(proposal, links, rid):
             if existing["id"] == api["id"] or route(existing) == route(api):
                 if existing["id"] != api["id"] or existing["signature"] != api["signature"] or any(
                         existing.get(key) != api.get(key) for key in ("request", "response")):
-                    raise ValueError(f"Reuse the accepted contract {row['requirement_id']}/{existing['id']}")
+                    raise ValueError(f"Reuse the accepted contract {row['requirement_id']}/{existing['id']}: "
+                                     f"{existing['signature']}")
                 api = dict(existing)
         apis.append(api)
     return apis
@@ -493,8 +550,6 @@ def _recover_missing_contracts(report, tree, links, schema, console):
             entities = {field.split(".", 1)[0] for mode in ("read", "write") for field in symbols.get(mode, [])}
             payload = {"requirement": context, "diagnostic": entry.get("error"),
                        "partial_primitives": entry.get("primitives", []),
-                       "published_routes": sorted({(p["id"], p["signature"]) for row in links.recall_records()
-                                                   if (p := row["primitive"]).get("type") == "api"}),
                        "existing": links.context(rid, include_instruction=False),
                        "tables": {k: v for k, v in schema["entities"].items() if k in entities}}
             model = TextModel(json_mode=True)

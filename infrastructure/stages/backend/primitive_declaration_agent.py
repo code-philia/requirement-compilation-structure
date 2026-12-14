@@ -166,6 +166,8 @@ class PrimitiveDeclarationAgent(BaseAgent):
             ]
         }
 
+        if self.requirement.get("final_repair"):
+            prompt["final_repair"] = self.requirement["final_repair"]
         if self.images:
             prompt["visual_references"] = [{"reference": item["reference"], "name": item.get("name", "")}
                                            for item in self.images]

@@ -4,7 +4,7 @@ Constructs the global UI framework by incrementally analyzing requirements
 and building up pages and UI elements with proper hierarchy.
 """
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from difflib import get_close_matches
 import json
 
@@ -20,6 +20,7 @@ from infrastructure.stages.frontend.ui_primitives import (
     validate_page,
     build_element_tree
 )
+from infrastructure.shared.agent.final_design import repair_design
 from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS, proposal_feedback
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -151,7 +152,7 @@ class UIFrameworkBuilder:
                                 f"Analyzing: {requirement['name']}")
 
             # Retrieve relevant UI context
-            context = self._retrieve_context(requirement, rid)
+            context = self._retrieve_context(rid)
 
             try:
                 self._analyze_requirement(context, rid)
@@ -163,7 +164,10 @@ class UIFrameworkBuilder:
             if arc_dir and idx % 10 == 0:
                 save_json(arc_dir / "ui_framework_intermediate.json", self.framework)
 
-        # Final validation
+        self.framework = repair_design(
+            self.framework, self.tree.leaves, self._issues, self._repair,
+            limit=MAX_DESIGN_REPAIRS, console=self.console, label="UI framework")
+
         validation = validate_ui_framework(self.framework, self.tree.requirements)
 
         if self.console:
@@ -177,7 +181,49 @@ class UIFrameworkBuilder:
         self.framework["validation"] = validation
         return self.framework
 
-    def _retrieve_context(self, requirement, rid):
+    def _issues(self, framework):
+        issues = {rid: [failure] for rid, failure in framework["proposal_failures"].items()}
+        for rid in self.tree.leaves:
+            if not framework["requirements"].get(rid) and rid not in issues:
+                issues[rid] = [{"type": "missing_ui_assignment"}]
+        validation = validate_ui_framework(framework, self.tree.requirements)
+        for issue in validation["errors"] + validation["warnings"]:
+            element = framework["elements"].get(issue.get("element_id"), {})
+            page = framework["pages"].get(issue.get("page_id"), {})
+            owner = issue.get("requirement_id") or element.get("created_by") or next(iter(page.get("requirements", [])), None)
+            issues.setdefault(owner, []).append(issue)
+        return issues
+
+    def _repair(self, framework, rid, issues, feedback):
+        builder = copy(self)
+        builder.framework = framework
+        context = builder._retrieve_context(rid)
+        context.update(previous_issues=issues, correction=feedback,
+                       retain_elements=framework["requirements"].get(rid, []),
+                       instruction="Reuse assigned elements. Preserve existing behavior. Resolve navigation "
+                                   "only with source-backed routes. Do not invent pages to silence warnings.")
+        response = self.model.generate_json(FRAMEWORK_ANALYSIS_PROMPT, builder._payload(context, rid))
+        proposal = builder._parse_proposal(response)
+        update = builder._candidate(proposal, rid)
+        if not update["requirements"][rid]:
+            raise ValueError("Associate the requirement with its existing or new UI elements")
+        if not set(context["retain_elements"]).issubset(update["requirements"][rid]):
+            raise ValueError("Retain all previously assigned UI elements")
+        for item in proposal.get("update_elements", []):
+            eid = item["id"]
+            old = framework["elements"][eid]
+            new = update["elements"][eid]
+            if set(old.get("mode", [])) - set(new.get("mode", [])):
+                raise ValueError(f"Preserve accepted interaction modes for {eid}")
+            if any(eid in ids for owner, ids in framework["requirements"].items() if owner != rid):
+                if old["component"] != new["component"] or any(
+                        new["prop"].get(k) != v for k, v in old["prop"].items()):
+                    raise ValueError(f"Reuse shared element {eid} without replacing its existing properties")
+        failures = dict(framework["proposal_failures"])
+        failures.pop(rid, None)
+        return {**framework, **update, "proposal_failures": failures}
+
+    def _retrieve_context(self, rid):
         """Retrieve relevant UI context for this requirement."""
 
         source = self.tree.design_source(rid)
@@ -240,9 +286,7 @@ class UIFrameworkBuilder:
                 **{key: element["prop"][key] for key in ("label", "placement", "target_route")
                    if key in element["prop"]}}
 
-    def _analyze_requirement(self, context, rid):
-        """Use LLM to analyze requirement and generate UI proposal."""
-
+    def _payload(self, context, rid):
         api_contracts = {aid: {"signature": api.get("signature"), "response": api.get("response"),
                                **({"request": api["request"]} if api.get("request") else {})}
                          for aid in self.backend.get("requirements", {}).get(rid, [])
@@ -258,17 +302,23 @@ class UIFrameworkBuilder:
                 **context["shared_layout"],
                 "layout_only_images": [image["reference"] for image in shared_images],
             }}
-        payload = {**self.tree.design_source(rid),
+        return {**self.tree.design_source(rid),
                    "api_contracts": api_contracts, **context,
                    "_images": [*attachments, *shared_images]}
 
+    def _parse_proposal(self, response):
+        proposal = json.loads(response) if isinstance(response, str) else response
+        self._validate_proposal(proposal)
+        return proposal
+
+    def _analyze_requirement(self, context, rid):
+        payload = self._payload(context, rid)
         feedback = {}
         for attempt in range(MAX_DESIGN_REPAIRS + 1):
             response = None
             try:
                 response = self.model.generate_json(FRAMEWORK_ANALYSIS_PROMPT, {**payload, **feedback})
-                proposal = json.loads(response) if isinstance(response, str) else response
-                self._validate_proposal(proposal)
+                proposal = self._parse_proposal(response)
                 candidate = self._candidate(proposal, rid)
                 errors = validate_ui_framework(candidate, self.tree.requirements)["errors"]
                 if not errors:

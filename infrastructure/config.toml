@@ -28,7 +28,8 @@ agent_max_turns = 40
 # backend declarations/contracts, UI structure, bindings, and triggers.
 # A rejected tool batch or invalid proposal consumes one repair. Zero disables
 # repairs. Native design agents also respect agent_max_turns, including repair turns.
-# When enabled, failed UI bindings and triggers get one final design-only pass.
+# When enabled, final frontend design checks retry affected requirements up to this limit.
+# The backend can revisit an affected requirement once using its bounded native agents.
 # Missing HTTP contracts may use up to this many fallback proposals at design time.
 # Backend test authoring accepts at most 1 + this many submissions per invocation.
 design_repair_iterations = 5

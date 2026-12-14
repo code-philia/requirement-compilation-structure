@@ -200,6 +200,8 @@ class PrimitiveCompletionAgent(BaseAgent):
             prompt["authorization_matrix"] = matrix
             prompt["instructions"].append(AUTHORIZATION_INSTRUCTION)
 
+        if self.requirement.get("final_repair"):
+            prompt["final_repair"] = self.requirement["final_repair"]
         if self.images:
             prompt["visual_references"] = [{"reference": item["reference"], "name": item.get("name", "")}
                                            for item in self.images]

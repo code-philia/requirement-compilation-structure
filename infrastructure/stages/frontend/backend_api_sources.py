@@ -26,6 +26,18 @@ def _route_key(method, route):
     return method.lower(), PARAMETER.sub("{}", route.rstrip("/") or "/")
 
 
+def repair_sources(implementations):
+    """Share identical source excerpts across APIs without losing locations or lookup status."""
+    sources, apis = {}, {}
+    for aid, evidence in implementations.items():
+        excerpts = []
+        for item in evidence.get("excerpts", []):
+            ref = sources.setdefault(item["source"], f"S{len(sources) + 1}")
+            excerpts.append({**{k: v for k, v in item.items() if k != "source"}, "source_ref": ref})
+        apis[aid] = {**evidence, "excerpts": excerpts}
+    return {"apis": apis, "sources": {ref: source for source, ref in sources.items()}}
+
+
 class BackendApiSources:
     """Index direct route registrations and statically imported helpers."""
 

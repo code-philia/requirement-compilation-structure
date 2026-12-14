@@ -96,6 +96,21 @@ def frontend_consumers(tree, ui, triggers, rid, extra_trigger_ids=(), *, element
                            "Update affected call sites together using the supplied contracts."}
 
 
+def repair_consumers(consumers, existing=()):
+    """Keep direct constraints once. The host rechecks every owner after a local edit."""
+    requirements = {
+        rid: {key: item[key] for key in ("requirement_name", "shared_elements", "trigger_ids")}
+        for rid, item in consumers["requirements"].items()
+    }
+    return {
+        "requirements": requirements,
+        "consumer_count": consumers["candidate_count"],
+        "triggers": {tid: trigger for tid, trigger in consumers["triggers"].items() if tid not in existing},
+        "instruction": "Preserve accepted bindings, guards and action order for all consumers. "
+                       "Shared trigger IDs also reference existing_triggers.",
+    }
+
+
 class FrontendLinks:
     """Expose published primitives without any design mutation tools."""
 

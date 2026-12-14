@@ -1,9 +1,11 @@
 """Generate trigger primitives and retry invalid designs."""
 
 import json
+from copy import copy
 
 from infrastructure.stages.obligations import UI_RULES, field_evidence
-from infrastructure.stages.frontend.primitive_links import frontend_consumers
+from infrastructure.stages.frontend.backend_api_sources import repair_sources
+from infrastructure.stages.frontend.primitive_links import frontend_consumers, repair_consumers
 from infrastructure.stages.frontend.ui_primitives import page_candidates
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
@@ -13,6 +15,7 @@ from infrastructure.stages.frontend.trigger_primitives import (
     validate_trigger_framework,
     extract_control_flow_obligations,
 )
+from infrastructure.shared.agent.final_design import repair_design
 from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS, proposal_feedback
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -135,23 +138,12 @@ class TriggerDesigner:
             if arc_dir and index % 10 == 0:
                 save_json(arc_dir / "trigger_framework_intermediate.json", self.trigger_framework)
 
-        if MAX_DESIGN_REPAIRS:
-            # Retry against the finished trigger inventory. A second fallback must
-            # never replace the original accepted subset.
-            for failure in failures.copy():
-                rid = failure["requirement_id"]
-                try:
-                    candidate, errors = self._design_with_retry(
-                        rid, self.ui_primitives["requirements"][rid], max_repairs=0,
-                        previous_issues=failure["diagnostics"])
-                    retained = set(self.trigger_framework["requirements"].get(rid, []))
-                    if candidate is not None and not errors and retained.issubset(
-                            candidate["requirements"].get(rid, [])):
-                        self.trigger_framework = candidate
-                        failures.remove(failure)
-                except Exception as error:
-                    failure["final_repair_error"] = str(error)
-
+        self.trigger_framework["failures"] = {item["requirement_id"]: item for item in failures}
+        owners = (rid for rid in self.tree.leaves if self.ui_primitives["requirements"].get(rid))
+        self.trigger_framework = repair_design(
+            self.trigger_framework, owners, self._issues, self._repair,
+            limit=MAX_DESIGN_REPAIRS, console=self.console, label="Triggers")
+        failures = list(self.trigger_framework.pop("failures").values())
         validation = validate_trigger_framework(self.trigger_framework, self.ui_primitives, self.backend)
         validation["errors"].extend(failures)
         validation["valid"] = not validation["errors"]
@@ -160,6 +152,49 @@ class TriggerDesigner:
             self.console.show("Trigger Designer | Accepted" if validation["valid"] else "Trigger Designer | Issues",
                               f"{validation['stats']['triggers']} validated triggers, {len(validation['errors'])} errors")
         return self.trigger_framework
+
+    def _issues(self, framework):
+        issues = {rid: [failure] for rid, failure in framework["failures"].items()}
+        validation = validate_trigger_framework(framework, self.ui_primitives, self.backend)
+        coverage = verify_obligation_conservation(framework, self.backend, self.tree)
+        for issue in validation["errors"] + coverage["issues"]:
+            if issue.get("missing") == "backend declaration":
+                continue
+            trigger = framework["triggers"].get(issue.get("trigger_id"), {})
+            rid = issue.get("requirement") or issue.get("requirement_id") or trigger.get("created_by")
+            issues.setdefault(rid, []).append(issue)
+        return issues
+
+    def _repair(self, framework, rid, issues, feedback):
+        designer = copy(self)
+        designer.trigger_framework = framework
+        ids = self.ui_primitives["requirements"][rid]
+        candidate, errors = designer._design_with_retry(
+            rid, ids, max_repairs=0, previous_issues=[*issues, *feedback])
+        if candidate is None or errors:
+            raise ValueError(json.dumps(errors, ensure_ascii=False))
+        if not candidate["requirements"][rid] and framework["failures"].get(rid):
+            raise ValueError("Empty trigger proposal cannot resolve a previously rejected design")
+        if set(framework["requirements"].get(rid, [])) - set(candidate["requirements"][rid]):
+            raise ValueError("Retain previously accepted trigger IDs")
+        for sid in self.tree.own_steps[rid]:
+            if set(framework["steps"].get(sid, [])) - set(candidate["steps"].get(sid, [])):
+                raise ValueError(f"Preserve accepted triggers for step {sid}")
+        shared = {tid for owner, links in framework["requirements"].items() if owner != rid for tid in links}
+        for tid, old in framework["triggers"].items():
+            new = candidate["triggers"][tid]
+            if old == new:
+                continue
+            if tid in shared or tid not in candidate["requirements"][rid]:
+                raise ValueError(f"Reuse shared or unrelated trigger {tid} unchanged")
+            actions = iter(new["action"])
+            if (old.get("guard") != new.get("guard")
+                    or any(set(old.get(k, [])) - set(new.get(k, [])) for k in ("read", "write"))
+                    or not all(action in actions for action in old["action"])):
+                raise ValueError(f"Preserve the guard, data and ordered actions of {tid}")
+        candidate["failures"] = dict(framework["failures"])
+        candidate["failures"].pop(rid, None)
+        return candidate
 
     def _design_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS, *, previous_issues=None):
         all_elements = self.ui_primitives["elements"]
@@ -198,7 +233,13 @@ class TriggerDesigner:
                    "related_consumers": consumers,
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
         if previous_issues:
+            payload["related_consumers"] = repair_consumers(consumers, existing)
+            payload["backend_implementation"] = repair_sources(payload["backend_implementation"])
             payload["previous_issues"] = previous_issues
+            payload["accepted_steps"] = {sid: self.trigger_framework["steps"].get(sid, [])
+                                         for sid in self.tree.own_steps[rid]}
+            payload["instruction"] = ("Preserve accepted step links, guards, reads, writes and ordered actions. "
+                                      "Reuse shared triggers unchanged and add only missing, source-backed behavior.")
             payload["retain_trigger_ids"] = self.trigger_framework["requirements"].get(rid, [])
         payload["canonical_fields"] = field_evidence(self.schema, *(api.get("data_obligation") for api in backend_apis.values()))
         feedback = {}
@@ -221,6 +262,9 @@ class TriggerDesigner:
                 response = self.model.generate_json(prompt, {**payload, **feedback})
                 proposal = self._normalize_proposal(response)
                 candidate = self._candidate(rid, proposal, ui_elements, backend_apis, existing)
+                if previous_issues:
+                    # The final pass compares all diagnostics with the previous baseline.
+                    return candidate, []
                 validation = validate_trigger_framework(candidate, self.ui_primitives, self.backend)
                 # Check current owner and previously accepted consumers of edited triggers.
                 affected = {rid} | {owner for owner, ids in self.trigger_framework["requirements"].items()
@@ -363,7 +407,7 @@ class TriggerDesigner:
 
     def _get_existing_triggers(self, rid, ui_elements):
         """Make dependency triggers and triggers on shared UI elements available for reuse."""
-        dependency_ids = {tid for dep in self.tree.leaf_dependencies[rid]
+        dependency_ids = {tid for dep in [rid, *self.tree.leaf_dependencies[rid]]
                           for tid in self.trigger_framework["requirements"].get(dep, [])}
         return {tid: trigger for tid, trigger in self.trigger_framework["triggers"].items()
                 if tid in dependency_ids or trigger["source"] in ui_elements}

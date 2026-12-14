@@ -1,12 +1,14 @@
 """Generate UI data obligations with retries for malformed proposals."""
 
 import json
-from copy import deepcopy
+from copy import copy, deepcopy
 
-from infrastructure.stages.obligations import UI_RULES
-from infrastructure.stages.frontend.primitive_links import frontend_consumers, refresh_ui_flows
+from infrastructure.stages.obligations import UI_RULES, field_evidence
+from infrastructure.stages.frontend.backend_api_sources import repair_sources
+from infrastructure.stages.frontend.primitive_links import frontend_consumers, refresh_ui_flows, repair_consumers
 from infrastructure.stages.frontend.ui_primitives import parse_api_binding
 from infrastructure.stages.requirements.tree import RequirementTree
+from infrastructure.shared.agent.final_design import repair_design
 from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS, proposal_feedback
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -157,49 +159,55 @@ class UIObligationPropagator:
             if arc_dir and idx % 10 == 0:
                 save_json(arc_dir / "ui_primitives_intermediate.json", self.ui_primitives)
 
-        # All shared elements and API bindings are now known. Try one final local
-        # correction only for unresolved owners, without discarding usable bindings.
-        if MAX_DESIGN_REPAIRS:
-            for rid, old in self.ui_primitives["obligations"].items():
-                if old.get("status") != "FAILED" and not old.get("unresolved"):
-                    continue
-                try:
-                    ids = self.ui_primitives["requirements"].get(rid, [])
-                    if not ids:
-                        continue
-                    payload = self._binding_input(rid, ids)
-                    payload["previous_issues"] = old.get("unresolved") or old.get("diagnostics")
-                    proposal = self.model.generate_json(OBLIGATION_ANALYSIS_PROMPT, payload)
-                    candidate = self._expand_analysis(proposal, payload["ui_elements"], payload["backend_apis"])
-                    if candidate["unresolved"] or not candidate["element_obligations"]:
-                        continue
-                    if all(all(payload["ui_elements"][eid].get(k) == v for k, v in binding.items())
-                           for eid, binding in candidate["element_obligations"].items()):
-                        continue
-                    bindings = candidate["element_obligations"]
-                    if any(previous not in binding["data"] for eid, binding in bindings.items()
-                           for previous in payload["ui_elements"][eid].get("data", [])):
-                        continue
-                    self._apply_analysis(candidate)
-                    for eid, prior in old["element_obligations"].items():
-                        bindings.setdefault(eid, prior)
-                    self.ui_primitives["obligations"][rid] = candidate
-                except Exception as error:
-                    old["final_repair_error"] = str(error)
+        self.ui_primitives = repair_design(
+            self.ui_primitives, (rid for rid in self.tree.leaves if self.ui_primitives["requirements"].get(rid)),
+            self._issues, self._repair, limit=MAX_DESIGN_REPAIRS, console=self.console, label="UI bindings")
         refresh_ui_flows(self.ui_primitives, self.backend)
+        verification = self._verify_obligations()
+        self.ui_primitives["obligation_verification"] = verification
         self.ui_primitives["analysis_issues"] = [
-            {"requirement": rid, "type": "obligation_analysis_failed", "diagnostics": analysis["diagnostics"],
-             "repair_attempts": analysis["repair_attempts"]}
-            for rid, analysis in self.ui_primitives["obligations"].items()
-            if analysis.get("status") == "FAILED"
-        ]
-
-        self.ui_primitives["obligation_verification"] = self._verify_obligations()
+            item for item in verification["issues"] if item["type"] == "obligation_analysis_failed"]
         if self.console:
             self.console.show("UI Obligation Propagator | Complete",
                               f"Analyzed {len(self.ui_primitives['obligations'])} requirements")
 
         return self.ui_primitives
+
+    def _issues(self, ui):
+        issues = {}
+        for rid in self.tree.leaves:
+            analysis = ui["obligations"].get(rid)
+            if analysis is None:
+                issues[rid] = [{"requirement": rid, "type": "missing_ui_analysis"}]
+            elif analysis.get("status") == "FAILED":
+                issues[rid] = [{"requirement": rid, "type": "obligation_analysis_failed",
+                                "diagnostics": analysis["diagnostics"], "repair_attempts": analysis["repair_attempts"]}]
+            elif analysis.get("unresolved"):
+                issues[rid] = [{"requirement": rid, "type": "unresolved_bindings",
+                                "details": analysis["unresolved"]}]
+        return issues
+
+    def _repair(self, ui, rid, issues, feedback):
+        worker = copy(self)
+        worker.ui_primitives = ui
+        ids = ui["requirements"][rid]
+        payload = worker._binding_input(rid, ids, final=True)
+        payload["backend_implementation"] = repair_sources(payload["backend_implementation"])
+        payload.update(previous_issues=issues, correction=feedback,
+                       instruction="Preserve accepted variables, derivations and mappings. Resolve only "
+                                   "supported gaps and leave unsupported items explicitly unresolved.")
+        proposal = self.model.generate_json(OBLIGATION_ANALYSIS_PROMPT, payload)
+        analysis = self._expand_analysis(proposal, payload["ui_elements"], payload["backend_apis"])
+        if analysis["unresolved"]:
+            raise ValueError("Still unresolved: " + json.dumps(analysis["unresolved"], ensure_ascii=False))
+        elements = dict(ui["elements"])
+        for eid, binding in analysis["element_obligations"].items():
+            if any(item not in binding["data"] for item in elements[eid].get("data", [])):
+                raise ValueError(f"Preserve existing data declarations on {eid}")
+            elements[eid] = {**elements[eid], **binding}
+        if not any(elements[eid].get("data") and elements[eid] != ui["elements"][eid] for eid in ids):
+            raise ValueError("Provide evidence for the missing binding. Empty or unchanged data cannot resolve it.")
+        return {**ui, "elements": elements, "obligations": {**ui["obligations"], rid: analysis}}
 
     def _can_pair(self, first, second):
         # Adjacent leaves are in topological order. Any dependency path with an
@@ -280,18 +288,39 @@ class UIObligationPropagator:
         mapped = {parse_api_binding(path)[0] for item in bindings.values() for path in item["api_mapping"].values()}
         return task["backend_apis"].keys() <= mapped
 
-    def _binding_input(self, rid, element_ids, *, shared=False):
+    def _binding_input(self, rid, element_ids, *, shared=False, final=False):
         elements = self.ui_primitives["elements"]
         ui_elements = {eid: elements[eid] for eid in element_ids if eid in elements}
 
         backend_apis = self._get_related_apis(rid)
+        if final and len(backend_apis) < 4:
+            # Related owners may have been designed later, e.g. form display and submission.
+            owners = {owner for eid in element_ids for owner in self.element_owners.get(eid, ())} - {rid}
+            ranked = sorted(owners, key=lambda owner: (
+                -len(set(element_ids).intersection(self.ui_primitives["requirements"][owner])), owner))
+            candidates = dict.fromkeys(aid for owner in ranked
+                                       for aid in self.backend.get("requirements", {}).get(owner, [])
+                                       if aid not in backend_apis and aid in self.backend["apis"])
+            for aid in list(candidates)[:4 - len(backend_apis)]:
+                backend_apis[aid] = self.backend["apis"][aid]
         payload = {**self.tree.design_source(rid), "ui_elements": ui_elements, "backend_apis": backend_apis}
-        if shared:
+        if final:
+            payload["database_schema"] = field_evidence(
+                self.schema, *(api.get("data_obligation") for api in backend_apis.values()))
+            payload["ui_elements"] = {
+                eid: {key: value for key, value in element.items() if key not in {"component", "created_by", "id"}}
+                for eid, element in ui_elements.items()}
+            payload["backend_apis"] = {
+                aid: {key: value for key, value in api.items() if key not in {"id", "type", "callees"}}
+                for aid, api in backend_apis.items()}
+        elif shared:
             del payload["ancestor_context"]
         else:
             payload["database_schema"] = self._get_relevant_schema(backend_apis)
         payload["related_consumers"] = frontend_consumers(
             self.tree, self.ui_primitives, {}, rid, element_owners=self.element_owners)
+        if final:
+            payload["related_consumers"] = repair_consumers(payload["related_consumers"])
         implementations = self.backend.get("implementations", {})
         payload["backend_implementation"] = {aid: implementations.get(aid, {}) for aid in backend_apis}
         if inherited := self.backend.get("inherited_obligations", {}).get(rid):
@@ -572,14 +601,7 @@ class UIObligationPropagator:
 
     def _verify_obligations(self):
         """Check construction and propagation only, without asserting runtime behavior."""
-        issues = list(self.ui_primitives["analysis_issues"])
-        for rid in self.tree.leaves:
-            analysis = self.ui_primitives["obligations"].get(rid)
-            if analysis is None:
-                issues.append({"requirement": rid, "type": "missing_ui_analysis"})
-            elif analysis.get("unresolved"):
-                issues.append({"requirement": rid, "type": "unresolved_bindings",
-                               "details": analysis["unresolved"]})
+        issues = [issue for group in self._issues(self.ui_primitives).values() for issue in group]
         total = len(self.tree.leaves)
         passed = total - len({item["requirement"] for item in issues})
         return {"status": "PARTIAL" if issues else "GREEN", "scope": "design_propagation",
