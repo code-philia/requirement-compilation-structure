@@ -32,7 +32,8 @@ and its DB effects if registration must create a passenger. Preserve the route a
 consumers. Use update_related_primitive for a source-backed correction where available, then
 reuse the updated API in the declaration if it delivers the current requirement's effects.
 Keep each API's data obligation aligned with its DB Access primitives.
-Search hits are candidates. Preserve failure and cancellation behavior.
+Use usage=reuse for an API only if this requirement must call it. Use preserve_invariant
+when another API merely constrains behavior. Search hits are candidates. Preserve failure and cancellation behavior.
 """
 
 
@@ -64,6 +65,28 @@ def fields(primitive):
 
 def identity(primitive):
     return {key: primitive[key] for key in ("id", "type", "signature") if key in primitive}
+
+
+def requirement_apis(design, diagnostics=None):
+    """Resolve owned APIs and explicit reuse against the named owner, including older designs."""
+    owned = {
+        rid: dict.fromkeys(p["id"] for p in entry.get("primitives", []) if p.get("type") == "api" and p.get("id"))
+        for rid, entry in design.get("requirements", {}).items()
+        if entry.get("status") in {"COMPLETE", "PARTIAL"}
+    }
+    result = {}
+    for rid, local in owned.items():
+        ids = dict(local)
+        for ref in design["requirements"][rid].get("primitive_references", []):
+            if ref.get("type") != "api" or ref.get("usage") != "reuse":
+                continue
+            owner, aid = ref["requirement_id"], ref["primitive_id"]
+            if aid in owned.get(owner, {}):
+                ids[aid] = None
+            elif diagnostics is not None:
+                diagnostics.append({"type": "missing_reused_api", "requirement": rid, "owner": owner, "api": aid})
+        result[rid] = list(ids)
+    return result
 
 
 def reference_local_contracts(related, primitives, collection):
@@ -161,7 +184,7 @@ class PrimitiveLinks:
                      "type": primitive["type"], "usage": usage, "reason": reason.strip()}
         for index, previous in enumerate(references):
             if (previous["requirement_id"], previous["primitive_id"]) == (requirement_id, primitive_id):
-                if previous["usage"] == "extend" and usage == "reuse":
+                if previous["usage"] == "reuse" and usage == "extend":
                     return previous
                 references[index] = reference
                 return reference

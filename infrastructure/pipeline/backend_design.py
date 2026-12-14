@@ -17,7 +17,7 @@ from pathlib import Path
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent.final_design import repair_design
 from infrastructure.stages.backend.final_design import design_issues, preserve_contracts, reuse_callees, verify_owner
-from infrastructure.stages.backend.primitive_links import PrimitiveLinks, ROUTE_RULES, check_host_route, route
+from infrastructure.stages.backend.primitive_links import PrimitiveLinks, ROUTE_RULES, check_host_route, requirement_apis, route
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
 from infrastructure.stages.backend.context import load_context, requirement_context
@@ -208,6 +208,10 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
     _recover_missing_contracts(report, tree, links, schema, console)
 
     report = _finalize_contracts(report, tree, schema, links, compressed_images, console)
+    missing = []
+    report["requirement_apis"] = requirement_apis(report, missing)
+    if missing:
+        report.setdefault("propagation_warnings", []).extend(missing)
     for rid, entry in report["requirements"].items():
         if entry["status"] == "COMPLETE":
             entry["obligation_verification"] = verify_owner(tree, rid, entry)

@@ -7,6 +7,7 @@ from pathlib import Path
 from infrastructure.shared.agent import BaseAgent
 from infrastructure.shared.agent.files import EXCLUDED
 from infrastructure.stages.backend.context import authorization_context
+from infrastructure.stages.frontend.responsibilities import SCOPE_RULE, rule_context
 from infrastructure.stages.review_sources import SOURCE_LIMIT, collect_sources
 from infrastructure.stages.obligations import DATA_RULES, EVIDENCE_RULES, field_evidence
 
@@ -29,7 +30,9 @@ and repair (minimal correction). Never infer a violation from an omitted file.
 LAYER = {
     "backend": "Check required and forbidden database reads/writes, including inherited effects and conditions.",
     "frontend": "Check user input/display bindings and ordered trigger effects on UI state, APIs and navigation. "
-                "Judge only client use of contracts, never server internals or database access.",
+                "Judge only client use of contracts, never server internals or database access. "
+                "Check each incoming rule against its local feature using the corresponding check ID. "
+                "Do not demand other owners' page implementations or pass unsupported API calls." + SCOPE_RULE,
 }
 
 
@@ -141,6 +144,10 @@ def review_task(tree, schema, rid, primitives, *, ui=None, triggers=None):
                            if page.get("root") in elements or rid in page.get("requirements", [])},
                     step_triggers={sid: triggers["steps"].get(sid, []) for sid in tree.own_steps[rid]},
                     unresolved=ui.get("obligations", {}).get(rid, {}).get("unresolved", {}))
+        task.update(rule_context(ui, rid))
+        for index, rule in enumerate(task.get("application_rules", {}).get("incoming", []), 1):
+            rule["check_id"] = f"{rid}/rule/{index}"
+            checks.append(rule["check_id"])
         checks.extend(linked)
         checks.extend(eid for eid, element in elements.items() if element.get("data"))
     task["check_ids"] = list(dict.fromkeys(checks))

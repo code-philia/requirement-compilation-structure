@@ -83,7 +83,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
         # The external registry is stable during a declaration. With no prior
         # primitives, every cross-requirement search would return an empty list.
         self.links = links if links and any(links.iter_recall_records()) else None
-        self.primitive_references = []
+        self.primitive_references = links.references(requirement_id) if links else []
         self.requirement_id = requirement_id
         self.requirement = requirement
         self.schema = schema

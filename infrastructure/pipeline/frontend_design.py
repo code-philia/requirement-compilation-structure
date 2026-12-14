@@ -9,7 +9,7 @@ from pathlib import Path
 
 from infrastructure.config import load_compiler_config
 from infrastructure.pipeline.backend_design import load_backend_design
-from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
+from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS, requirement_apis
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 
 from infrastructure.stages.frontend.framework_builder import UIFrameworkBuilder
@@ -55,9 +55,10 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             "step_obligations": {rid: review["step_obligations"]
                                  for rid, review in schema.get("requirement_support", {}).items()
                                  if "step_obligations" in review},
-            "requirements": {},
             "diagnostics": []
         }
+
+        backend["requirements"] = requirement_apis(backend_design, backend["diagnostics"])
 
         # Extract primitives from backend_design and build the apis dict
         for rid, design_entry in backend_design.get("requirements", {}).items():
@@ -66,7 +67,6 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                     backend["diagnostics"].append({"type": "partial_api_design", "requirement": rid,
                         "error": "API effects may be unknown. Rely on confirmed contract fields only."})
                 primitives = design_entry.get("primitives", [])
-                api_ids = []
                 for primitive in primitives:
                     prim_id = primitive.get("id")
                     if prim_id and primitive.get("type") == "api":
@@ -75,8 +75,6 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                             backend["diagnostics"].append({"type": "api_contract_conflict", "requirement": rid,
                                 "api_id": prim_id, "error": "Conflicting requirement-owned API contracts; inspect backend implementation."})
                         backend["apis"].setdefault(prim_id, primitive)
-                        api_ids.append(prim_id)
-                backend["requirements"][rid] = api_ids
 
         console.show("Frontend Design | Backend APIs loaded",
                     f"Loaded {len(backend['apis'])} API primitives from backend design")

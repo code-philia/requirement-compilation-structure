@@ -3,6 +3,7 @@
 import json
 from copy import copy, deepcopy
 
+from .responsibilities import SCOPE_RULE, rule_context
 from infrastructure.stages.obligations import UI_RULES, field_evidence
 from infrastructure.stages.frontend.backend_api_sources import repair_sources
 from infrastructure.stages.frontend.primitive_links import frontend_consumers, refresh_ui_flows, repair_consumers
@@ -20,7 +21,7 @@ DATA_RULE = ("Allowed data entry keys: " + ", ".join(DATA_KEYS) +
              ". Nullability comes from the contract. Do not copy nullable into data entries.")
 
 
-OBLIGATION_ANALYSIS_PROMPT = UI_RULES + """Bind the assigned UI elements to data needed by the requirement and its scenarios.
+OBLIGATION_ANALYSIS_PROMPT = UI_RULES + SCOPE_RULE + """Bind the assigned UI elements to data needed by the requirement and its scenarios.
 Read requirement_description and the ordered Given/When/Then in scenarios first.
 Use ui_elements, backend_apis and database_schema to realize the required behavior.
 Cover user-entered values, displayed results and state that must survive navigation or
@@ -99,6 +100,8 @@ class UIObligationPropagator:
             "requirements": deepcopy(framework["requirements"]),
             "obligations": {}
         }
+        if framework.get("application_rules"):
+            self.ui_primitives["application_rules"] = framework["application_rules"]
         if framework.get("app_shell"):
             self.ui_primitives["app_shell"] = dict(framework["app_shell"])
         # Only data bindings change in this phase. Element ownership is fixed.
@@ -293,17 +296,8 @@ class UIObligationPropagator:
         ui_elements = {eid: elements[eid] for eid in element_ids if eid in elements}
 
         backend_apis = self._get_related_apis(rid)
-        if final and len(backend_apis) < 4:
-            # Related owners may have been designed later, e.g. form display and submission.
-            owners = {owner for eid in element_ids for owner in self.element_owners.get(eid, ())} - {rid}
-            ranked = sorted(owners, key=lambda owner: (
-                -len(set(element_ids).intersection(self.ui_primitives["requirements"][owner])), owner))
-            candidates = dict.fromkeys(aid for owner in ranked
-                                       for aid in self.backend.get("requirements", {}).get(owner, [])
-                                       if aid not in backend_apis and aid in self.backend["apis"])
-            for aid in list(candidates)[:4 - len(backend_apis)]:
-                backend_apis[aid] = self.backend["apis"][aid]
-        payload = {**self.tree.design_source(rid), "ui_elements": ui_elements, "backend_apis": backend_apis}
+        payload = {**self.tree.design_source(rid), **rule_context(self.ui_primitives, rid),
+                   "ui_elements": ui_elements, "backend_apis": backend_apis}
         if final:
             payload["database_schema"] = field_evidence(
                 self.schema, *(api.get("data_obligation") for api in backend_apis.values()))

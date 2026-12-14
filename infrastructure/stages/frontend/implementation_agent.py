@@ -21,11 +21,12 @@ from infrastructure.shared.models.text import ModelRequestError
 from infrastructure.stages.requirements.images import attach_images, read_compressed
 from infrastructure.utils.files import read_source
 from .error_analyzer import TypeScriptErrorAnalyzer
+from .responsibilities import SCOPE_RULE
 from .screenshot_guidance import SCREENSHOT_GUIDANCE
 from .shared_layout import SHELL_COMPONENT
 
 
-FRONTEND_IMPLEMENTATION_PROMPT = UI_RULES + """
+FRONTEND_IMPLEMENTATION_PROMPT = UI_RULES + SCOPE_RULE + """
 Implement the user-facing feature and scope described in requirement. Start with its
 business rules and Given/When/Then flow. Use the design constraints to wire routes,
 controls, state and real backend calls. Preserve the existing app shell, navigation
@@ -275,6 +276,8 @@ class FrontendImplementationAgent(BaseAgent):
                                   for api_id, contracts in self.api_contracts.items()},
             },
         }
+        if "application_rules" in self.requirement:
+            prompt["application_rules"] = self.requirement["application_rules"]
         if self.file_tools:
             prompt["current_sources"] = implementation_sources(self.file_tools, self._entry_points(), task)
             prompt["existing_source_paths"] = sorted(path for path in self.file_tools.available_paths

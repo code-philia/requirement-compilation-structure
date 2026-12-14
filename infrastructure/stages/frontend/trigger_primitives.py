@@ -189,6 +189,8 @@ def verify_obligation_conservation(framework, backend, tree, owners=None):
             if not trigger or actual != trigger.get("control_flow_obligations"):
                 issues.append({"type": "invalid_trigger_obligations", "requirement": rid, "trigger": tid})
             calls.update(actual)
+        if unexpected := calls - set(required):
+            issues.append({"type": "unassigned_api_actions", "requirement": rid, "apis": sorted(unexpected)})
         if missing := set(required) - calls:
             issues.append({"type": "missing_api_actions", "requirement": rid, "apis": sorted(missing),
                            "instruction": "Link existing triggers or supply missing actions on the correct event."})

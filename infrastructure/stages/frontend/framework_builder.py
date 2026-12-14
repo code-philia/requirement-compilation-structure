@@ -9,6 +9,7 @@ from difflib import get_close_matches
 import json
 
 from infrastructure.stages.obligations import UI_RULES
+from .responsibilities import SCOPE_RULE, assign_rules, rule_context
 from .recall import page_matches, related_ui
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.ui_primitives import (
@@ -31,7 +32,7 @@ from .screenshot_guidance import SCREENSHOT_GUIDANCE, shared_layout_image_record
 
 
 # Phase 1 Prompt: UI Framework Construction
-FRAMEWORK_ANALYSIS_PROMPT = UI_RULES + ROOT_RULE + "\n" + """Design the UI structure needed to carry out the requirement's scenarios.
+FRAMEWORK_ANALYSIS_PROMPT = UI_RULES + ROOT_RULE + SCOPE_RULE + "\n" + """Design the UI structure needed to carry out the requirement's scenarios.
 Give users an entry to each required page or dialog and include the controls and feedback
 states needed to complete actions and see their results. Read requirement_description
 and the ordered Given/When/Then in scenarios. Use requests in api_contracts to align
@@ -72,6 +73,12 @@ Preserve each field's source label in prop.label separately from placeholders, r
 markers and validation text. For icon-only actions preserve the accessible name in
 prop.accessibleName when evidenced, without inventing visible text.
 
+existing_rules contains previously assigned incoming and outgoing rules.
+feature_owners lists only leaf IDs and names. When the description explicitly applies a
+shared rule to other features, add application_rules entries of the form
+{"quote":"exact clause from requirement_description text","owners":["other leaf ID"]}.
+Include every affected business owner supported by that clause. Do not assign ordinary
+local behavior, dependencies or mere navigation destinations. Omit this field otherwise.
 Use related_requirements when extending existing UI. Preserve their controls and behavior.
 To incrementally change an existing element, include update_elements entries with id and
 only changed prop, component or mode fields. Keep its identity and hierarchy.
@@ -303,6 +310,9 @@ class UIFrameworkBuilder:
                 "layout_only_images": [image["reference"] for image in shared_images],
             }}
         return {**self.tree.design_source(rid),
+                   "feature_owners": {owner: self.tree.requirements[owner]["name"]
+                                      for owner in self.tree.leaves if owner != rid},
+                   **rule_context(self.framework, rid, key="existing_rules"),
                    "api_contracts": api_contracts, **context,
                    "_images": [*attachments, *shared_images]}
 
@@ -357,7 +367,7 @@ class UIFrameworkBuilder:
             raise ValueError("UI proposal must be an object")
         arrays = {"reuse_pages", "new_pages", "new_elements", "reuse_elements", "requirement_elements",
                   "update_elements", "layout_pages"}
-        if unknown := proposal.keys() - arrays - {"app_shell"}:
+        if unknown := proposal.keys() - arrays - {"app_shell", "application_rules"}:
             raise ValueError(f"Unknown UI proposal fields: {sorted(unknown)}")
         for key in arrays:
             if not isinstance(proposal.get(key, []), list):
@@ -439,6 +449,7 @@ class UIFrameworkBuilder:
 
     def _candidate(self, proposal, rid):
         """Apply only this requirement's changes to a copy of the accepted framework."""
+        rules = assign_rules(self.tree, self.framework, rid, proposal)
         pages = deepcopy(self.framework["pages"])
         elements = dict(self.framework["elements"])
         shell = self.framework.get("app_shell")
@@ -485,6 +496,8 @@ class UIFrameworkBuilder:
                 element_id = pages[element_id]["root"]
             assigned.append(element_id)
         candidate = {"pages": pages, "elements": elements, **({"app_shell": shell} if shell else {})}
+        if rules:
+            candidate["application_rules"] = rules
         shared = layout_elements(candidate)
         updated_shared = [update["id"] for update in proposal.get("update_elements", [])
                           if update["id"] in shared and elements[update["id"]] != self.framework["elements"][update["id"]]]

@@ -121,6 +121,33 @@ def shared_suites(prior, rid, apis):
     return sorted(examples, key=lambda row: -len(row["shared_apis"]))[:3]
 
 
+def _test_requirement(requirement):
+    """Project evidence for the test author without altering the published requirement."""
+    evidence = dict(requirement.get("backend_evidence") or {})
+    if not evidence:
+        return requirement
+    evidence.pop("source_hashes", None)
+    auth = evidence.get("authorization")
+    matrix = requirement.get("authorization_matrix") or {}
+    if auth:
+        auth = evidence["authorization"] = dict(auth)
+        if "catalog" in auth and isinstance(auth["catalog"], dict):
+            auth["catalog"] = dict(auth["catalog"])
+            _reference_policy(auth["catalog"], "resources", matrix, "resources")
+        _reference_policy(auth, "policies", matrix, "related_resource_policies")
+    return {**requirement, "backend_evidence": evidence}
+
+
+def _reference_policy(source, key, matrix, target):
+    if key in source and target in matrix and _canonical(source[key]) == _canonical(matrix[target]):
+        del source[key]
+        source[f"{key}_ref"] = f"authorization_matrix.{target}"
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def api_primitives(primitives):
     return [primitive for primitive in primitives if primitive["type"] == "api"]
 
@@ -133,6 +160,7 @@ class BackendTestGenerationAgent(BaseAgent):
         self.links = links
         self.requirement_id = requirement_id
         self.examples = []
+        self._contract_snapshot = None
         self.output = output
         self.schema = schema
         self.checks = checks
@@ -205,9 +233,11 @@ class BackendTestGenerationAgent(BaseAgent):
                   "instruction": "Preserve every valid failing assertion. For a proven test defect record the old "
                                  "expectation and source evidence for the correction in a test comment. "
                                  "Never relax expectations to match a failing implementation. Resubmit."}
+        snapshot_key = _canonical(apis)
         if self.messages:
-            message = {**repair, "accepted_api_primitives": apis}
-            self.messages.append({"role": "user", "content": json.dumps(message, ensure_ascii=False, separators=(",", ":"))})
+            if self._contract_snapshot != snapshot_key:
+                repair["accepted_api_primitives"] = apis
+            self.messages.append({"role": "user", "content": json.dumps(repair, ensure_ascii=False, separators=(",", ":"))})
         else:
             entity_names = {symbol.split(".", 1)[0] for p in primitives for symbol in fields(p)}
             entity_names.update(symbol.split(".", 1)[0]
@@ -218,7 +248,7 @@ class BackendTestGenerationAgent(BaseAgent):
             self.examples = shared_suites(prior or {}, self.requirement_id, apis)
             self.start({**(repair if feedback else {}),
                         "support_helpers": helper_index(self.output), "prior_suites": self.examples,
-                        "requirement": requirement, "accepted_api_primitives": apis, "test_directory": self.directory,
+                        "requirement": _test_requirement(requirement), "accepted_api_primitives": apis, "test_directory": self.directory,
                         **schema_context("database_entities", {
                             name: self.schema["entities"][name] for name in sorted(entity_names)
                             if name in self.schema["entities"]}),
@@ -227,6 +257,7 @@ class BackendTestGenerationAgent(BaseAgent):
                         "bootstrap_account_available": bool(accounts.get("bootstrap")),
                         "authentication": {key: authentication[key] for key in ("enabled", "api", "response")
                                            if key in authentication}})
+        self._contract_snapshot = snapshot_key
         self.submission = self.diagnostics = None
         snapshot = {path: self.files.path(path).read_bytes() for path in source_paths(self.output, self.directory)
                     if self.files.can_write(path)}

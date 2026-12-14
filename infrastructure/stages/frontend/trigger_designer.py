@@ -3,10 +3,11 @@
 import json
 from copy import copy
 
+from .responsibilities import SCOPE_RULE, rule_context
 from infrastructure.stages.obligations import UI_RULES, field_evidence
 from infrastructure.stages.frontend.backend_api_sources import repair_sources
 from infrastructure.stages.frontend.primitive_links import frontend_consumers, repair_consumers
-from infrastructure.stages.frontend.ui_primitives import page_candidates
+from infrastructure.stages.frontend.ui_primitives import page_candidates, parse_api_binding
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.stages.frontend.trigger_primitives import (
     ACTION_RULE, API_ACTION, UI_ACTION, NAVIGATION_ACTION, is_id_list,
@@ -39,8 +40,9 @@ TRIGGER_EXAMPLE = {
 PROPOSAL_RULE = ("Return only these top-level keys: " + ", ".join(TRIGGER_EXAMPLE) +
                  ". unresolved_bindings is input only. Never echo it or invent missing bindings.")
 
-TRIGGER_DESIGN_PROMPT_BASE = UI_RULES + """Design ordered trigger actions for the requirement and its steps using the supplied UI,
-pages and APIs. Cover every required API. Reuse accepted triggers by ID where applicable.
+TRIGGER_DESIGN_PROMPT_BASE = UI_RULES + SCOPE_RULE + """Design ordered trigger actions for the requirement and its steps using the supplied UI,
+pages and APIs. Use only backend_apis assigned to this requirement, including explicit reuse.
+Navigation to another feature does not require running that feature's API calls. Cover every required API. Reuse accepted triggers by ID where applicable.
 Start from requirement_description and each ordered Given/When/Then in scenarios.
 Treat references as context for the step. Use ui_elements and backend_apis to connect
 the required user action to its actual inputs, outputs and observable result.
@@ -65,7 +67,7 @@ an initial read, retain each API action and describe the shared load. Distinguis
 required fresh reads from observing existing state.
 Make conditional UI changes and navigation explicit, including when the user stays
 on the current page after failure. Preserve the source behavior and accepted action
-order when reusing a shared trigger.
+order when reusing a shared trigger. Reuse other owners’ triggers unchanged by ID.
 
 """ + PROPOSAL_RULE + """
 Return a JSON object:
@@ -209,12 +211,7 @@ class TriggerDesigner:
         target_ids = {page["route"]: pid for pid, page in all_pages.items()}
         required_apis = self.backend.get("requirements", {}).get(rid, [])
         backend_apis = {aid: self.backend["apis"][aid] for aid in required_apis if aid in self.backend["apis"]}
-        existing = self._get_existing_triggers(rid, ui_elements)
-        for trigger in existing.values():
-            for action in trigger.get("action", []):
-                aid = action.get("api")
-                if aid in self.backend["apis"]:
-                    backend_apis[aid] = self.backend["apis"][aid]
+        existing = self._get_existing_triggers(rid, ui_elements, backend_apis)
         api_contracts = {
             aid: {key: api[key] for key in ("signature", "request", "response", "precondition", "postcondition")
                   if key in api}
@@ -223,17 +220,21 @@ class TriggerDesigner:
         element_context = {eid: {key: value for key, value in element.items()
                                  if key not in {"created_by", "db_mapping", "component"}}
                            for eid, element in ui_elements.items()}
-        consumers = frontend_consumers(self.tree, self.ui_primitives, self.trigger_framework, rid, existing)
+        for element in element_context.values():
+            if "api_mapping" in element:
+                element["api_mapping"] = {var: path for var, path in element["api_mapping"].items()
+                                          if parse_api_binding(path)[0] in backend_apis}
+        consumers = frontend_consumers(self.tree, self.ui_primitives,
+                                       {**self.trigger_framework, "triggers": existing}, rid, existing)
         prompt = TRIGGER_DESIGN_PROMPT_BASE
-        payload = {**source,
+        payload = {**source, **rule_context(self.ui_primitives, rid),
                    "ui_elements": element_context, "pages": pages, "backend_apis": api_contracts,
                    "menu_targets": {eid: {"route": route, "page_id": target_ids.get(route)}
                                     for eid, route in targets.items()},
                    "required_apis": required_apis, "existing_triggers": existing,
-                   "related_consumers": consumers,
+                   "related_consumers": repair_consumers(consumers, existing),
                    "backend_implementation": {aid: self.backend.get("implementations", {}).get(aid, {}) for aid in backend_apis}}
         if previous_issues:
-            payload["related_consumers"] = repair_consumers(consumers, existing)
             payload["backend_implementation"] = repair_sources(payload["backend_implementation"])
             payload["previous_issues"] = previous_issues
             payload["accepted_steps"] = {sid: self.trigger_framework["steps"].get(sid, [])
@@ -385,8 +386,13 @@ class TriggerDesigner:
             if not old and trigger["source"] not in ui_elements:
                 errors.append(f"Trigger {trigger_id} source {trigger['source']} is outside requirement {rid}")
                 continue
-            triggers[trigger_id] = {**trigger, "created_by": old["created_by"] if old else rid,
-                                    "control_flow_obligations": extract_control_flow_obligations(trigger)}
+            updated = {**trigger, "created_by": old.get("created_by") if old else rid,
+                       "control_flow_obligations": extract_control_flow_obligations(trigger)}
+            if old and old != updated and any(owner != rid and trigger_id in ids
+                                              for owner, ids in accepted["requirements"].items()):
+                errors.append(f"Reuse shared trigger {trigger_id} unchanged by ID")
+                continue
+            triggers[trigger_id] = updated
 
         linked = set(trigger_ids)
         unavailable = linked - (new_ids | existing.keys())
@@ -405,9 +411,16 @@ class TriggerDesigner:
                 "requirements": {**accepted["requirements"], rid: list(dict.fromkeys(trigger_ids))},
                 "steps": {**accepted["steps"], **step_map}}
 
-    def _get_existing_triggers(self, rid, ui_elements):
-        """Make dependency triggers and triggers on shared UI elements available for reuse."""
-        dependency_ids = {tid for dep in [rid, *self.tree.leaf_dependencies[rid]]
-                          for tid in self.trigger_framework["requirements"].get(dep, [])}
-        return {tid: trigger for tid, trigger in self.trigger_framework["triggers"].items()
-                if tid in dependency_ids or trigger["source"] in ui_elements}
+    def _get_existing_triggers(self, rid, ui_elements, backend_apis):
+        """A dependency can supply a reusable event, never additional API authority."""
+        own = self.trigger_framework["requirements"].get(rid, [])
+        dependencies = {tid for dep in self.tree.leaf_dependencies[rid]
+                        for tid in self.trigger_framework["requirements"].get(dep, [])}
+        existing = {}
+        for tid, trigger in self.trigger_framework["triggers"].items():
+            calls = set(extract_control_flow_obligations(trigger))
+            if not calls.issubset(backend_apis):
+                continue
+            if tid in own or trigger["source"] in ui_elements or (calls and tid in dependencies):
+                existing[tid] = trigger
+        return existing

@@ -18,10 +18,12 @@ from infrastructure.shared.agent.repair import repair_once
 from infrastructure.stages.regression import repair_regressions
 from infrastructure.stages.verifier import ReviewGate, review_task, review_summary, repair_feedback as review_feedback
 from infrastructure.config import CompilerConfig, load_compiler_config
+from infrastructure.stages.backend.primitive_links import requirement_apis
 from infrastructure.stages.frontend.primitive_links import FrontendLinks, frontend_consumers
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.frontend.implementation_agent import FrontendImplementationAgent
 from infrastructure.stages.frontend.implementation_tests import FrontendImplementationWithTests
+from infrastructure.stages.frontend.responsibilities import rule_context
 from infrastructure.stages.frontend.screenshot_guidance import shared_layout_image_records
 from infrastructure.stages.frontend.shared_layout import SHELL_COMPONENT, publish_shared_layout
 from infrastructure.stages.frontend.ui_primitives import layout_elements, page_candidates
@@ -166,12 +168,12 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     apis_by_requirement = {}
     if (arc_dir / "backend_design.json").is_file():
         backend = read_artifact(arc_dir, "backend_design.json")
+        apis_by_requirement = requirement_apis(backend)
         for owner, design in backend.get("requirements", {}).items():
             if design.get("status") not in {"COMPLETE", "PARTIAL"}:
                 continue
             for primitive in design.get("primitives", []):
                 if primitive.get("type") == "api" and primitive.get("id"):
-                    apis_by_requirement.setdefault(owner, set()).add(primitive["id"])
                     api_contracts.setdefault(primitive["id"], []).append({
                         "requirement_id": owner, "primitive": primitive,
                     })
@@ -308,7 +310,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         return verify_frontend_build(output_dir / "frontend", console, builds=builds)
 
     def prepare_agent(rid, entry):
-        requirement = {**tree.requirements[rid], "ancestor_context": tree.ancestor_context(rid)}
+        requirement = {**tree.requirements[rid], "ancestor_context": tree.ancestor_context(rid),
+                       **rule_context(ui_primitives, rid)}
         # Get UI elements for this requirement
         element_ids = ui_primitives.get("requirements", {}).get(rid, [])
         warnings = design_warnings.get(rid, [])
