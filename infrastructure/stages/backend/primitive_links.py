@@ -1,6 +1,7 @@
 """Rebuildable links over requirement-owned primitives and their consumers."""
 
 from copy import deepcopy
+import json
 import re
 
 from infrastructure.shared.agent import AgentTool
@@ -63,6 +64,31 @@ def fields(primitive):
 
 def identity(primitive):
     return {key: primitive[key] for key in ("id", "type", "signature") if key in primitive}
+
+
+def reference_local_contracts(related, primitives, collection):
+    """Point only identical contracts at the local copy. Keep each owner's usage and reason."""
+    def key(primitive, contract):
+        # JSON equality distinguishes boolean and numeric literals in wire schemas.
+        return json.dumps([identity(primitive), contract], sort_keys=True, ensure_ascii=False)
+
+    local = {key(p, {k: v for k, v in p.items() if k in EDITABLE_FIELDS}): index
+             for index, p in enumerate(primitives)}
+
+    def reference(row):
+        if not row.get("id") or not row.get("contract") or "contract_ref" in row:
+            return row
+        index = local.get(key(row, row["contract"]))
+        if index is None:
+            return row
+        return {**{k: v for k, v in row.items() if k != "contract"},
+                "contract_ref": f"{collection}[{index}]"}
+
+    result = dict(related)
+    for group in ("required", "confirmed"):
+        if group in result:
+            result[group] = [reference(row) for row in result[group]]
+    return result
 
 
 def route(primitive):

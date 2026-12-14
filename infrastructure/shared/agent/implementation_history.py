@@ -74,7 +74,7 @@ def compact_implementation_history(messages):
             seen.add((key, digest))
         if changed:
             result_messages[i] = {**messages[i], "content": content[:start] + json.dumps(
-                feedback, ensure_ascii=False) + content[start + length:]}
+                feedback, ensure_ascii=False, separators=(",", ":")) + content[start + length:]}
     for index, message in enumerate(old):
         if message.get("tool_calls"):
             projected_calls = []
@@ -98,7 +98,8 @@ def compact_implementation_history(messages):
         elif index in reads:
             path, envelope, payload, record = reads[index]
             if last_write.get(path, -1) > index:
-                read = {key: value for key, value in record.items() if key != "content"}
+                read = {key: value for key, value in record.items()
+                        if key not in {"content", "line_index", "index_reference"}}
                 read["next_action"] = "This snapshot predates a saved edit. Read the current file if needed."
                 projected = {**payload, "result": read} if "result" in payload else read
                 encoded = json.dumps({**envelope, "result": projected}, ensure_ascii=False, separators=(",", ":"))

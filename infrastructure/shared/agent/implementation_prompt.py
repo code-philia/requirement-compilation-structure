@@ -19,7 +19,10 @@ Working with files
   issue separate read_file calls in one response. Wait for the results before deciding edits
   that depend on those reads. Reuse unchanged excerpts from earlier results. For discovery,
   use one narrow glob without brace expansion, at most 100 results, and context=0 for
-  symbol locations. Read only the affected range when you need surrounding code.
+  symbol locations. line_index lists selected symbols and their 1-based locations, not
+  complete definitions. For large files read the relevant ranges directly with start_line
+  and end_line. A path alone gives a preview. Include callers, guards and shared state
+  needed to preserve behavior. Never infer absence from a partial result.
 - Match the local code and reuse existing helpers. Submit related edits as multiple edit_file
   calls in one response. Each call targets one file or one exact local span. For replace,
   copy old_content with its original spacing and include enough context to match once.

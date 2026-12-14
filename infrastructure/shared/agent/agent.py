@@ -155,7 +155,7 @@ class BaseAgent:
             if design_completion_tool and design_tool_rejected(result):
                 rejected_design_tool = True
             record = {"role": "tool", "tool_call_id": call.id,
-                "content": json.dumps(result, ensure_ascii=False, default=str)}
+                "content": json.dumps(result, ensure_ascii=False, default=str, separators=(",", ":"))}
             self.messages.append(record)
             results.append(record)
             record_tool_execution(call.model_dump(mode="json"),

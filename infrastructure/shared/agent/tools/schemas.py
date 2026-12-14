@@ -35,7 +35,7 @@ TOOL_REGISTRY = {
     "read_file": (read_file, definition("read_file", "Read an authorized project file or readonly compiler reference, with an optional inclusive 1-based line range, ONLY when the current requirement "
         "cannot be completed correctly using file contents already in context. "
         "Do not re-read unchanged contents. Issue separate read_file calls for independent paths or ranges in the same response. "
-        "Backend/frontend/UI reads default to 400 lines; set end_line explicitly to read up to 2000 lines per call.",
+        "A path alone may preview large files. Specify start_line and end_line to read up to 2000 lines per call.",
         {"path": STRING, "start_line": {"type": "integer", "minimum": 1},
             "end_line": {"type": "integer", "minimum": 1}}, ["path"],
         {"tool": "read_file", "path": "backend/src/db/initialize.ts", "start_line": 1, "end_line": 40}), "read"),

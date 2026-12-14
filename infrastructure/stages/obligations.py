@@ -71,6 +71,32 @@ def field_evidence(schema, *effects):
     return result
 
 
+def schema_context(key, entities):
+    """Factor repeated field metadata for prompts only. Missing facts must stay unknown."""
+    columns = [column for table in entities.values() for column in table["fields"].values()]
+    # Only factor explicit values common enough to offset the legend. Never
+    # infer metadata for partial inventories, or factor business defaults.
+    candidates = {"nullable": False, "unique": False, "primary_key": False,
+                  "references": None, "constraints": []}
+    counts = {name: sum(type(col[name]) is type(value) and col[name] == value for col in columns)
+              for name, value in candidates.items() if all(name in col for col in columns)}
+    defaults = {name: candidates[name] for name, count in counts.items() if count >= 4}
+    if sum(counts[name] for name in defaults) < 20:
+        return {key: entities}
+
+    def compact(column):
+        return {k: v for k, v in column.items()
+                if k not in defaults or type(v) is not type(defaults[k]) or v != defaults[k]}
+
+    return {
+        "field_metadata_defaults": defaults,
+        "schema_encoding": f"Each {key} field inherits field_metadata_defaults unless overridden. "
+                           "These describe column metadata only, never default data values.",
+        key: {name: {**table, "fields": {field: compact(column) for field, column in table["fields"].items()}}
+              for name, table in entities.items()},
+    }
+
+
 def schema_inventory(schema, requirement, primitives=()):
     """Keep the full name/type inventory for discovery and enrich obligation fields."""
     relevant = field_evidence(schema, requirement.get("db_obligation", requirement.get("obligation")),

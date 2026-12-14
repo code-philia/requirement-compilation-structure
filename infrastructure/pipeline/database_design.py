@@ -14,6 +14,7 @@ from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCH
 from infrastructure.shared.project.authentication import contract, schema_entities, database_auth_context
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record, normalize_inference
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
+from infrastructure.stages.obligations import schema_context
 from infrastructure.stages.requirements.data import source_data_records
 from infrastructure.stages.requirements.images import input_file, attach_images, node_images
 from infrastructure.stages.requirements.tree import RequirementTree
@@ -140,7 +141,7 @@ def build_baseline_schema(sources, root_data, arc_dir, authentication):
 
 def locked_database_input(schema, inserts):
     """Send a small startup snapshot inline. Larger IRs remain queryable by ID or table."""
-    prompt = {"entities": schema["entities"]}
+    prompt = schema_context("entities", schema["entities"])
     rows = inserts.document["rows"]
     if len(json.dumps(rows, ensure_ascii=False, separators=(",", ":"))) <= 4096:
         prompt["startup_rows"] = rows
@@ -505,7 +506,7 @@ that call in the same response when their inputs are already known.
                 "startup_evidence": self.inserts.startup_context()}
 
     def build_user_prompt(self, input):
-        return {**input, **locked_database_input(self.schema, self.inserts),
+        return {**locked_database_input(self.schema, self.inserts), **input,
                 "current_requirement": self.requirement_input(self.node)}
 
     def build_tools(self):

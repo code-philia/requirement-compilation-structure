@@ -368,6 +368,10 @@ def invoke(client, arguments: dict, *, logger: AgentLogger | None = None):
     waiting = WaitingStatus()
     started = monotonic()
 
+    image_count = sum(1 for message in arguments.get("messages", [])
+                      if isinstance(message, dict) and isinstance(message.get("content"), list)
+                      for part in message["content"]
+                      if isinstance(part, dict) and part.get("type") == "image_url")
     usage_recorded = False
     try:
         model_started(call_id, arguments.get("model"), str(getattr(client, "base_url", "")))
@@ -385,7 +389,7 @@ def invoke(client, arguments: dict, *, logger: AgentLogger | None = None):
         if prefix is not None:
             prefix.with_name(prefix.name + ".model.ouput").write_text(content, encoding="utf-8", newline="\n")
         usage = raw.get("usage") or {}
-        model_finished(call_id, arguments.get("model"), usage, elapsed)
+        model_finished(call_id, arguments.get("model"), usage, elapsed, image_count=image_count)
         usage_recorded = True
         _count_call(usage, elapsed)
         full_detail(f"[MODEL OUTPUT] {label}", _usage_summary(usage) + f"\nRound-trip latency: {elapsed:.2f} s"
@@ -397,7 +401,8 @@ def invoke(client, arguments: dict, *, logger: AgentLogger | None = None):
     except BaseException as error:
         elapsed = monotonic() - started
         if not usage_recorded:
-            model_finished(call_id, arguments.get("model"), {}, elapsed, status="FAILED", error=str(error))
+            model_finished(call_id, arguments.get("model"), {}, elapsed, status="FAILED",
+                           error=str(error), image_count=image_count)
         _count_call({}, elapsed, failed=True)
         waiting.close()
         chain = _exception_chain(error)

@@ -131,6 +131,24 @@ def _state_imports(files, roots):
                     break
 
 
+def reference_local_triggers(consumers, triggers):
+    """Retain extra owner metadata and variants alongside the exact local trigger."""
+    shared = consumers.get("triggers")
+    if not shared:
+        return consumers
+    result = dict(shared)
+    for index, trigger in enumerate(triggers):
+        tid = trigger.get("id")
+        other = shared.get(tid)
+        if not other or not tid or "trigger_ref" in other:
+            continue
+        projection = {k: other[k] for k in trigger if k in other}
+        if json.dumps(projection, sort_keys=True) == json.dumps(trigger, sort_keys=True):
+            result[tid] = {**{k: v for k, v in other.items() if k not in trigger},
+                           "trigger_ref": f"design_constraints.triggers[{index}]"}
+    return {**consumers, "triggers": result}
+
+
 def merge_excerpts(excerpts):
     """Union intersecting ranges from one frozen source snapshot after priority selection."""
     groups = []
@@ -292,7 +310,8 @@ class FrontendImplementationAgent(BaseAgent):
                 "are presentation only. Handle a forbidden response as a permission denial while preserving "
                 "the authenticated session."
             )
-        prompt["related_consumers"] = self.related_consumers
+        prompt["related_consumers"] = reference_local_triggers(
+            self.related_consumers, prompt["design_constraints"]["triggers"])
         if self.design_links:
             prompt["design_changes"] = [change for change in self.design_links.changes
                                         if self.requirement_id in change["affected_requirements"]]
@@ -564,7 +583,7 @@ class FrontendImplementationAgent(BaseAgent):
                 self.file_tools.changed_paths.clear()
                 self.messages.append({"role": "user", "content": (
                     "Latest host validation failure. Continue the current implementation, preserve the supplied "
-                    "tests, and submit edits for validation.\n\n" + json.dumps(task, ensure_ascii=False)
+                    "tests, and submit edits for validation.\n\n" + json.dumps(task, ensure_ascii=False, separators=(",", ":"))
                 )})
             else:
                 self.start(task)

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from infrastructure.stages.obligations import BACKEND_RULES
+from infrastructure.stages.obligations import BACKEND_RULES, schema_context
 from infrastructure.shared.agent import AgentTool, BaseAgent
 from infrastructure.shared.agent.context import inline_sources
 from infrastructure.shared.agent.files import source_paths
@@ -23,6 +23,8 @@ successful real HTTP call. Use the requirement's Given/When/Then, pre/postcondit
 schemas and canonical database facts to choose valid inputs and independently expected outcomes.
 Use support_helpers directly for fixtures, session setup and response checks. Read prior_suites
 examples only for unfamiliar shared API patterns. Their case titles describe the suite as a whole.
+For large files a path alone returns a preview and selected line_index. Read needed setup,
+assertions and helper definitions by explicit start_line and end_line in the same response.
 Never import another suite or count its coverage toward this requirement. Preserve distinct scenario
 assertions for shared API IDs. For documented input boundaries, authorization scope,
 and rejected mutations assert the exact outcome and absence of unwanted writes.
@@ -167,7 +169,7 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
         seeds = [f"backend/src/db/seeds/{name}.sql" for name in task["database_entities"]]
         suites = [path for path in existing if path.endswith(".test.ts")]
         sources = inline_sources(self.files, [SUPPORT_PATH, *tables, *suites], field="supplied_sources", limit=14000)
-        return {**task, "supplied_sources": sources, "test_directory_files": existing,
+        return {"supplied_sources": sources, **task, "test_directory_files": existing,
                 "relevant_seed_files": [path for path in seeds if path in paths]}
 
     def build_tools(self):
@@ -266,7 +268,7 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
                                  "Never relax expectations to match a failing implementation. Resubmit."}
         if self.messages:
             message = {**repair, "accepted_api_primitives": apis}
-            self.messages.append({"role": "user", "content": json.dumps(message, ensure_ascii=False)})
+            self.messages.append({"role": "user", "content": json.dumps(message, ensure_ascii=False, separators=(",", ":"))})
         else:
             entity_names = {symbol.split(".", 1)[0] for p in primitives for symbol in fields(p)}
             entity_names.update(symbol.split(".", 1)[0]
@@ -278,8 +280,9 @@ source-backed no_api_reason. Do not invent an API solely to make a frontend-only
             self.start({**(repair if feedback else {}),
                         "support_helpers": helper_index(self.output), "prior_suites": self.examples,
                         "requirement": requirement, "accepted_api_primitives": apis, "test_directory": self.directory,
-                        "database_entities": {name: self.schema["entities"][name] for name in sorted(entity_names)
-                                              if name in self.schema["entities"]},
+                        **schema_context("database_entities", {
+                            name: self.schema["entities"][name] for name in sorted(entity_names)
+                            if name in self.schema["entities"]}),
                         "source_accounts": [{"username": item["username"], "unit": item.get("unit")}
                                             for item in accounts["source"]],
                         "bootstrap_account_available": bool(accounts.get("bootstrap")),

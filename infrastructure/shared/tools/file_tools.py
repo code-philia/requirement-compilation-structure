@@ -114,7 +114,8 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
         name="read_file",
         description="Read one known file or an inclusive line range. Use list_files for unknown paths. "
                     "Send separate read_file calls in the same response for independent paths or ranges. "
-                    "Check end_line and total_lines to see whether more content remains.",
+                    "For large files a path alone may return a preview and selected line_index. "
+                    "Use explicit start_line and end_line for source. Check end_line and total_lines.",
         category="file",
         handler=read_file_handler,
         parameters=[
@@ -142,7 +143,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
         ],
         examples=[
             {
-                "description": "Read entire file",
+                "description": "Read a file or preview",
                 "arguments": {
                     "path": "backend/src/app.ts"
                 }

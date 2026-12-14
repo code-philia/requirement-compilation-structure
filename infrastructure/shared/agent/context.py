@@ -1,8 +1,10 @@
 """Requirement-to-file links and the small, common project context for implementation."""
 
+import hashlib
 import re
 from collections import defaultdict
 
+from infrastructure.shared.agent.source_index import LARGE_SOURCE, line_index
 from infrastructure.utils.files import read_artifact, read_source, save_json
 
 
@@ -27,21 +29,46 @@ def inline_sources(files, paths, *, field, limit):
     return sources
 
 
+def _index_source(files, path, content, field, limit):
+    lines = content.splitlines()
+    index = line_index(lines, limit=limit)
+    if not index:
+        return {}
+    files.supplied_indexes[path] = (hashlib.sha256(content.encode()).hexdigest(), f"{field}[{path}]")
+    return {"total_lines": len(lines), "line_index": index}
+
+
+def suite_source_index(files, paths, limit=2400):
+    """Give direct range coordinates for suites too large to attach in full."""
+    result = {}
+    for path in dict.fromkeys(paths):
+        if (path in files.supplied_contents or path not in files.available_paths
+                or not files.can_read(path) or limit < 250):
+            continue
+        target = files.path(path)
+        if not target.is_file() or target.stat().st_size > 1_000_000:
+            continue
+        entry = _index_source(files, path, read_source(target), "http_test_index", min(limit, 1400))
+        if entry:
+            result[path] = entry
+            limit -= len(entry["line_index"])
+    return result
+
+
 def implementation_sources(files, entry_points, feedback):
     """Pin fresh local code near compiler diagnostics and likely edit points."""
     directory = files.scope[0]
     diagnostics = defaultdict(list)
-    for line in str(feedback).splitlines():
-        match = re.search(r"(?P<path>(?:frontend/|backend/)?src/[\w./@-]+)\((?P<line>\d+),\d+\)",
-                          line.replace("\\", "/"))
-        if match:
-            path = match["path"]
-            if path.startswith("src/"):
-                path = f"{directory}/{path}"
-            diagnostics[path].append(int(match["line"]))
+    location = r"(?P<path>(?:frontend/|backend/)?src/[\w./@-]+)\((?P<line>\d+),\d+\)"
+    for match in re.finditer(location, str(feedback).replace("\\", "/")):
+        path = match["path"]
+        if path.startswith("src/"):
+            path = f"{directory}/{path}"
+        diagnostics[path].append(int(match["line"]))
     related = sorted(path for path in files.related_files if path.endswith((".ts", ".tsx", ".js", ".jsx")))
     candidates = dict.fromkeys((*diagnostics, *entry_points, *related))
     sources, remaining = {}, 20000
+    index_budget = 2400
     for path in candidates:
         if path not in files.available_paths or not path.startswith(f"{directory}/src/"):
             continue
@@ -49,22 +76,43 @@ def implementation_sources(files, entry_points, feedback):
         if not target.is_file():
             continue
         content = read_source(target)
-        lines = content.splitlines(keepends=True)
         if len(content) <= min(5000, remaining):
             sources[path] = {"content": content, "writable": files.can_write(path)}
             files.supplied_contents[path] = content
             files.supplied_content_references[path] = f"current_sources[{path}]"
             remaining -= len(content)
         elif path in diagnostics:
+            lines = content.splitlines(keepends=True)
             excerpts = []
-            for number in dict.fromkeys(diagnostics[path]):
+            windows = []
+            for number in sorted(set(diagnostics[path])):
                 start, end = max(1, number - 8), min(len(lines), number + 8)
+                if start > end:
+                    continue
+                if windows and start <= windows[-1][1] + 1:
+                    first = windows[-1][0]
+                    if sum(map(len, lines[first - 1:end])) <= min(2500, remaining):
+                        windows[-1] = (first, end)
+                        continue
+                windows.append((start, end))
+            for start, end in windows:
                 excerpt = "".join(lines[start - 1:end])
                 if excerpt and len(excerpt) <= min(2500, remaining):
                     excerpts.append({"start_line": start, "end_line": end, "content": excerpt})
                     remaining -= len(excerpt)
             if excerpts:
                 sources[path] = {"excerpts": excerpts, "writable": files.can_write(path)}
+                digest = hashlib.sha256(content.encode()).hexdigest()
+                files.read_excerpts.setdefault(path, []).extend(
+                    {"sha256": digest, "start_line": item["start_line"], "end_line": item["end_line"]}
+                    for item in excerpts)
+        elif len(content) > LARGE_SOURCE and min(remaining, index_budget) >= 300:
+            # Avoid a discovery round for a large page, shell or handler.
+            entry = _index_source(files, path, content, "current_sources", min(800, remaining, index_budget))
+            if entry:
+                sources[path] = {**entry, "writable": files.can_write(path)}
+                remaining -= len(entry["line_index"])
+                index_budget -= len(entry["line_index"])
     return sources
 
 

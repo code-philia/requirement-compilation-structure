@@ -4,9 +4,9 @@ import inspect
 import json
 from copy import deepcopy
 from dataclasses import replace
-from .primitive_links import CONTRACT_FIELDS, LINK_INSTRUCTION
+from .primitive_links import CONTRACT_FIELDS, LINK_INSTRUCTION, reference_local_contracts
 from .design_evidence import visual_tools, check_required
-from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
+from infrastructure.stages.obligations import BACKEND_RULES, schema_context, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
@@ -175,6 +175,7 @@ class PrimitiveCompletionAgent(BaseAgent):
 
         # Build schema inventory
         prompt = {
+            **schema_context("database_schema", schema_inventory(self.schema, self.requirement, self.declared_primitives)),
             "task": "Complete primitives with Request/Response and Pre/Post conditions",
             "requirement": {
                 "id": self.requirement_id,
@@ -184,7 +185,6 @@ class PrimitiveCompletionAgent(BaseAgent):
             },
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
             "inherited_obligations": self.requirement.get("inherited_obligations", {}),
-            "database_schema": schema_inventory(self.schema, self.requirement, self.declared_primitives),
             "declared_primitives": self.declared_primitives,
             "instructions": [
                 "1. For each Declaration Stage primitive, add:",
@@ -204,8 +204,8 @@ class PrimitiveCompletionAgent(BaseAgent):
             prompt["visual_references"] = [{"reference": item["reference"], "name": item.get("name", "")}
                                            for item in self.images]
         if self.links:
-            prompt["related_design"] = self.links.context(
-                self.requirement_id, self.declared_primitives, include_instruction=False)
+            related = self.links.context(self.requirement_id, self.declared_primitives, include_instruction=False)
+            prompt["related_design"] = reference_local_contracts(related, self.declared_primitives, "declared_primitives")
         return prompt
 
     def propose_completion(self, task):

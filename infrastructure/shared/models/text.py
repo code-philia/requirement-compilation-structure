@@ -68,10 +68,16 @@ def reasoning_arguments(name, mode):
 def image_content(text, attachments):
     """User content carrying each compressed screenshot as image input beside the text."""
     parts = [{"type": "text", "text": text}]
+    # Preserve every local name and reference, even when two paths contain
+    # the same screenshot. Never merge similar pixels or distinct encodings.
+    groups = {}
     for item in attachments:
-        parts.append({"type": "text", "text": f"Reference image {item['id']} ({item['reference']}):"})
+        label = f"{item['id']} ({item['reference']})"
+        groups.setdefault((item["mime"], item["data"]), {})[label] = None
+    for (mime, data), labels in groups.items():
+        parts.append({"type": "text", "text": "Reference image " + " = ".join(labels) + ":"})
         parts.append({"type": "image_url", "image_url": {
-            "url": f"data:{item['mime']};base64,{item['data']}", "detail": "high"}})
+            "url": f"data:{mime};base64,{data}", "detail": "high"}})
     return parts
 
 

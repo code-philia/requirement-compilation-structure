@@ -32,6 +32,7 @@ def normalize_usage(usage):
             usage.get("prompt_cache_hit_tokens"),
             usage.get("cached_input_tokens"),
         ),
+        "image_input_tokens": count(details.get("image_tokens"), usage.get("image_input_tokens")),
         "output_tokens": count(
             usage.get("completion_tokens"), usage.get("output_tokens")
         ),

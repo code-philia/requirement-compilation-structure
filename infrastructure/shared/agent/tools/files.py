@@ -1,6 +1,7 @@
 """Workspace-relative file reading and exact local editing operations."""
 
 from infrastructure.shared.agent.files import EXCLUDED
+from infrastructure.shared.agent.source_index import LARGE_SOURCE, PREVIEW_STAGES, line_index, preview_end
 from infrastructure.utils.files import normalize_newlines, read_source
 from infrastructure.utils.paths import check_path_case, relative_path
 from difflib import get_close_matches, SequenceMatcher
@@ -37,7 +38,20 @@ def workspace_path(root, path):
     return current
 
 
-def read_file(files, path, start_line=1, end_line=None):
+def _covered(excerpts, digest, start, end):
+    """Only combine earlier reads from exactly the current file revision."""
+    for item in sorted(excerpts, key=lambda row: row["start_line"]):
+        if item.get("sha256") != digest:
+            continue
+        if item["start_line"] > start:
+            break
+        start = max(start, item["end_line"] + 1)
+        if start > end:
+            return True
+    return False
+
+
+def read_file(files, path, start_line=None, end_line=None):
     """Read the requested lines only; reading never expands the pinned source context."""
     target = files.path(path)
     if not files.can_read(path):
@@ -49,6 +63,9 @@ def read_file(files, path, start_line=1, end_line=None):
         suggested = get_close_matches(path, sorted(candidates), n=4, cutoff=0.45)
         message = "This file does not exist. Use a supplied path or one of the suggested existing files."
         raise FileToolError("FILE_NOT_FOUND", message, path, suggested_paths=suggested)
+    automatic = start_line is None and end_line is None and files.stage in PREVIEW_STAGES
+    if start_line is None:
+        start_line = 1
     if type(start_line) is not int or start_line < 1 or (end_line is not None and
             (type(end_line) is not int or end_line < start_line)):
         raise FileToolError("INVALID_LINE_RANGE", "Use positive, inclusive line numbers", path)
@@ -61,21 +78,36 @@ def read_file(files, path, start_line=1, end_line=None):
     reference = None
     if files.supplied_contents.get(path) == content:
         reference = getattr(files, 'supplied_content_references', {}).get(path, f"files[{path}]")
-    else:
-        for excerpt in files.read_excerpts.get(path, []):
-            if (excerpt["total_lines"] == len(lines) and excerpt["start_line"] <= start_line
-                    and excerpt["end_line"] >= last
-                    and excerpt["content"] == "".join(lines[excerpt["start_line"] - 1:excerpt["end_line"]])):
-                reference = f"earlier read_file result for {path}"
-                break
+    elif _covered(files.read_excerpts.get(path, []), digest, start_line, last):
+        reference = f"earlier source ranges for {path}"
+    elif automatic and len(content) > LARGE_SOURCE:
+        last = preview_end(lines, last)
+        if not last:
+            return {"path": path, "sha256": digest, "total_lines": len(lines), "partial": True,
+                    "writable": files.can_write(path), "line_index": line_index(lines),
+                    "next_action": "First line exceeds the preview limit. Request explicit start_line and end_line."}
+        if _covered(files.read_excerpts.get(path, []), digest, start_line, last):
+            reference = f"earlier preview for {path}"
     if reference:
+        partial = automatic and last < len(lines)
         return {"path": path, "cached": True, "context_reference": reference, "sha256": digest,
-            "next_action": "Reuse the unchanged supplied content at context_reference; no new file evidence.",
+            "partial": partial,
+            "next_action": ("Use explicit start_line and end_line for missing ranges." if partial else
+                            "Reuse the unchanged supplied content at context_reference; no new file evidence."),
             "start_line": start_line, "end_line": last, "total_lines": len(lines),
             "writable": files.can_write(path)}
     excerpt = {"path": path, "sha256": digest, "content": "".join(lines[start_line - 1:last]), "start_line": start_line,
         "end_line": last, "total_lines": len(lines), "writable": files.can_write(path)}
-    files.read_excerpts.setdefault(path, []).append(excerpt)
+    if automatic and last < len(lines):
+        excerpt["partial"] = True
+        indexed_digest, location = files.supplied_indexes.get(path, (None, None))
+        if indexed_digest == digest:
+            excerpt["index_reference"] = location
+        else:
+            excerpt["line_index"] = line_index(lines)
+        excerpt["next_action"] = "Partial preview. Read needed ranges by start_line and end_line together before editing."
+    files.read_excerpts.setdefault(path, []).append({
+        "sha256": digest, "start_line": start_line, "end_line": last})
     return excerpt
 
 

@@ -36,6 +36,11 @@ def totals():
         "priced_calls": 0,
         "input_tokens": 0,
         "cached_input_tokens": 0,
+        "image_requests": 0,
+        "image_attachments": 0,
+        "image_usage_calls": 0,
+        "image_input_tokens": 0,
+        "reasoning_tokens": 0,
         "output_tokens": 0,
         "total_tokens": 0,
         "model_seconds": 0,
@@ -46,6 +51,8 @@ def totals():
 
 def usage_snapshot(stats):
     result = dict(stats)
+    if stats["image_usage_calls"] < stats["image_requests"]:
+        result["image_input_tokens"] = None
     result["cost_complete"] = stats["calls"] == stats["priced_calls"]
     if stats["calls"] and not stats["priced_calls"]:
         result["cost_cny"] = None
@@ -326,7 +333,7 @@ def model_started(call_id, model, base_url):
     )
 
 
-def model_finished(call_id, model, usage, seconds, status="GREEN", error=None):
+def model_finished(call_id, model, usage, seconds, status="GREEN", error=None, *, image_count=0):
     run = _run.get()
     if run is None:
         return
@@ -340,6 +347,12 @@ def model_finished(call_id, model, usage, seconds, status="GREEN", error=None):
         for target in targets:
             target["calls"] += 1
             target["model_seconds"] += seconds
+            if image_count:
+                target["image_requests"] += 1
+                target["image_attachments"] += image_count
+                if normalized["image_input_tokens"] is not None:
+                    target["image_usage_calls"] += 1
+                    target["image_input_tokens"] += normalized["image_input_tokens"]
             if (
                 normalized["input_tokens"] is not None
                 and normalized["output_tokens"] is not None
@@ -348,6 +361,7 @@ def model_finished(call_id, model, usage, seconds, status="GREEN", error=None):
             for name in (
                 "input_tokens",
                 "cached_input_tokens",
+                "reasoning_tokens",
                 "output_tokens",
                 "total_tokens",
             ):
@@ -367,6 +381,7 @@ def model_finished(call_id, model, usage, seconds, status="GREEN", error=None):
         status=status,
         seconds=seconds,
         usage=normalized,
+        image_attachments=image_count,
         cost_cny=amount,
         currency="CNY",
         price=run["prices"].get(model),

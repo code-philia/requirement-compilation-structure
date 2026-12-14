@@ -5,7 +5,7 @@ from copy import deepcopy
 import re
 from .primitive_links import LINK_INSTRUCTION, ROUTE_RULES, check_host_route
 from .design_evidence import visual_tools
-from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
+from infrastructure.stages.obligations import BACKEND_RULES, schema_context, schema_inventory
 from infrastructure.shared.agent import BaseAgent, AgentTool
 from infrastructure.shared.models.text import TextModel
 from infrastructure.stages.database.obligations.records import check_symbols
@@ -143,6 +143,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
 
         req_obligation = self.requirement.get("db_obligation", {})
         prompt = {
+            **schema_context("database_schema", schema_inventory(self.schema, self.requirement)),
             "task": "Declare API and DB Access primitives with signatures and obligations",
             "requirement": {
                 "id": self.requirement_id,
@@ -156,7 +157,6 @@ class PrimitiveDeclarationAgent(BaseAgent):
             },
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
             "inherited_obligations": self.requirement.get("inherited_obligations", {}),
-            "database_schema": schema_inventory(self.schema, self.requirement),
             "instructions": [
                 "1. Analyze each step (Given/When/Then) and its obligations",
                 "2. Declare API primitives with HTTP method + path",

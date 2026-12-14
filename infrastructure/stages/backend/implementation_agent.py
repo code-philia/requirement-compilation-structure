@@ -2,10 +2,11 @@
 
 import json
 from pathlib import Path
-from infrastructure.stages.obligations import BACKEND_RULES, schema_inventory
+from infrastructure.stages.obligations import BACKEND_RULES, schema_context, schema_inventory
 from infrastructure.config import load_compiler_config
+from infrastructure.stages.backend.primitive_links import reference_local_contracts
 from infrastructure.shared.agent import AgentTool, BaseAgent, AgentLoopExhausted
-from infrastructure.shared.agent.context import implementation_sources, inline_sources
+from infrastructure.shared.agent.context import implementation_sources, inline_sources, suite_source_index
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
@@ -46,8 +47,9 @@ reads and writes aligned with each primitive's obligations and wire its declared
 - Read the schema and database client as evidence. Put new query helpers in writable API
   or service modules. Leave database-owned SQL, frontend code and workspace build configuration
   to their respective stages.
-- Use http_test_sources for request fixtures and expectations. Read any remaining http_tests
-  by path. If a test was revised during repair, read the updated file.
+- Use http_test_sources for fixtures and expectations. For larger suites use http_test_index
+  to read the actual assertions and setup by range, including rejection paths. Case titles alone
+  cannot establish behavior. If a test was revised during repair, read the updated file.
   Test files and compiler-owned test helpers remain read-only across implementation rounds.
   Preserve their files and imports.
 - Submit the current edits with finish_implementation for host validation. In a
@@ -98,12 +100,15 @@ class BackendImplementationAgent(BaseAgent):
         """Build implementation task prompt."""
         file_scope = self.file_tools.scope_state()
         existing_files = file_scope.pop("existing_files")
+        source = dict(self.source_context)
+        if related := source.get("related_design"):
+            source["related_design"] = reference_local_contracts(related, self.primitives, "primitives")
         prompt = {
+            **schema_context("database_schema", schema_inventory(self.schema, self.source_context, self.primitives)),
             "task": f"Implement backend APIs for {self.source_context.get('name') or self.requirement_id}",
             "requirement_id": self.requirement_id,
-            "requirement_source": self.source_context,
+            "requirement_source": source,
             "primitives": self.primitives,
-            "database_schema": schema_inventory(self.schema, self.source_context, self.primitives),
             "file_scope": file_scope,
             "existing_files": {path: {"writable": self.file_tools.can_write(path)}
                                for path in existing_files},
@@ -120,6 +125,8 @@ class BackendImplementationAgent(BaseAgent):
             if task.get("http_tests"):
                 prompt["http_test_sources"] = inline_sources(
                     self.file_tools, task["http_tests"], field="http_test_sources", limit=16000)
+                if index := suite_source_index(self.file_tools, task["http_tests"]):
+                    prompt["http_test_index"] = index
         if self.source_context.get("authorization_matrix"):
             helper = protected_api_contract(self.output_dir)["enabled"]
             prompt["authorization_integration"] = (
@@ -341,7 +348,7 @@ class BackendImplementationAgent(BaseAgent):
             "Continue the current implementation using the investigation and edits above. "
             "Read a file again only if you need missing or updated evidence. "
             "Make the relevant backend corrections and call finish_implementation.\n\n"
-            + json.dumps(feedback, ensure_ascii=False, indent=2)
+            + json.dumps(feedback, ensure_ascii=False, separators=(",", ":"))
         )
         if feedback.get("type") != "http_test_error":
             return message
@@ -353,7 +360,7 @@ class BackendImplementationAgent(BaseAgent):
             evidence = locations.context([{"requirement_id": self.requirement_id, "primitive": primitive}
                                           for primitive in self.primitives])
             message += "\nCurrent route and DB source locations: " + json.dumps(
-                evidence["primitives"], ensure_ascii=False)
+                evidence["primitives"], ensure_ascii=False, separators=(",", ":"))
             budget = 6000
             for ref, excerpt in evidence["excerpts"].items():
                 text = str(excerpt)[:min(1600, budget)]
@@ -364,8 +371,9 @@ class BackendImplementationAgent(BaseAgent):
         remaining = 10_000 if cases else 16_000
         workspace = self.output_dir.resolve()
         files = feedback.get("http_tests", [])
+        tools = getattr(self, "file_tools", None)
         targets = [(case["file"], case["line"]) for case in cases if case["file"] in files]
-        for relative, line in targets or [(name, None) for name in files]:
+        for relative, line in dict.fromkeys(targets or [(name, None) for name in files]):
             path = workspace / relative
             try:
                 if not path.resolve().is_relative_to(workspace):
@@ -378,11 +386,16 @@ class BackendImplementationAgent(BaseAgent):
                         content = source.read(remaining + 1)
             except (OSError, UnicodeError):
                 continue
-            # Keep precise failure excerpts. An unchanged complete suite is already
-            # available in the initial task, even after history compaction.
-            if not line and len(content) <= remaining and self.file_tools.supplied_contents.get(relative) == content:
-                message += f"\nUnchanged test source already supplied in http_test_sources[{relative}]."
-                continue
+            # An exact excerpt in the pinned suite needs only a line pointer.
+            # Check the actual current text because the test author can revise it.
+            pinned = tools.supplied_contents.get(relative) if tools else None
+            if pinned is not None:
+                if line:
+                    pinned = "".join(pinned.splitlines(keepends=True)[max(0, line - 3):line + 40])[:3500]
+                if content and pinned == content and (line or len(content) <= remaining):
+                    where = f" at line {line}" if line else ""
+                    message += f"\nUnchanged test source already supplied in http_test_sources[{relative}]{where}."
+                    continue
             location = f"{relative}:{line}, excerpt" if line else relative
             message += f"\n\nRead-only HTTP test source ({location}):\n{content[:remaining]}"
             if len(content) > remaining:
