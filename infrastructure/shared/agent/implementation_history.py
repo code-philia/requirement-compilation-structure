@@ -120,7 +120,7 @@ def _weight(message):
     return len(json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode())
 
 
-def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYTES):
+def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYTES, inspected=None):
     """Keep intent, the latest validation and a suffix of whole tool turns."""
     tool_cost = sum(map(_weight, definitions))
     budget = limit - tool_cost
@@ -146,6 +146,16 @@ def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYT
     notice = {"role": "user", "content":
         "Earlier tool turns archived. Saved edits supersede initial sources. Read current ranges as needed. "
         "Changed files: " + ", ".join(paths)}
+    # Carry progress even when an entire exploration cycle falls out of the window.
+    notes = []
+    if len(messages) > 2 and str(messages[2].get("content", "")).startswith("Batch "):
+        notes.append(messages[2]["content"][:800])
+    if inspected:
+        notes.append("Already inspected (lines). Avoid repeating discovery. Read exact missing ranges only: " +
+                     ", ".join(f"{p}:{'/'.join(spans)}" for p, spans in reversed(inspected.items())))
+    if notes:
+        extra = "\n" + "\n".join(notes)
+        notice["content"] += extra[:max(0, min(1800, budget // 24))]
     budget -= _weight(notice)
     end = len(messages)
     start = (latest + 1) if latest is not None else 2
@@ -155,13 +165,29 @@ def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYT
             i -= 1
         cost = sum(sizes[i:end])
         if cost > budget:
-            if end == len(messages):
-                # Even a single tool turn can return many large files. Its full
-                # evidence remains retrievable, without orphaning tool call IDs.
-                key = f"turn-{end}"
-                # Expose only tool results, never provider metadata or assistant reasoning.
-                sections[key] = [item["content"] for item in messages[i:end] if item["role"] == "tool"]
-                notice["content"] += f". Last exchange exceeds budget. Use read_context('{key}') for its results."
+            if not any(m.get("role") == "assistant" for m in messages[end:]):
+                # Preserve native calls and small results. Page only the largest tool
+                # bodies, retaining their identities and the most recent diagnostics.
+                tail = messages[i:end]
+                for j in sorted(range(len(tail)), key=lambda n: sizes[i + n], reverse=True):
+                    item = tail[j]
+                    if item["role"] != "tool" or sizes[i + j] < 600:
+                        continue
+                    key = f"result-{i+j}"
+                    sections[key] = [item["content"]]
+                    tail[j] = {**item, "content": json.dumps({"read_context": key,
+                        "bytes": sizes[i + j], "instruction": "Read only if needed for the next edit."})}
+                    cost += _weight(tail[j]) - sizes[i + j]
+                    if cost <= budget:
+                        messages = messages[:i] + tail + messages[end:]
+                        end = i
+                        break
+                else:
+                    for archived in range(i, end):
+                        sections.pop(f"result-{archived}", None)
+                    key = f"turn-{end}"
+                    sections[key] = [item["content"] for item in messages[i:end] if item["role"] == "tool"]
+                    notice["content"] += f". Last exchange exceeds budget. Use read_context('{key}') for its results."
             break
         budget -= cost
         end = i

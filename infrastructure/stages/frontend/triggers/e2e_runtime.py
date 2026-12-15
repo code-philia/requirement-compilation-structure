@@ -7,13 +7,14 @@ assertions are generated separately."""
 
 import json
 
-from infrastructure.stages.frontend.browser import publish_chromium_resolver
+from infrastructure.stages.frontend.browser import CHROMIUM_RESOLVER, publish_chromium_resolver
 from infrastructure.utils.files import save_text
 
 CONFIG = "frontend/playwright.e2e.config.ts"
 FIXTURE = "frontend/tests/e2e/support/context.ts"
 RUNNER = "frontend/scripts/test-e2e.mjs"
 VITE_CONFIG = "frontend/vite.e2e.config.ts"
+RUNTIME_FILES = (CONFIG, RUNNER, VITE_CONFIG, CHROMIUM_RESOLVER)
 
 CONFIG_SOURCE = '''import { defineConfig, type PlaywrightTestConfig } from "@playwright/test";
 import { findChromium } from "./scripts/resolve-chromium.mjs";

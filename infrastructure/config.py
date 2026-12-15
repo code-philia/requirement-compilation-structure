@@ -18,6 +18,7 @@ class CompilerConfig:
     verifier_mode: str = "audit"
     ui_binding_batch_size: int = 1
     requirement_batch_size: int = 1
+    implementation_batch_turns: int = 80
 
     def repair_budgets(self) -> dict[str, int]:
         return {
@@ -42,6 +43,11 @@ def load_compiler_config() -> CompilerConfig:
         settings = config.get(section)
         if not isinstance(settings, dict):
             raise ValueError(f"Compiler config.toml must contain a [{section}] table")
+        if section == "implementation":
+            turns = settings.pop("implementation_batch_turns", 80)
+            if type(turns) is not int or turns < 1:
+                raise ValueError("implementation_batch_turns must be positive")
+            values["implementation_batch_turns"] = turns
         if section == "design":
             size = settings.pop("ui_binding_batch_size", 1)
             if type(size) is not int or size not in (1, 2):

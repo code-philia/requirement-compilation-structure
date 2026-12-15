@@ -192,6 +192,8 @@ class ImplementationContext:
         self.index = 0
         self.repair = repair
         self.submitted = 0
+        self.turns = []
+        self.inspected = {}
         if len(self.batches) > 1:
             for i, batch in enumerate(self.batches, 1):
                 self.sections[f"batch-{i}"] = _detail(batch)
@@ -301,11 +303,113 @@ class ImplementationAgent(BaseAgent):
 
     def request_messages(self, definitions):
         messages = bounded_history(super().request_messages(definitions), definitions,
-                                   self.file_tools, self.context.sections)
+                                   self.file_tools, self.context.sections, inspected=self.context.inspected)
         # History compression itself can create a section on any turn.
         if not self.context.sections:
             definitions[:] = [tool for tool in definitions if tool["function"]["name"] != "read_context"]
         return messages
+
+    def _track_files(self, calls, results):
+        wrote = False
+        for call, record in zip(calls, results):
+            if call.function.name not in ("edit_file", "read_file"):
+                continue
+            result = json.loads(record["content"])
+            if not result.get("ok"):
+                continue
+            data = result.get("result")
+            if not isinstance(data, dict) or not (path := data.get("path")):
+                continue
+            if call.function.name == "edit_file":
+                self.context.inspected.pop(path, None)
+                wrote = True
+            elif "content" in data:
+                span = f"{data.get('start_line', 1)}-{data.get('end_line', '?')}"
+                spans = self.context.inspected.pop(path, [])
+                self.context.inspected[path] = list(dict.fromkeys([span, *spans]))[:3]
+        return wrote
+
+    def _reset_history(self):
+        self.messages = self.messages[:2]
+        self.file_tools.read_excerpts.clear()
+        self.file_tools.discovery_cache.clear()
+        for key in list(self.context.sections):
+            if key.startswith(("turn-", "result-", "feedback-")):
+                del self.context.sections[key]
+
+    def resume_batch(self, feedback, *, console, max_turns):
+        """Recover an interrupted submission without switching to repair-only focus."""
+        self._refresh_task()
+        self._reset_history()
+        self.messages.append({"role": "user", "content":
+            "Latest host validation failure. Continue the interrupted batch. Preserve saved edits. Fix build errors first, then complete "
+            "the focused records and call finish_implementation.\n" + encode(feedback)})
+        return self.run({}, console=console, max_turns=max_turns, continuing=True)
+
+    def implementation_loop(self, max_turns=None, tool_choice="auto", *, continuing=False):
+        """Each submission unlocks the next batch's own budget. Repairs stay focused."""
+        ctx = self.context
+        source = ctx.primary.get("requirement", ctx.primary.get("requirement_source", {}))
+        steps = source.get("scenario_steps") or source.get("steps") or []
+        base = self.max_turns
+        count = len(ctx.batches)
+        bonus = 0 if ctx.repair else min(base * count, max(0, len(steps) - 1) * (base // 8))
+        while True:
+            index = ctx.index
+            limit = base + bonus // count + int(index < bonus % count)
+            if max_turns is not None:
+                # An explicit invocation cap overrides the dynamic defaults.
+                limit = max_turns
+                if limit <= 0:
+                    return f"Reached maximum turns before batch {index + 1}/{count}"
+            usage = {"batch": index + 1, "limit": limit, "used": 0}
+            if not ctx.repair:
+                ctx.turns.append(usage)
+            idle = quiet = 0
+            seen_reads = set()
+            for turn in range(limit):
+                usage["used"] = turn + 1
+                if max_turns is not None:
+                    max_turns -= 1
+                message = self.step(tool_choice=tool_choice)
+                if not message.tool_calls:
+                    idle += 1
+                    if idle >= 2:
+                        return "Agent stopped before finish_implementation"
+                    self.messages.append({"role": "user", "content":
+                        "This batch still needs submission. Continue with tools or call finish_implementation now."})
+                    continue
+                idle = 0
+                results = self.execute_tools(message)
+                wrote = self._track_files(message.tool_calls, results)
+                if self.implementation_complete:
+                    return None
+                if ctx.index != index:
+                    # A fresh user task follows a completed tool exchange. Never replay
+                    # stale reads or leave a tool result without its assistant call.
+                    self._reset_history()
+                    if continuing:
+                        # Only the interrupted batch uses the repair allowance.
+                        max_turns = None
+                    self.messages.append({"role": "user", "content":
+                        f"Batch {index + 1} submitted. Implement batch {ctx.index + 1}/{count} now. "
+                        "Keep saved edits. Previous submission: " + self.batch_summaries[-1][:700]
+                        + "\nChanged files: " + ", ".join(sorted(self.file_tools.changed_paths))[:1500]})
+                    break
+                if wrote:
+                    seen_reads.clear()
+                quiet = 0 if wrote else quiet + 1
+                reads = {(call.function.name, getattr(call.function, "arguments", ""))
+                         for call in message.tool_calls if call.function.name in ("read_file", "search_files", "list_files")}
+                repeated = bool(reads) and reads <= seen_reads
+                seen_reads.update(reads)
+                if quiet and (quiet % 6 == 0 or (quiet == 4 and repeated)):
+                    usage["discovery_reminders"] = usage.get("discovery_reminders", 0) + 1
+                    self.messages.append({"role": "user", "content":
+                        f"{quiet} turns without a saved edit. Stop broad discovery. Implement the next concrete "
+                        "change now, or submit if already covered. Read only missing symbols or exact edit ranges."})
+            else:
+                return f"Reached maximum {limit} turns for batch {index + 1}/{count}"
 
     def next_batch(self, summary):
         if self.context.advance():

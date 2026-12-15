@@ -34,3 +34,19 @@ def repair_once(agent, feedback, *, root, layer, console, max_turns, retry=False
     changed = (result.get("dependencies_installed") or result["status"] == "ERROR"
                or before != repair_inputs(root, layer))
     return result, changed
+
+
+def recover_batches(agent, result, *, check, counts, budgets, console, max_turns):
+    """Salvage partial edits before rollback. A build alone never completes a batch."""
+    if not result.get("pending_batches") or not (result.get("changed_paths") or result.get("changed_files")):
+        return result
+    while counts["build"] < budgets["build"]:
+        failure = check()
+        if not failure:
+            break
+        counts["build"] += 1
+        before = repair_inputs(agent.output_dir, agent.file_tools.scope[0])
+        result = agent.resume_batch(failure, console=console, max_turns=max_turns)
+        if not result.get("pending_batches") or before == repair_inputs(agent.output_dir, agent.file_tools.scope[0]):
+            break
+    return result

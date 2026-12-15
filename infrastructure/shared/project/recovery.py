@@ -129,7 +129,11 @@ class ApplicationRecovery:
             return result
         accepted = read_artifact(self.snapshot, "manifest.json")
         stage = label.split("/", 1)[0]
+        from infrastructure.stages.frontend.triggers.e2e_runtime import RUNTIME_FILES
+
         def owned(relative):
+            if relative in RUNTIME_FILES:
+                return False
             if stage == "implement_frontend":
                 return relative.startswith("frontend/") or relative == "package-lock.json"
             if stage == "implement_backend":

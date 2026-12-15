@@ -234,7 +234,7 @@ class FrontendImplementationAgent(ImplementationAgent):
         self.api_implementations = api_implementations or {}
         self.design_warnings = design_warnings or []
         self.acceptance_specs = acceptance_specs or []
-        self.max_turns = load_compiler_config().agent_max_turns if max_turns is None else max_turns
+        self.max_turns = load_compiler_config().implementation_batch_turns if max_turns is None else max_turns
 
         self.frontend_dir = output_dir / "frontend"
         self.src_dir = self.frontend_dir / "src"
@@ -599,18 +599,15 @@ class FrontendImplementationAgent(ImplementationAgent):
                 messages = [messages[0], {**messages[1], "content": parts[0]["text"] + "\n" + note}, *messages[2:]]
         return messages
 
-    def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False) -> dict:
+    def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False, continuing=False) -> dict:
         """Run implementation or append validation feedback to its current session."""
-        max_turns = self.max_turns if max_turns is None else max_turns
         self.implementation_complete = False
         self.code_files = []
         self.dependencies_installed = False
         self.build_repair = task.get("type") == "build_error" or task.get("status") == "BUILD_FAILED"
 
         try:
-            status = "EXHAUSTED"
-            error_message = f"Reached maximum turns ({max_turns})"
-            if resume:
+            if resume and not continuing:
                 if not self.messages:
                     raise RuntimeError("Start frontend implementation before resuming it")
                 self.focus_repair(task)
@@ -619,25 +616,20 @@ class FrontendImplementationAgent(ImplementationAgent):
                     "Latest host validation failure. Continue the current implementation, preserve the supplied "
                     "tests, and submit edits for validation.\n\n" + json.dumps(task, ensure_ascii=False, separators=(",", ":"))
                 )})
-            else:
+            elif not continuing:
                 self.start(task)
-            for _ in range(max_turns):
-                message = self.step()
-                if not message.tool_calls:
-                    status = "INCOMPLETE"
-                    error_message = "Agent stopped before finish_implementation"
-                    break
-                self.execute_tools(message)
-                if self.implementation_complete:
-                    return {"status": "COMPLETE", "code_files": self.code_files, "summary": self.submission_summary,
-                            "implementation_batches": self.context.progress(),
-                            "changed_paths": sorted(self.file_tools.changed_paths), "fix_attempts": self.fix_attempts,
-                            "dependencies_installed": self.dependencies_installed}
+            error_message = self.implementation_loop(max_turns, continuing=continuing)
+            if not error_message:
+                return {"status": "COMPLETE", "code_files": self.code_files, "summary": self.submission_summary,
+                        "implementation_batches": self.context.progress(), "batch_turns": self.context.turns,
+                        "changed_paths": sorted(self.file_tools.changed_paths), "fix_attempts": self.fix_attempts,
+                        "dependencies_installed": self.dependencies_installed}
+            status = "EXHAUSTED" if error_message.startswith("Reached maximum") else "INCOMPLETE"
             changed = sorted(self.file_tools.changed_paths)
             return {
                 "status": status,
                 "error": error_message,
-                "implementation_batches": self.context.progress(),
+                "implementation_batches": self.context.progress(), "batch_turns": self.context.turns,
                 "pending_batches": self.context.pending,
                 "code_files": changed,
                 "changed_paths": changed,

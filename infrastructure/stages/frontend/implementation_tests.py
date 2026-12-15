@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from infrastructure.shared.project.dependencies import install_dependencies
+from infrastructure.stages.frontend.triggers.e2e_runtime import RUNTIME_FILES
 from infrastructure.stages.frontend.source_tests import SourceTests, SourceE2EChecks, prepare_source_e2e
 
 
@@ -58,6 +59,8 @@ class FrontendImplementationWithTests:
         # Keep all bound files selected, even when probing an intermediate repair.
         fail_fast = fail_fast and len(paths) == 1
         try:
+            if any(not (self.output_dir / path).is_file() for path in RUNTIME_FILES):
+                prepare_source_e2e(self.output_dir)
             result = self.test_checks.tests(paths, fail_fast=True) if fail_fast else self.test_checks.tests(paths)
         except Exception as error:
             return {"status": "EXECUTION_FAILED", "failed": 0, "total": 0,

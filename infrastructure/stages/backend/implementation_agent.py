@@ -82,7 +82,7 @@ class BackendImplementationAgent(ImplementationAgent):
         self.primitives = primitives
         self.schema = schema
         self.output_dir = output_dir
-        self.max_turns = load_compiler_config().agent_max_turns if max_turns is None else max_turns
+        self.max_turns = load_compiler_config().implementation_batch_turns if max_turns is None else max_turns
         self.check_types = check_types
         self.source_only = False
         self.source_context = source_context or {}
@@ -234,7 +234,7 @@ class BackendImplementationAgent(ImplementationAgent):
             tools.extend(self.design_links.tools(self.requirement_id, allow_updates=False))
         return tools
 
-    def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False) -> dict:
+    def run(self, task: dict, console=None, max_turns: int = None, *, resume: bool = False, continuing=False) -> dict:
         """Run implementation process.
 
         Args:
@@ -246,8 +246,6 @@ class BackendImplementationAgent(ImplementationAgent):
         Returns:
             Implementation status and changed files for host validation
         """
-        if max_turns is None:
-            max_turns = self.max_turns
         self.implementation_complete = False
         self.code_files = []
         self.last_diagnostics = ""
@@ -259,12 +257,12 @@ class BackendImplementationAgent(ImplementationAgent):
             )
 
         try:
-            self.run_loop(task, max_turns=max_turns, resume=resume)
+            self.run_loop(task, max_turns=max_turns, resume=resume, continuing=continuing)
         except AgentLoopExhausted as error:
             if not self.implementation_complete:
                 return {
                     "status": "INCOMPLETE",
-                    "implementation_batches": self.context.progress(),
+                    "implementation_batches": self.context.progress(), "batch_turns": self.context.turns,
                     "pending_batches": self.context.pending,
                     "error": str(error),
                     "diagnostics": self.last_diagnostics,
@@ -274,7 +272,7 @@ class BackendImplementationAgent(ImplementationAgent):
         result = {
             "status": "COMPLETE",
             "requirement_id": self.requirement_id,
-            "implementation_batches": self.context.progress(),
+            "implementation_batches": self.context.progress(), "batch_turns": self.context.turns,
             "code_files": self.code_files,
             "changed_files": sorted(self.file_tools.changed_paths),
             "summary": self.submission_summary,
@@ -289,45 +287,17 @@ class BackendImplementationAgent(ImplementationAgent):
         return result
 
     def run_loop(self, input: dict, *, max_turns: int | None = None, tool_choice: str | dict = "auto",
-                 resume: bool = False):
+                 resume: bool = False, continuing=False):
         """Execute implementation loop until finish_implementation is called."""
-        max_turns = self.max_turns if max_turns is None else max_turns
-        if resume:
+        if resume and not continuing:
             if not self.messages:
                 raise RuntimeError("Start backend implementation before resuming it")
             self.focus_repair(input)
             self.messages.append({"role": "user", "content": self._repair_message(input)})
-        else:
+        elif not continuing:
             self.start(input)
-        idle = 0
-        for turn in range(max_turns):
-            if self.implementation_complete:
-                return
-
-            message = self.step(tool_choice=tool_choice)
-
-            if not message.tool_calls:
-                idle += 1
-                if idle >= 2:
-                    raise AgentLoopExhausted("Implementation agent stopped without calling finish_implementation")
-                self.messages.append({"role": "user", "content":
-                    "Continue with native tools: batch the remaining edits, or call finish_implementation for typecheck feedback."})
-                continue
-
-            idle = 0
-            results = self.execute_tools(message)
-
-            if self.implementation_complete:
-                if (message.tool_calls[-1].function.name == "finish_implementation"
-                        and all(json.loads(record["content"])["ok"] for record in results)):
-                    return
-                self.implementation_complete = False
-                self.messages.append({"role": "user", "content":
-                    "Resolve failed edits and make finish_implementation the last call in the batch."})
-
-        raise AgentLoopExhausted(
-            f"Implementation loop reached maximum {max_turns} turns"
-        )
+        if reason := self.implementation_loop(max_turns, tool_choice, continuing=continuing):
+            raise AgentLoopExhausted(reason)
 
     def _repair_message(self, feedback: dict) -> str:
         message = (

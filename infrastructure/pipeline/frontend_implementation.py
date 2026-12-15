@@ -14,7 +14,7 @@ from infrastructure.shared.models.text import ModelRequestError
 from infrastructure.shared.project.build_cache import WorkspaceBuildCache
 from infrastructure.shared.project.recovery import ApplicationRecovery, verify_application
 from infrastructure.stages.obligations import field_evidence
-from infrastructure.shared.agent.repair import repair_once
+from infrastructure.shared.agent.repair import recover_batches, repair_once
 from infrastructure.stages.regression import repair_regressions
 from infrastructure.stages.verifier import ReviewGate, review_task, review_summary, repair_feedback as review_feedback
 from infrastructure.config import CompilerConfig, load_compiler_config
@@ -121,6 +121,8 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         Implementation report with status for each requirement
     """
     settings = compiler_config or load_compiler_config()
+    invocation_limit = max_turns
+    batch_turns = settings.implementation_batch_turns if max_turns is None else max_turns
     max_turns = settings.agent_max_turns if max_turns is None else max_turns
     output_dir = arc_dir.parent.resolve()
     builds = builds or WorkspaceBuildCache(output_dir)
@@ -292,12 +294,16 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         budgets["obligation"] = max_obligation_iterations
     report["repair_budgets"] = budgets
     report["agent_max_turns"] = max_turns
+    report["implementation_batch_turns"] = batch_turns
     checkpoint()
 
     console.show('Frontend Implementation | Preparing tests', 'Setting up E2E test environment')
     test_manager = FrontendImplementationWithTests(input_dir, output_dir, arc_dir, tree)
     try:
         report["test_preparation"] = test_manager.prepare_tests()
+        if report["test_preparation"].get("test_count"):
+            report["test_preparation"]["checkpoint"] = ApplicationRecovery(output_dir, builds).checkpoint(
+                f"{STAGE}/tests", restore=False)
     except Exception as error:
         report["test_preparation"] = {"status": "FAILED", "error": str(error)}
         test_manager.preparation_error = str(error)
@@ -425,7 +431,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             image_records=images,
             shared_layout=layout_context,
             acceptance_specs=test_manager.prompt_specs(rid),
-            max_turns=max_turns
+            max_turns=batch_turns
         )
 
         return agent, requires_layout, contracts
@@ -460,10 +466,19 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 repair_feedback["continue"] = "Inspect existing code, keep working edits and finish this requirement."
                 if retained:
                     repair_feedback["retained_files"] = sorted(retained)
-            result = agent.run(repair_feedback, console=console, max_turns=max_turns)
+            result = agent.run(repair_feedback, console=console, max_turns=invocation_limit)
 
+            repairs = entry["repair_iterations"] = dict.fromkeys(budgets, 0)
+
+            def interrupted_build():
+                build = check_build(requires_layout)
+                return _build_feedback(build) if build["status"] != "PASSED" else None
+
+            result = recover_batches(agent, result, check=interrupted_build, counts=repairs,
+                                     budgets=budgets, console=console, max_turns=max_turns)
             if "implementation_batches" in result:
                 entry["implementation_batches"] = result["implementation_batches"]
+                entry["batch_turns"] = result.get("batch_turns", [])
             changed_paths.update(result.get("changed_paths", []))
             entry["status"] = result["status"]
             if result.get("summary"):
@@ -475,7 +490,6 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     entry["agent_handoff"] = {"status": result["status"], "reason": result["error"]}
                     console.show(f'Frontend Implementation | {rid} - Validating retained edits',
                                  result["error"])
-                repairs = entry["repair_iterations"] = dict.fromkeys(budgets, 0)
                 session_exhausted = False
                 test_result = chain = None
                 while True:
@@ -514,7 +528,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                         else:
                             layer, status = "test", _e2e_status(test_result)
                             entry["status"] = status
-                            if report["test_preparation"]["status"] == "FAILED":
+                            if outcome == "EXECUTION_FAILED" or report["test_preparation"]["status"] == "FAILED":
                                 break
                             chain = inspect_chain(output_dir, contracts, test_result, retained | changed_paths)
                             entry["integration_diagnostics"] = report_chain(chain)
@@ -576,7 +590,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             elif result["status"] == "EXHAUSTED":
                 entry["error"] = result.get("error", "Max turns reached")
                 console.show(f'Frontend Implementation | {rid} - EXHAUSTED',
-                            f'Reached max turns ({max_turns})')
+                            entry["error"])
             else:
                 entry["error"] = result.get("error", "Unknown error")
                 entry["traceback"] = result.get("traceback")

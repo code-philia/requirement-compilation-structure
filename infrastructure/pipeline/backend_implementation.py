@@ -11,7 +11,7 @@ from infrastructure.stages.backend.implementation_agent import BackendImplementa
 from infrastructure.stages.backend.testing import BackendChecks, diagnose_test_defects, require_green
 from infrastructure.stages.backend.test_generation_agent import BackendTestGenerationAgent, api_primitives
 from infrastructure.stages.backend.obligation_verifier import verify_all_obligations
-from infrastructure.shared.agent.repair import repair_once
+from infrastructure.shared.agent.repair import recover_batches, repair_once
 from infrastructure.stages.regression import repair_regressions
 from infrastructure.stages.verifier import ReviewGate, repair_feedback, review_summary
 from infrastructure.stages.backend.check_cache import BackendCheckCache
@@ -54,6 +54,8 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                       max_test_fix_iterations=None, compiler_config: CompilerConfig | None = None, builds=None):
     """Generate the HTTP suite before implementation and apply a separate repair budget per gate."""
     settings = compiler_config or load_compiler_config()
+    invocation_limit = max_turns
+    batch_turns = settings.implementation_batch_turns if max_turns is None else max_turns
     max_turns = settings.agent_max_turns if max_turns is None else max_turns
     max_test_generation_attempts = settings.design_repair_iterations + 1 if max_test_generation_attempts is None else max_test_generation_attempts
     output = arc_dir.parent.resolve()
@@ -246,6 +248,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         'stage': STAGE,
         'repair_budgets': budgets,
         'agent_max_turns': max_turns,
+        'implementation_batch_turns': batch_turns,
         'status': 'IMPLEMENTING',
         'requirements': {},
         'order': list(order),
@@ -289,15 +292,24 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
 
         try:
             generate_tests(rid, primitives, entry)
-            agent = make_agent(rid, primitives, max_turns=max_turns)
+            agent = make_agent(rid, primitives, max_turns=batch_turns)
             suite = {"http_tests": entry["test_generation"]["files"]}
-            result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=max_turns)
+            result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=invocation_limit)
+            repairs = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
+            entry["repair_iterations"] = repairs
+
+            def interrupted_build():
+                for check in (check_types, cached.build):
+                    build = check()
+                    if build["returncode"]:
+                        return {"type": "build_error", "diagnostics": build["output"][-8000:]}
+
+            result = recover_batches(agent, result, check=interrupted_build, counts=repairs,
+                                     budgets=budgets, console=console, max_turns=max_turns)
             entry.update(result)
             if result.get("pending_batches"):
                 entry["status"] = "INCOMPLETE"
             elif result["status"] in {"COMPLETE", "INCOMPLETE", "EXHAUSTED"}:
-                repairs = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
-                entry["repair_iterations"] = repairs
                 remaining = {layer: max(0, limit - repairs[layer]) for layer, limit in budgets.items()}
                 pending = None
                 while True:
