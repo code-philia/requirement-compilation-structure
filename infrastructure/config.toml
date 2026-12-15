@@ -18,10 +18,11 @@ obligation_repair_iterations = 5
 # backend tests consume an independent test-authoring counter with this same limit.
 test_repair_iterations = 5
 
-# Model/tool rounds per agent invocation for design, implementation, repairs, backend
-# test authoring and end-of-stage repairs. One model response can batch multiple tools.
-# This limit applies anew to each invocation, including when a conversation resumes.
-agent_max_turns = 40
+# Design, test authoring and repair invocations.
+agent_max_turns = 80
+# Initial implementation rounds per batch. Additional scenario steps increase the
+# requirement budget by 1/8 of this value each, up to twice the base total.
+implementation_batch_turns = 160
 
 [design]
 # Extra repair responses after an initial design attempt. Shared by database,
