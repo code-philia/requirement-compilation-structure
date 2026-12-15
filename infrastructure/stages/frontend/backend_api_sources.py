@@ -127,7 +127,7 @@ class BackendApiSources:
                 result.append(excerpt)
         return result
 
-    def locate(self, api_id, contracts):
+    def _routes(self, api_id, contracts):
         routes = list(self.registrations.get(api_id, []))
         relative_routes = []
         for contract in contracts:
@@ -142,15 +142,28 @@ class BackendApiSources:
                     for excerpt in self.routes.get(_route_key(method, path.removeprefix("/api")), []):
                         if excerpt not in relative_routes:
                             relative_routes.append(excerpt)
-        excerpts = []
-        for route in (routes or relative_routes)[:3]:
-            for excerpt in (route, *self._helpers(route)):
-                if excerpt not in excerpts:
-                    excerpts.append(excerpt)
         if routes:
             status = "LOCATED" if len(routes) == 1 else "MULTIPLE_MATCHES"
         else:
             status = "SOURCE_CANDIDATE" if relative_routes else "NOT_LOCATED"
+        return status, (routes or relative_routes)[:3]
+
+    def route_locations(self, apis):
+        """Only navigation hints for the test author. No helper expansion or implementation bodies."""
+        locations = {}
+        for api in apis:
+            _, routes = self._routes(api["id"], [{"primitive": api}])
+            if routes:
+                locations[api["id"]] = [f"{item['path']}:{item['start_line']}" for item in routes]
+        return locations
+
+    def locate(self, api_id, contracts):
+        status, routes = self._routes(api_id, contracts)
+        excerpts = []
+        for route in routes:
+            for excerpt in (route, *self._helpers(route)):
+                if excerpt not in excerpts:
+                    excerpts.append(excerpt)
         return {"status": status, "excerpts": excerpts}
 
     def locate_primitive(self, primitive):

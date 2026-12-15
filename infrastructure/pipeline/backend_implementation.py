@@ -138,6 +138,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 sources = BackendApiSources(output)
                 test_author = BackendTestGenerationAgent(output, schema, rid, checks,
                     model=TextModel(json_mode=False),
+                    route_locations=sources.route_locations(api_primitives(primitives)),
                     links=PrimitiveLinks(design, tree, schema, source_lookup=sources.locate_primitive))
             generator = test_author
             action = "Revising HTTP tests in their original session" if generator.messages else "Authoring HTTP tests"
@@ -292,6 +293,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
 
         try:
             generate_tests(rid, primitives, entry)
+            verifier.begin(rid)
             agent = make_agent(rid, primitives, max_turns=batch_turns)
             suite = {"http_tests": entry["test_generation"]["files"]}
             result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=invocation_limit)

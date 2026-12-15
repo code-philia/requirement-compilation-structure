@@ -38,6 +38,16 @@ def _index_source(files, path, content, field, limit):
     return {"total_lines": len(lines), "line_index": index}
 
 
+_REQUEST = re.compile(r"""\brequest\s*\(\s*(['"\x60])([^'"\x60\n]+)\1""")
+
+
+def request_sites(content):
+    """Literal test call locations only. These are navigation hints, never coverage evidence."""
+    for i, line in enumerate(content.splitlines(), 1):
+        for match in _REQUEST.finditer(line):
+            yield match[2], i
+
+
 def suite_source_index(files, paths, limit=2400):
     """Give direct range coordinates for suites too large to attach in full."""
     result = {}
@@ -48,10 +58,19 @@ def suite_source_index(files, paths, limit=2400):
         target = files.path(path)
         if not target.is_file() or target.stat().st_size > 1_000_000:
             continue
-        entry = _index_source(files, path, read_source(target), "http_test_index", min(limit, 1400))
+        content = read_source(target)
+        entry = _index_source(files, path, content, "http_test_index", min(limit, 1400))
         if entry:
             result[path] = entry
             limit -= len(entry["line_index"])
+            sites = defaultdict(list)
+            for key, line in request_sites(content):
+                sites[key].append(line)
+            for key, numbers in sites.items():
+                cost = len(key) + len(str(numbers)) + 4
+                if cost <= limit:
+                    entry.setdefault("request_lines", {})[key] = numbers
+                    limit -= cost
     return result
 
 

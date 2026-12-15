@@ -56,6 +56,25 @@ COMPONENTS = {
 HTML = {"main", "section", "div", "span", "p", "h1", "h2", "h3", "nav", "a", "img", "ul", "li", "canvas", "svg"}
 HTML_CALLBACKS = {"onClick", "onChange", "onSubmit", "onKeyDown", "onBlur", "onFocus", "onScroll"}
 
+# Literal component props in the pinned Arco version. Semantic element.mode is independent.
+STATIC_PROPS = {
+    "Menu": {"mode": ("vertical", "horizontal", "pop", "popButton")},
+    "Space": {"direction": ("vertical", "horizontal")},
+    "Drawer": {"placement": ("top", "right", "bottom", "left")},
+    "Tabs": {"direction": ("horizontal", "vertical")},
+}
+
+
+def invalid_static_props(element):
+    component = element.get("component", {})
+    if component.get("library") != "arco" or not isinstance(component.get("name"), str):
+        return
+    name = component["name"]
+    for key, choices in STATIC_PROPS.get(name, {}).items():
+        value = element.get("prop", {}).get(key)
+        if isinstance(value, str) and value not in choices:
+            yield f"{name}.{key}={value!r} is unsupported in Arco {VERSION}. Choose from {', '.join(choices)}."
+
 DESIGN_INSTRUCTIONS = '''
 ARCO UI DESIGN CONTRACT
 Use frontend_stack as the common design-system contract. Keep semantic element.type,

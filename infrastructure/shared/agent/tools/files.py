@@ -54,6 +54,18 @@ def _covered(excerpts, digest, start, end):
     return False
 
 
+def _unseen_edges(excerpts, digest, first, last):
+    """Keep the request contiguous, trimming only visible, unchanged prefix/suffix ranges."""
+    ranges = sorted((r["start_line"], r["end_line"]) for r in excerpts if r.get("sha256") == digest)
+    for a, b in ranges:
+        if a <= first <= b:
+            first = b + 1
+    for a, b in reversed(ranges):
+        if a <= last <= b:
+            last = a - 1
+    return first, last
+
+
 def read_file(files, path, start_line=None, end_line=None):
     """Read the requested lines only; reading never expands the pinned source context."""
     target = files.path(path)
@@ -75,7 +87,9 @@ def read_file(files, path, start_line=None, end_line=None):
     content = read_source(target)
     digest = hashlib.sha256(content.encode()).hexdigest()
     lines = content.splitlines(keepends=True)
-    if files.stage in {'backend', 'frontend', 'ui', 'backend_implementation', 'frontend_implementation'}:
+    requested_end = min(end_line if end_line is not None else len(lines), len(lines))
+    if files.stage in {'backend', 'frontend', 'ui', 'backend_implementation', 'frontend_implementation'} or (
+            files.stage == "backend_tests" and not automatic):
         end_line = min(end_line if end_line is not None else start_line + 399, start_line + 1999)
     last = min(end_line if end_line is not None else len(lines), len(lines))
     reference = None
@@ -92,15 +106,25 @@ def read_file(files, path, start_line=None, end_line=None):
         if _covered(files.read_excerpts.get(path, []), digest, start_line, last):
             reference = f"earlier preview for {path}"
     if reference:
-        partial = automatic and last < len(lines)
+        partial = last < requested_end
         return {"path": path, "cached": True, "context_reference": reference, "sha256": digest,
             "partial": partial,
             "next_action": ("Use explicit start_line and end_line for missing ranges." if partial else
                             "Reuse the unchanged supplied content at context_reference; no new file evidence."),
             "start_line": start_line, "end_line": last, "total_lines": len(lines),
             "writable": files.can_write(path)}
+    reuse = []
+    if not automatic and files.stage in PREVIEW_STAGES and last >= start_line:
+        first, end = _unseen_edges(files.read_excerpts.get(path, []), digest, start_line, last)
+        if first > start_line:
+            reuse.append(f"{start_line}-{first - 1}")
+        if last > end:
+            reuse.append(f"{end + 1}-{last}")
+        start_line, last = first, end
     excerpt = {"path": path, "sha256": digest, "content": "".join(lines[start_line - 1:last]), "start_line": start_line,
         "end_line": last, "total_lines": len(lines), "writable": files.can_write(path)}
+    if reuse:
+        excerpt["reuse_earlier_lines"] = reuse
     if automatic and last < len(lines):
         excerpt["partial"] = True
         indexed_digest, location = files.supplied_indexes.get(path, (None, None))
@@ -109,6 +133,8 @@ def read_file(files, path, start_line=None, end_line=None):
         else:
             excerpt["line_index"] = line_index(lines)
         excerpt["next_action"] = "Partial preview. Read needed ranges by start_line and end_line together before editing."
+    elif end_line is not None and end_line < requested_end:
+        excerpt.update(partial=True, next_action=f"Continue from line {end_line + 1} if needed.")
     files.read_excerpts.setdefault(path, []).append({
         "sha256": digest, "start_line": start_line, "end_line": last})
     return excerpt
@@ -187,4 +213,8 @@ def edit_file(files, path, operation, new_content, old_content=""):
     else:
         raise FileToolError("INVALID_OPERATION", "Use create, replace, prepend or append", path)
     files._pending[path] = updated
+    if (files.stage in {"backend_implementation", "frontend_implementation"} and len(updated) > 80_000
+            and len(updated) > len(current or "") + 1000):
+        adaptation["next_action"] = ("Saved. This module is large. Put new independent behavior in a separate "
+                                     "module and make only local wiring or related edits here.")
     return {"path": path, "operation": operation, **adaptation}

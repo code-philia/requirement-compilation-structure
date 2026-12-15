@@ -364,7 +364,9 @@ def validate_review(schema, rid, review):
 
 
 def expand_review(review):
-    """Expand only the deterministic fields omitted by the batch tool."""
+    """Reconstruct the same canonical leaf from both single and grouped reviews."""
+    if not isinstance(review.get("step_obligations"), dict):
+        raise ValueError("step_obligations must map exact step IDs to read and write arrays")
     effects = normalize_record(review)
     for step in review["step_obligations"].values():
         local = normalize_record(step)
@@ -469,17 +471,17 @@ class ObligationRecordingAgent(DatabaseDesignAgent):
         scope = ("Analyze only the leaf IDs in requirements. The module outline provides parent rules. "
                  "Use one record_database_reviews call keyed by leaf ID. Omit the requirement_id inside each value. "
                  "Merge shared evidence with each leaf's own entries. Reuse startup rows by ID. "
-                 "Submit a concise reason per leaf. "
-                 "The host unions step effects into each leaf: in read/write give only additional "
-                 "effects outside the steps. Use [] when there are none. Omit entities inferred "
-                 "from these fields and steps. Include startup-only or other supporting entities. "
                  "On repair submit only missing leaves."
-                 if len(self.nodes) > 1 else "Analyze only current_requirement. Include all step effects in read/write. "
+                 if len(self.nodes) > 1 else "Analyze only current_requirement. "
                  "Submit record_database_review directly.")
         return DATA_RULES + EVIDENCE_RULES + INSERT_RULES + f"""
 OBLIGATION RECORDING - SCHEMA LOCKED
 
 Use the full locked schema in entities. {scope}
+The host unions steps into the leaf. In leaf read/write give only additional
+effects outside steps. Use [] when there are none. Include only supporting
+tables not inferable from those fields (e.g. startup-only) in entities.
+Give a concise reason per leaf without repeating field lists or steps.
 If startup_rows is present, it contains the current startup IR rows at task start.
 Use read_insert_rows for missing details or after changing rows. Request relevant
 screenshots with read_requirement_visuals in a preceding turn if needed.
@@ -525,16 +527,17 @@ that call in the same response when their inputs are already known.
         return {**shared, **({"shared": common} if common else {}), "requirements": requirements}
 
     def build_tools(self):
-        required = ["entities", "read", "write", "rows", "reason", "step_obligations", "uses_request_session"]
-        fields = {"type": "object", "properties": REVIEW_FIELDS,
+        required = ["read", "write", "rows", "reason", "step_obligations", "uses_request_session"]
+        properties = dict(REVIEW_FIELDS)
+        for mode in ("read", "write"):
+            properties[mode] = {**STRINGS, "description": f"Additional {mode} fields outside steps, or []."}
+        properties["entities"] = {**STRINGS, "description": "Other supporting tables, including startup tables."}
+        fields = {"type": "object", "properties": properties,
                   "required": ["requirement_id", *required], "additionalProperties": False}
         if len(self.nodes) > 1:
-            properties = {key: field for key, field in REVIEW_FIELDS.items() if key != "requirement_id"}
-            for mode in ("read", "write"):
-                properties[mode] = {**STRINGS, "description": f"Additional {mode} fields outside steps, or []."}
-            properties["entities"] = {**STRINGS, "description": "Other supporting tables, including startup tables."}
+            properties.pop("requirement_id")
             record = {"type": "object", "properties": properties,
-                      "required": [key for key in required if key != "entities"], "additionalProperties": False}
+                      "required": required, "additionalProperties": False}
             review_tool = AgentTool("record_database_reviews", "Save validated reviews keyed by leaf ID.",
                                     {"type": "object", "properties": {
                                         "reviews": {"type": "object", "additionalProperties": record}},
@@ -562,7 +565,7 @@ that call in the same response when their inputs are already known.
     def submit_review(self, requirement_id, **review):
         if any(item["reference"] not in self.sent_images for item in self.pending_images):
             raise ValueError("Inspect the requested screenshots before submitting the review")
-        return self.record_review(requirement_id, **review)
+        return self.record_review(requirement_id, **expand_review(review))
 
     def submit_reviews(self, reviews):
         if any(item["reference"] not in self.sent_images for item in self.pending_images):

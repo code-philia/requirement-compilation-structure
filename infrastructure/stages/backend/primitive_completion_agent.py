@@ -40,50 +40,6 @@ For each primitive from Declaration Stage, add:
 - **precondition**: Database state requirements
 - **postcondition**: Database state changes
 
-## Example
-
-**Declaration Stage Output** (what you receive):
-```json
-{
-  "id": "api-auth-login",
-  "type": "api",
-  "signature": "POST /api/auth/login",
-  "data_obligation": {
-    "read": ["user.username", "user.password_hash"],
-    "write": ["session.token", "session.user_id"]
-  },
-  "callees": ["db-user-find-by-username", "db-session-create"]
-}
-```
-
-**Completion Stage Output** (what you produce):
-```json
-{
-  "id": "api-auth-login",
-  "type": "api",
-  "signature": "POST /api/auth/login",
-  "data_obligation": {...},
-  "callees": [...],
-  "request": {
-    "type": "object",
-    "properties": {
-      "username": {"type": "string"},
-      "password": {"type": "string"}
-    },
-    "required": ["username", "password"]
-  },
-  "response": {
-    "type": "object",
-    "properties": {
-      "token": {"type": "string"},
-      "user": {"type": "object"}
-    }
-  },
-  "precondition": "User exists and password matches",
-  "postcondition": "Session created with valid token"
-}
-```
-
 ## Rules
 
 1. **Schema Consistency**: Request/Response schemas must align with data obligations
@@ -98,6 +54,10 @@ For a new contract, call `complete_primitive` with top-level arguments like
 Each schema must be closed before the next top-level argument. If a schema is complex,
 send `primitive_id` and one contract field at a time. The tool saves a draft and returns
 the missing fields until the contract is complete. Keep tool arguments as a JSON object.
+For a deeply nested list, first save its item schema in a separate call, then reference it.
+{"primitive_id":"db-list","schema_defs":{"Row":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}}
+{"primitive_id":"db-list","response_schema":{"type":"object","properties":{"items":{"type":"array","items":{"$ref":"#/$defs/Row"}},"total":{"type":"integer"}},"required":["items","total"]}}
+Only use saved definitions of this primitive. For a root array use type=array and items directly.
 For an unchanged existing contract, call `reuse_primitive_contract` with the local declaration
 ID. It copies the stored fields exactly. For an intentional change, update the existing
 contract with source evidence using `update_related_primitive`.
@@ -123,6 +83,29 @@ AUTHORIZATION_INSTRUCTION = (
     "catalog, not just the HTTP verb. Use kind=public or kind=session only with a source-backed "
     "reason, for example a login entry point or the current session query."
 )
+
+
+def expand_schema(schema, definitions):
+    """Inline only standalone draft schemas. Never rewrite enum, const or example values."""
+    if not isinstance(schema, dict) or "$defs" in schema:
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        part = definitions.get(ref.removeprefix("#/$defs/"))
+        if part is None or len(schema) != 1 or '"$ref"' in json.dumps(part):
+            raise ValueError(f"{ref}: use one saved standalone schema without nested references")
+        return deepcopy(part)
+    result = dict(schema)
+    for key in ("properties", "patternProperties"):
+        if isinstance(schema.get(key), dict):
+            result[key] = {k: expand_schema(v, definitions) for k, v in schema[key].items()}
+    for key in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
+        if key in schema:
+            result[key] = expand_schema(schema[key], definitions)
+    for key in ("allOf", "anyOf", "oneOf", "prefixItems"):
+        if isinstance(schema.get(key), list):
+            result[key] = [expand_schema(v, definitions) for v in schema[key]]
+    return result
 
 
 class PrimitiveCompletionAgent(BaseAgent):
@@ -152,15 +135,14 @@ class PrimitiveCompletionAgent(BaseAgent):
         if call.function.name == "complete_primitive" and isinstance(error, (json.JSONDecodeError, TypeError)):
             result["instruction"] = (
                 'Retry as a native object with primitive_id and one top-level contract field at a time. '
-                'For example, {"primitive_id":"the declared ID","response_schema":{}}. '
-                'Close the schema object and then the arguments object. Put precondition and postcondition '
-                'in separate calls if needed. Use the schema for this operation and preserve earlier successful calls.'
+                'For nested lists save the item object in schema_defs first, then use {"$ref":"#/$defs/Row"} '
+                'as items. Keep total inside properties and required inside its object. Keep successful calls.'
             )
         return result
 
     def build_user_prompt(self, task: dict, *, include_schema=True) -> dict:
         """Build Completion Stage task prompt."""
-        # Build schema inventory
+        completed = {p["id"]: p for p in self.completed_primitives}
         prompt = {
             **(schema_context("database_schema", schema_inventory(self.schema, self.requirement, self.declared_primitives))
                if include_schema else {}),
@@ -168,15 +150,9 @@ class PrimitiveCompletionAgent(BaseAgent):
             "requirement": design_requirement(self.requirement_id, self.requirement),
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
             "inherited_obligations": self.requirement.get("inherited_obligations", {}),
-            "declared_primitives": self.declared_primitives,
+            "declared_primitives": [completed.get(p["id"], p) for p in self.declared_primitives],
             "instructions": [
-                "1. For each Declaration Stage primitive, add:",
-                "   - Request/Input schema (JSON schema format)",
-                "   - Response/Output schema",
-                "   - Precondition (what must be true before)",
-                "   - Postcondition (what changes after)",
-                "2. Ensure schemas match data obligations",
-                "3. Call finish_completion when all primitives are completed"
+                "Complete the remaining contracts against their data obligations, then call finish_completion."
             ]
         }
         if matrix := self.requirement.get("authorization_matrix"):
@@ -190,7 +166,7 @@ class PrimitiveCompletionAgent(BaseAgent):
                                            for item in self.images]
         if self.links:
             related = self.links.context(self.requirement_id, self.declared_primitives, include_instruction=False)
-            prompt["related_design"] = reference_local_contracts(related, self.declared_primitives, "declared_primitives")
+            prompt["related_design"] = reference_local_contracts(related, prompt["declared_primitives"], "declared_primitives")
         return prompt
 
     def propose_completion(self, task):
@@ -241,7 +217,7 @@ class PrimitiveCompletionAgent(BaseAgent):
                     raise ValueError("Supply one completion per declared primitive ID")
                 result = complete(**row)
                 if result["status"] != "completed":
-                    raise ValueError(result["message"])
+                    raise ValueError(result.get("message") or f"Missing contract fields: {result.get('missing_fields')}")
                 accepted.add(primitive_id)
             except (TypeError, ValueError) as error:
                 issues.append({"primitive_id": row.get("primitive_id") if isinstance(row, dict) else None,
@@ -281,6 +257,7 @@ class PrimitiveCompletionAgent(BaseAgent):
             precondition: str | None = None,
             postcondition: str | None = None,
             authorization: dict | None = None,
+            schema_defs: dict | None = None,
         ):
             """Complete a primitive with Request/Response and conditions."""
             # Find the Declaration Stage primitive
@@ -296,7 +273,8 @@ class PrimitiveCompletionAgent(BaseAgent):
             if matrix and phase1_prim["type"] == "api":
                 required.append("authorization")
             submitted = {"request_schema": request_schema, "response_schema": response_schema,
-                         "precondition": precondition, "postcondition": postcondition, "authorization": authorization}
+                         "precondition": precondition, "postcondition": postcondition, "authorization": authorization,
+                         "schema_defs": schema_defs}
             submitted = {key: value for key, value in submitted.items() if value is not None}
             if not submitted:
                 raise ValueError("Include at least one top-level contract field in addition to primitive_id.")
@@ -308,9 +286,19 @@ class PrimitiveCompletionAgent(BaseAgent):
                     raise ValueError(f"Supply a JSON object for {key}.")
                 elif key.endswith("_schema") and {"precondition", "postcondition"} & value.keys():
                     raise ValueError(f"Close {key} before supplying precondition or postcondition as tool arguments.")
-                if key.endswith("_schema"):
-                    check_required(value, f"{primitive_id}.{key}")
             draft = {**drafts.get(primitive_id, {}), **submitted}
+            if schema_defs is not None:
+                draft["schema_defs"] = {**drafts.get(primitive_id, {}).get("schema_defs", {}), **schema_defs}
+            definitions = draft.get("schema_defs", {})
+            for name, part in definitions.items():
+                if not name or not isinstance(part, dict):
+                    raise ValueError("schema_defs maps names to JSON Schema objects.")
+                check_required(part, name)
+            expanded = {}
+            for key in ("request_schema", "response_schema"):
+                if key in draft:
+                    expanded[key] = expand_schema(draft[key], definitions)
+                    check_required(expanded[key], f"{primitive_id}.{key}")
             if missing := [key for key in required if key not in draft]:
                 drafts[primitive_id] = draft
                 return {"status": "draft", "primitive_id": primitive_id, "missing_fields": missing}
@@ -318,8 +306,8 @@ class PrimitiveCompletionAgent(BaseAgent):
             # Create completed primitive
             completed = {
                 **phase1_prim,
-                "request" if phase1_prim["type"] == "api" else "input": draft["request_schema"],
-                "response" if phase1_prim["type"] == "api" else "output": draft["response_schema"],
+                "request" if phase1_prim["type"] == "api" else "input": expanded["request_schema"],
+                "response" if phase1_prim["type"] == "api" else "output": expanded["response_schema"],
                 "precondition": draft["precondition"],
                 "postcondition": draft["postcondition"],
             }
@@ -369,6 +357,7 @@ class PrimitiveCompletionAgent(BaseAgent):
                     "primitive_id": {"type": "string", "description": "Primitive ID from Declaration Stage"},
                     "request_schema": {"type": "object", "description": "Request/Input schema (JSON schema)"},
                     "response_schema": {"type": "object", "description": "Response/Output schema (JSON schema)"},
+                    "schema_defs": {"type": "object", "description": "Optional flat map of standalone nested schemas for this ID. Reference with $ref #/$defs/Name."},
                     "precondition": {"type": "string", "description": "Precondition description"},
                     "postcondition": {"type": "string", "description": "Postcondition description"},
                     **({"authorization": {"type": "object", "description": "API authorization classification",

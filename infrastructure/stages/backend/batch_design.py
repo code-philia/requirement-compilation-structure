@@ -24,6 +24,8 @@ Return an object per leaf with only these optional lists:
   by an earlier member of this batch. Declare shared operations once, then reuse them.
 An empty object means this leaf genuinely needs no backend operations. Keep distinct
 behavior when two operations happen to use the same fields. Use the canonical schema.
+Group projections and joins of a single operation. Declare each shared database
+operation once with its callers. Keep distinct scopes and transitions separate.
 """
 
 

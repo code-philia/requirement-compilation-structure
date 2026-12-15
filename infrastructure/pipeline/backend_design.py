@@ -10,6 +10,7 @@ Stage 2: Complete primitives
 Result: API and DB Access primitives with complete data-flow and control-flow obligations
 """
 
+import json
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -398,21 +399,30 @@ def declare_primitives(
                                 "To remove an extraneous declaration, use remove_primitive_ids in finish_declaration "
                                 "and correct any affected caller/callee references."}]
 
+    rejected = None
     if proposal is not None:
         try:
             apply_declaration(agent, proposal)
-            if not review():
+            rejected = review()
+            if not rejected:
                 return {"status": "PRIMITIVES_DECLARED", "phase": "phase1", "primitives": agent.get_primitives(),
                         "primitive_references": agent.primitive_references,
                         "obligation_verification": verification, "fix_attempts": 0}
         except (ValueError, KeyError, TypeError, AttributeError):
-            pass
-        agent.api_primitives.clear()
-        agent.db_primitives.clear()
-        agent.primitive_references = links.references(requirement_id) if links else []
+            # A malformed proposal may have stopped halfway through a reuse operation.
+            agent.api_primitives.clear()
+            agent.db_primitives.clear()
+            agent.primitive_references = links.references(requirement_id) if links else []
 
     try:
         agent.start({"requirement_id": requirement_id})
+        if rejected:
+            # A fully parsed proposal is a local draft. Keep all normal review and repair rounds.
+            agent.repairing = True
+            agent.messages.append({"role": "user", "content": json.dumps({
+                "draft": agent.get_primitives(), "errors": rejected,
+                "instruction": "Keep valid declarations. Correct affected IDs, then submit for full review."
+            }, ensure_ascii=False, separators=(",", ":"))})
         fix_attempts = run_design_tools(
             agent, "finish_declaration", target={"artifact": "backend_declarations", "requirement_id": requirement_id},
             response_contract="Use declare_api_primitive or declare_db_access_primitive with all required fields "
@@ -487,6 +497,7 @@ def complete_primitives(
 
     try:
         task = {"requirement_id": requirement_id}
+        pending = None
         if proposal is not None:
             agent.tools = {tool.name: tool for tool in agent.build_tools()}
             agent.defer_publication = True
@@ -500,11 +511,27 @@ def complete_primitives(
                         links.publish(primitive)
                 return {"status": "COMPLETE", "phase": "phase2", "primitives": agent.get_completed_primitives(),
                         "primitive_references": agent.primitive_references, "completion_fix_attempts": 0}
-            agent.defer_publication = False
-            agent.completed_primitives.clear()
+            # Retain independently valid records only when every rejection is about
+            # an outstanding ID. Ambiguous duplicate or malformed groups start fresh.
+            if diagnostics and agent.completed_primitives:
+                details = diagnostics[0]
+                remaining = details.get("remaining_ids")
+                errors = details.get("diagnostics", [])
+                if remaining and all(issue.get("primitive_id") in remaining for issue in errors):
+                    pending = {"remaining_ids": remaining, "errors": errors}
+            if not pending:
+                agent.defer_publication = False
+                agent.completed_primitives.clear()
             agent.finished = False
         agent.start(task)
-        diagnostics = agent.propose_completion(task)
+        if pending:
+            agent.messages.append({"role": "user", "content": json.dumps({
+                **pending, "instruction": "Submit all fields for the remaining IDs only. "
+                                          "Other contracts are saved in declared_primitives."
+            }, ensure_ascii=False, separators=(",", ":"))})
+            diagnostics = None
+        else:
+            diagnostics = agent.propose_completion(task)
         fix_attempts = run_design_tools(
             agent, "finish_completion", target={"artifact": "backend_contracts", "requirement_id": requirement_id},
             response_contract="For new contracts call complete_primitive with top-level contract fields. "
@@ -516,6 +543,9 @@ def complete_primitives(
             is_finished=lambda: agent.finished,
             reset=lambda: setattr(agent, "finished", False), max_turns=load_compiler_config().agent_max_turns, review=review, diagnostics=diagnostics,
         )
+        if agent.defer_publication and links:
+            for primitive in agent.get_completed_primitives():
+                links.publish(primitive)
     except DesignRepairExhausted as error:
         return {"status": "INCOMPLETE", "phase": "phase2", "error": str(error),
                 "primitives": agent.get_completed_primitives(), "diagnostics": error.diagnostics,

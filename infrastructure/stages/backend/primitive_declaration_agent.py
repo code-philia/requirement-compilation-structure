@@ -59,6 +59,9 @@ Each DB Access primitive must have:
    - Compare data_actions with the source. Shared fields do not imply shared behavior.
      Preserve distinct operations, including those without a scenario. Reuse an API
      when its contract supports the operation. Do not create an API per step.
+   - Declare a cohesive database operation once, listing all applicable callers.
+     Group projections and joins for the same operation. Keep independently reusable
+     operations, different scopes, side effects and transactions distinct.
 
 4. **Field Format**:
    - Use dot notation: `{table}.{field}` (e.g., `user.username`)
@@ -138,13 +141,7 @@ class PrimitiveDeclarationAgent(BaseAgent):
             },
             **({"db_assumptions": self.requirement["db_assumptions"]} if self.requirement.get("db_assumptions") else {}),
             "inherited_obligations": self.requirement.get("inherited_obligations", {}),
-            "instructions": [
-                "1. Cover the description, applicable parent rules and each scenario step",
-                "2. Declare API primitives with HTTP method + path",
-                "3. Declare DB Access primitives with function signatures",
-                "4. Ensure obligation conservation holds",
-                "5. Call finish_declaration when done"
-            ]
+            "instructions": ["Cover the description, applicable parent rules and each scenario step."]
         }
 
         if self.requirement.get("final_repair"):

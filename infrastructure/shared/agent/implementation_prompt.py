@@ -6,7 +6,7 @@ Implementing primitives
   focus, including shared behavior. Other batches are linked by ID. When a section is referenced,
   use read_context with its exact name to inspect omitted evidence. Do not reimplement a shared dependency.
 - Call finish_implementation once the focused work is wired. If another batch follows,
-  the host replaces the focused records in the original task. Continue in the same files.
+  the host replaces the focused records in the original task. Preserve previous work.
   The source in the task is the initial snapshot. Saved edits supersede it. Validation
   follows the last batch. On repair address only the reported failure.
 - Trace the given scenario from precondition through its trigger or entry point to its
@@ -20,6 +20,11 @@ Implementing primitives
 - While implementing each required path, account for what it reads, writes, calls and returns.
 
 Working with files
+- Keep registration, shell and shared entry files focused on wiring. Reuse an existing
+  feature's owner for changes to that behavior. Put independent new behavior in a
+  cohesive feature module, import it and connect it to the real entry point. In a
+  large shared file, prefer a small integration edit. Do not copy helpers, split a
+  transaction, duplicate routes or reorganize working code just to reduce file size.
 - Start from the supplied contracts, diagnostics and current_sources. Treat supplied
   source as a fresh read. If it covers an edit, submit that edit immediately. Use list_files to locate
   unknown paths and search_files for a named symbol. When several reads are independent,
@@ -28,7 +33,8 @@ Working with files
   use one narrow glob without brace expansion, at most 100 results, and context=0 for
   symbol locations. line_index lists selected symbols and their 1-based locations, not
   complete definitions. For large files read the relevant ranges directly with start_line
-  and end_line. A path alone gives a preview. Include callers, guards and shared state
+  and end_line. reuse_earlier_lines points to unchanged earlier ranges. A path alone
+  gives a preview. Include callers, guards and shared state
   needed to preserve behavior. Never infer absence from a partial result.
 - Match the local code and reuse existing helpers. Submit related edits as multiple edit_file
   calls in one response. Each call targets one file or one exact local span. For replace,

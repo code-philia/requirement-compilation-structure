@@ -10,6 +10,7 @@ import json
 
 from infrastructure.stages.obligations import UI_RULES
 from .responsibilities import SCOPE_RULE, assign_rules, rule_context
+from .arco import STATIC_PROPS, invalid_static_props
 from .recall import page_matches, related_ui
 from infrastructure.stages.requirements.batches import compact_source, design_proposals, request_proposals
 from infrastructure.stages.requirements.tree import RequirementTree
@@ -107,7 +108,7 @@ Use Arco components or HTML where they cover the control. Omit mode for structur
 user_read for displayed data and user_write for user input. Use both for an editable display.
 Use one JSON object per leaf with only the documented proposal fields and no trailing text.
 For a repair, submit a complete proposal for the current requirement using this same format.
-"""
+Static Arco prop choices (omit unneeded props): """ + json.dumps(STATIC_PROPS, separators=(",", ":"))
 
 
 class UIFrameworkBuilder:
@@ -418,7 +419,11 @@ class UIFrameworkBuilder:
             for key in ("prop", "component"):
                 if key in update and not isinstance(update[key], dict):
                     raise ValueError(f"{key} must be an object")
-            validate_ui_element({**self.framework["elements"][update["id"]], **update})
+            previous = self.framework["elements"][update["id"]]
+            merged = {**previous, **update, "prop": {**previous.get("prop", {}), **update.get("prop", {})}}
+            validate_ui_element(merged)
+            if issue := next(invalid_static_props(merged), None):
+                raise ValueError(f"{update['id']}: {issue}")
 
         pages = self.framework["pages"]
         elements = self.framework["elements"]
@@ -460,6 +465,8 @@ class UIFrameworkBuilder:
                         item["prop"] = dict(props)
                         item["slot"] = item["prop"].pop("slot")
                     validate_ui_element({"parent": None, "mode": [], **item})
+                    if issue := next(invalid_static_props(item), None):
+                        raise ValueError(f"{identity}: {issue}")
 
         self._check_references("reuse_pages", proposal.get("reuse_pages", []), pages)
         if reused := proposal.get("reuse_elements"):

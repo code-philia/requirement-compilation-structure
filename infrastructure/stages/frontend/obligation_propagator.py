@@ -45,8 +45,9 @@ Example for a search form and an unpaginated root array response:
   "UI-TABLE":{"data":[{"var":"rows","api":"api-list.output"},
     {"var":"name","api":"api-list.output[].name","db":"product.name","access":["user_read"]}]},
   "UI-TOTAL":{"data":[{"var":"total","api":"api-list.output","derivation":"count all rows","dtype":"integer"}]},
-  "UI-FILTER":{"data":[{"var":"localFilter","dtype":"string","access":["user_write"]}]}
-}}
+  "UI-FILTER":{"data":[{"var":"localFilter","dtype":"string","access":["user_write"]}]},
+  "UI-MENU":{"data":[{"var":"open","dtype":"boolean","access":[],"constraints":["toggle on click"]}]}
+},"unresolved":{"user_read":["price"],"explanation":"The response lacks a price field."}}
 
 """ + DATA_RULE + """
 - var is a stable name unique on that element, e.g. query. Use local state only for
@@ -55,21 +56,44 @@ Example for a search form and an unpaginated root array response:
   field. Object {"name":"A"} -> api-get.output.name. Root array [{"name":"A"}] ->
   api-list.output for the collection, api-list.output[].name for a row field.
   Wrapper {"rows":[{"name":"A"}]} -> api-list.output.rows or api-list.output.rows[].name.
+  Bare .input or .output is ONLY for a root array. An object needs a real field.
   Use items in the path only for a real JSON property named items. The same rules
   apply to input, e.g. api-save.input[].name. Follow root_array_examples when supplied.
 - db is optional, e.g. product.name, and requires the API effect to cover that column.
 - access defaults to the element's single mode. Otherwise specify ["user_write"] for
   input, ["user_read"] for display, both for editable prefilled data, [] for internal state.
-- dtype is inferred from the wire type. Supply it for local, ambiguous or derived
-  values, e.g. "string" or "integer". derivation explains a calculation from api,
-  e.g. "count all rows". Only aggregate a complete collection.
-- constraints are optional validation strings backed by the requirement, e.g. ["required"].
-- For missing evidence add optional unresolved with missing display names (user_read),
-  input names (user_write), unmapped paths (api_mapping) and a concrete explanation:
-  {"unresolved":{"user_read":["price"],"user_write":["quantity"],"api_mapping":["row.price"],
-  "explanation":"The response lacks price and the form lacks a quantity input."}}
-Return the complete corrected proposal on retry. The compiler derives the aggregate flow.
+- Supply dtype for local, ambiguous or calculated values. Omit it for direct typed fields.
+- derivation is ONLY a calculation from an API output. It requires api and result dtype.
+  Only aggregate a complete collection. Never use derivation on input or local state.
+  For UI-only confirmations, visibility and feedback use dtype and optional constraints
+  such as ["must match password"]. Omit api, db and derivation for local state.
+- For missing evidence put ONE unresolved object next to element_obligations, never
+  inside an element. Include explanation and optional user_read, user_write and
+  api_mapping arrays of missing names. Omit unresolved if all values have sources.
+When repair.draft exists return only corrections in the same schema. The compiler
+merges element records by ID, validates the whole proposal and derives aggregate flow.
 """
+
+
+def _merge_unresolved(target, value, eid=None):
+    """Keep element-specific gaps as explicit, owner-labelled issues on the leaf."""
+    if not isinstance(value, dict):
+        raise ValueError("unresolved must be an object")
+    if not value:
+        return
+    explanation = value.get("explanation")
+    if not isinstance(explanation, str) or not explanation.strip():
+        raise ValueError("unresolved needs a concrete explanation")
+    for key, names in value.items():
+        if key == "explanation":
+            continue
+        if (key not in {"user_read", "user_write", "api_mapping"} or not isinstance(names, list)
+                or any(not isinstance(name, str) or not name.strip() for name in names)):
+            raise ValueError(f"unresolved.{key}: use arrays of variable or field names")
+        target.setdefault(key, []).extend(names)
+    if eid:
+        explanation = f"{eid}: {explanation}"
+    target["explanation"] = "\n".join(filter(None, (target.get("explanation"), explanation)))
 
 
 def _root_array(schema):
@@ -157,7 +181,7 @@ class UIObligationPropagator:
             try:
                 obligation_analysis = self._accept_batched(rid, element_ids, proposed) if proposed is not None else None
                 if obligation_analysis is None:
-                    obligation_analysis = self._analyze_with_retry(rid, element_ids)
+                    obligation_analysis = self._analyze_with_retry(rid, element_ids, initial=proposed)
             except Exception as error:
                 obligation_analysis = {"element_obligations": {}, "status": "FAILED",
                                        "diagnostics": [str(error)], "repair_attempts": 0}
@@ -294,23 +318,57 @@ class UIObligationPropagator:
             payload["step_db_obligations"] = self.backend["step_obligations"][rid]
         return payload
 
-    def _analyze_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS):
+    def _draft_feedback(self, proposal, elements, apis, errors=None):
+        """Only target known elements. A missing correction leaves the invalid record in place."""
+        if not isinstance(proposal, dict) or proposal.keys() - {"element_obligations", "unresolved"}:
+            return {}
+        records = proposal.get("element_obligations")
+        if not isinstance(records, dict) or not records or records.keys() - elements.keys():
+            return {}
+        if errors is None:
+            errors = []
+            # Report independent errors together without changing the acceptance validator.
+            for eid, record in records.items():
+                try:
+                    self._expand_analysis({"element_obligations": {eid: record}}, elements, apis)
+                except ValueError as error:
+                    errors.append({"element": eid, "error": str(error)})
+            try:
+                _merge_unresolved({}, proposal.get("unresolved", {}))
+            except ValueError as error:
+                errors.append({"error": str(error)})
+        if not errors:
+            return {}
+        return {"repair": {"draft": proposal, "errors": errors,
+                "instruction": "Return element_obligations with complete data for changed IDs only. "
+                               "Omitted IDs keep their draft records. Correct every error. Keep unsupported "
+                               "gaps in unresolved. Send unresolved:{} only when all gaps have evidence."}}
+
+    def _analyze_with_retry(self, rid, element_ids, max_repairs=MAX_DESIGN_REPAIRS, *, initial=None):
         """Analyze with retry on validation failure."""
         payload = self._binding_input(rid, element_ids)
         ui_elements = payload["ui_elements"]
         backend_apis = payload["backend_apis"]
-        feedback = {}
+        feedback = self._draft_feedback(initial, ui_elements, backend_apis)
         pending = None
         for attempt in range(max_repairs + 1):
+            draft = feedback.get("repair", {}).get("draft")
             proposed = None
             try:
                 proposed = self.model.generate_json(OBLIGATION_ANALYSIS_PROMPT, {**payload, **feedback})
+                if draft:
+                    if (not isinstance(proposed, dict) or not isinstance(proposed.get("element_obligations"), dict)
+                            or proposed.keys() - {"element_obligations", "unresolved"}
+                            or proposed["element_obligations"].keys() - ui_elements.keys()):
+                        raise ValueError("Correct only assigned IDs in element_obligations and optional unresolved.")
+                    proposed = {**draft, **proposed, "element_obligations": {
+                        **draft["element_obligations"], **proposed["element_obligations"]}}
                 analysis = self._expand_analysis(proposed, ui_elements, backend_apis)
                 if pending is not None:
                     # Do not let an empty retry erase valid bindings or open questions.
                     for eid, old in pending["element_obligations"].items():
                         analysis["element_obligations"].setdefault(eid, old)
-                    if not analysis["unresolved"] and analysis["element_obligations"] == pending["element_obligations"]:
+                    if analysis["element_obligations"] == pending["element_obligations"]:
                         return pending
                     return analysis
                 if not analysis["unresolved"] or attempt == max_repairs:
@@ -334,11 +392,18 @@ class UIObligationPropagator:
                 errors = [{"type": "invalid_obligation_analysis", "error": str(error)}]
 
             if attempt < max_repairs:
-                feedback = proposal_feedback(attempt + 1, errors, proposed, prior=feedback,
-                    target={"artifact": "ui_data_bindings", "requirement_id": rid},
-                    response_contract="Return element_obligations for the entire current proposal and optional "
-                                      "unresolved entries. Each included element needs its complete data array. "
-                                      "Omit unchanged elements. Preserve accepted bindings for other consumers.")
+                correction = self._draft_feedback(proposed, ui_elements, backend_apis, errors if pending else None)
+                if correction:
+                    feedback = correction
+                    errors = correction["repair"]["errors"]
+                elif draft:
+                    feedback = self._draft_feedback(draft, ui_elements, backend_apis, errors)
+                else:
+                    feedback = proposal_feedback(attempt + 1, errors, proposed, prior=feedback,
+                        target={"artifact": "ui_data_bindings", "requirement_id": rid},
+                        response_contract="Return element_obligations for the entire current proposal and optional "
+                                          "unresolved entries. Each included element needs its complete data array. "
+                                          "Omit unchanged elements. Preserve accepted bindings for other consumers.")
             if self.console:
                 self.console.show(f"Obligation Propagator | {rid} | Proposal rejected",
                                   f"Repair rounds used: {attempt}/{max_repairs}\n"
@@ -354,25 +419,22 @@ class UIObligationPropagator:
         if unknown := analysis.keys() - {"element_obligations", "unresolved"}:
             raise ValueError(f"Unknown obligation fields: {sorted(unknown)}")
         proposed = analysis.get("element_obligations")
-        unresolved = analysis.get("unresolved", {})
-        if not isinstance(proposed, dict) or not isinstance(unresolved, dict):
-            raise ValueError("element_obligations and unresolved must be objects")
-
-        if unresolved:
-            if not isinstance(unresolved.get("explanation"), str) or not unresolved["explanation"].strip():
-                raise ValueError("unresolved needs a concrete explanation")
-            for key, values in unresolved.items():
-                if key != "explanation" and (key not in {"user_read", "user_write", "api_mapping"}
-                        or not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values)):
-                    raise ValueError(f"unresolved.{key}: use arrays of variable or field names")
+        if not isinstance(proposed, dict):
+            raise ValueError("element_obligations must be an object")
+        unresolved = {}
+        _merge_unresolved(unresolved, analysis.get("unresolved", {}))
         obligations = {}
         for eid, record in proposed.items():
             if eid not in ui_elements:
                 raise ValueError(f"{eid}: use an assigned UI element ID")
             if not isinstance(record, dict):
                 raise ValueError(f"{eid}: obligation must be an object")
-            if unknown := record.keys() - {"data", "api_mapping", "db_mapping", "user_read", "user_write"}:
+            if unknown := record.keys() - {"data", "api_mapping", "db_mapping", "user_read", "user_write", "unresolved"}:
                 raise ValueError(f"{eid}: unknown binding fields {sorted(unknown)}")
+            if "unresolved" in record:
+                _merge_unresolved(unresolved, record["unresolved"], eid)
+                if record["unresolved"] and len(record) == 1:
+                    continue
             declared = record.get("data")
             old_mapping = record.get("api_mapping", {})
             old_db_mapping = record.get("db_mapping", {})
@@ -412,7 +474,8 @@ class UIObligationPropagator:
                 derivation = item.get("derivation")
                 if derivation is not None and (not isinstance(derivation, str) or not derivation.strip()
                         or not isinstance(dtype, str) or not dtype.strip() or not mapping):
-                    raise ValueError(f"{eid}.{var}: derivation needs a source api path, calculation and result dtype")
+                    raise ValueError(f"{eid}.{var}: derivation needs an output api path, calculation and result dtype. "
+                                     "Use dtype and constraints for UI-only state, without derivation.")
                 if dtype is not None and (not isinstance(dtype, str) or not dtype.strip()):
                     raise ValueError(f"{eid}.{var}: dtype must be a nonempty string")
                 nullable = False
@@ -431,7 +494,8 @@ class UIObligationPropagator:
                         raise ValueError(f"{eid}.{var}: unknown contract path {mapping!r}.{hint} "
                                          "Use a real wire field or report unresolved.")
                     if derivation and direction != "output":
-                        raise ValueError(f"{eid}.{var}: derive displayed values from an API output")
+                        raise ValueError(f"{eid}.{var}: only API outputs support derivation. "
+                                         "Use constraints for input rules.")
                     wire_types = set()
                     for schema in schemas:
                         types = schema.get("type")

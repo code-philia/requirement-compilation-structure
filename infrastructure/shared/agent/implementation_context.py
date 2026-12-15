@@ -14,6 +14,26 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def read_section(sections, section, offset=0):
+    if section not in sections:
+        raise ValueError("Use an exact section from the task or tool response.")
+    value = sections[section]
+    text = value if isinstance(value, str) else encode(value)
+    if type(offset) is not int or not 0 <= offset < len(text):
+        raise ValueError("Invalid offset. Start at 0 or supply next_offset.")
+    if len(text) <= PAGE_CHARS:
+        return value
+    end = offset + PAGE_CHARS
+    return {"text": text[offset:end], **({"next_offset": end} if end < len(text) else {})}
+
+
+def context_tool(handler, extra=""):
+    return AgentTool("read_context", "Read the exact section named by a read_context reference. "
+                     "Continue with next_offset." + extra,
+                     {"type": "object", "properties": {"section": {"type": "string"}, "offset": {"type": "integer"}},
+                      "required": ["section"], "additionalProperties": False}, handler)
+
+
 def _groups(records, links):
     """Assign each record once. Keep shared dependencies addressable by ID."""
     remaining = dict(records)
@@ -200,7 +220,7 @@ class ImplementationContext:
                 for (_, key), record in batch.items():
                     self.sections[f"id/{key}"] = record
 
-    def prompt(self):
+    def prompt(self, *, reserve_history=False):
         result = dict(self.primary)
         if len(self.batches) > 1:
             result["focus"] = "repair only" if self.repair else f"batch-{self.index + 1} of {len(self.batches)}"
@@ -215,7 +235,8 @@ class ImplementationContext:
         # Reserve space for tools, diagnostics and reads on unusually large leaves.
         # Keep the requirement, focused contracts and supplied file references intact.
         text = encode({k: v for k, v in result.items() if k != "_images"})
-        pressure = len(text.encode()) + len(result.get("_images", [])) * 4096 - REQUEST_BYTES * 2 // 3
+        pinned = REQUEST_BYTES // 2 if reserve_history else REQUEST_BYTES * 2 // 3
+        pressure = len(text.encode()) + len(result.get("_images", [])) * 4096 - pinned
         if pressure > 0:
             for key in ("database_schema", "backend_implementation", "related_consumers",
                         "related_implementation", "existing_source_paths", "canonical_fields"):
@@ -269,16 +290,7 @@ class ImplementationContext:
         return True
 
     def read(self, section: str, offset: int = 0):
-        if section not in self.sections:
-            raise ValueError("Use an exact section from the task or tool response.")
-        value = self.sections[section]
-        text = value if isinstance(value, str) else encode(value)
-        if type(offset) is not int or not 0 <= offset < len(text):
-            raise ValueError("Invalid offset. Start at 0 or supply next_offset.")
-        if len(text) <= PAGE_CHARS:
-            return value
-        end = offset + PAGE_CHARS
-        return {"text": text[offset:end], **({"next_offset": end} if end < len(text) else {})}
+        return read_section(self.sections, section, offset)
 
 
 class ImplementationAgent(BaseAgent):
@@ -293,12 +305,8 @@ class ImplementationAgent(BaseAgent):
 
     def start(self, input):
         super().start(input)
-        description = "Read only the exact section named by a read_context reference. Continue with next_offset."
-        if len(self.context.batches) > 1:
-            description += " Also accepts batch-N and id/<primitive ID> listed in other_batches."
-        self.tools["read_context"] = AgentTool("read_context", description,
-            {"type": "object", "properties": {"section": {"type": "string"}, "offset": {"type": "integer"}},
-             "required": ["section"], "additionalProperties": False}, self.context.read)
+        extra = " Also accepts batch-N and id/<primitive ID> listed in other_batches."
+        self.tools["read_context"] = context_tool(self.context.read, extra if len(self.context.batches) > 1 else "")
         return self.messages
 
     def request_messages(self, definitions):
@@ -336,6 +344,27 @@ class ImplementationAgent(BaseAgent):
         for key in list(self.context.sections):
             if key.startswith(("turn-", "result-", "feedback-")):
                 del self.context.sections[key]
+
+    def _discovery_hint(self, quiet):
+        ctx = self.context
+        ids = [key for _, key in ctx.batches[ctx.index]]
+        hint = (f"{quiet} turns without a saved edit. Stop broad discovery. "
+                "Implement one concrete part now or submit if already covered. "
+                "Use exact ranges only for missing evidence.")
+        if quiet >= 6:
+            hint += "\nCurrent scope (check saved work before adding code): " + ", ".join(ids)[:550]
+            if ctx.inspected:
+                hint += "\nAlready inspected: " + ", ".join(
+                    f"{p}:{'/'.join(spans)}" for p, spans in reversed(ctx.inspected.items()))[:480]
+            if not ctx.frontend and ctx.common.get("http_test_index"):
+                sites = [f"{key} at {path}:{','.join(map(str, lines))}"
+                         for path, index in ctx.common["http_test_index"].items()
+                         for key, lines in index.get("request_lines", {}).items() if key in ids]
+                if sites:
+                    hint += "\nTest calls in scope: " + ", ".join(sites)[:480]
+                else:
+                    hint += "\nUse http_test_index to find only the cases for this batch."
+        return hint
 
     def resume_batch(self, feedback, *, console, max_turns):
         """Recover an interrupted submission without switching to repair-only focus."""
@@ -403,11 +432,14 @@ class ImplementationAgent(BaseAgent):
                          for call in message.tool_calls if call.function.name in ("read_file", "search_files", "list_files")}
                 repeated = bool(reads) and reads <= seen_reads
                 seen_reads.update(reads)
+                if quiet >= 12 and repeated and not usage.get("refocused"):
+                    # Preserve the leaf and its assigned contracts. Move only pageable support
+                    # aside once per batch to make room for the actual working source.
+                    self._refresh_task(reserve_history=True)
+                    usage["refocused"] = True
                 if quiet and (quiet % 6 == 0 or (quiet == 4 and repeated)):
                     usage["discovery_reminders"] = usage.get("discovery_reminders", 0) + 1
-                    self.messages.append({"role": "user", "content":
-                        f"{quiet} turns without a saved edit. Stop broad discovery. Implement the next concrete "
-                        "change now, or submit if already covered. Read only missing symbols or exact edit ranges."})
+                    self.messages.append({"role": "user", "content": self._discovery_hint(quiet)})
             else:
                 return f"Reached maximum {limit} turns for batch {index + 1}/{count}"
 
@@ -417,14 +449,14 @@ class ImplementationAgent(BaseAgent):
             self._refresh_task()
             return {"next": f"Continue with batch-{self.context.index + 1} in the task."}
 
-    def _refresh_task(self):
+    def _refresh_task(self, *, reserve_history=False):
         # Initial source snapshots may no longer describe the current workspace.
         sources = self.context.common.get("current_sources", {})
         for path in self.file_tools.changed_paths.intersection(sources):
             sources[path] = "Edited during this task. Read current ranges as needed."
             self.file_tools.supplied_contents.pop(path, None)
             self.file_tools.supplied_indexes.pop(path, None)
-        prompt = self.context.prompt()
+        prompt = self.context.prompt(reserve_history=reserve_history)
         prompt.pop("_images", None)
         text = encode(prompt)
         message = self.messages[1]

@@ -25,6 +25,7 @@ class ToolParameter:
     aliases: List[str] = field(default_factory=list)  # Alternative parameter names
     minimum: Optional[int] = None
     maximum: Optional[int] = None
+    cap_excess: bool = False
 
     def to_schema(self) -> Dict[str, Any]:
         """Convert to JSON Schema format."""
@@ -338,7 +339,12 @@ class UnifiedToolRegistry:
                 error_type="ArgumentNormalizationError"
             )
 
-        # Validate arguments
+        # Keep schema validation strict. Adapt only explicitly bounded page sizes at execution.
+        capped = {}
+        for param in tool.parameters:
+            value = normalized_args.get(param.name)
+            if param.cap_excess and type(value) is int and param.maximum is not None and value > param.maximum:
+                normalized_args[param.name] = capped[param.name] = param.maximum
         is_valid, error_msg = tool.validate_arguments(normalized_args)
         if not is_valid:
             return ToolExecutionResult(
@@ -351,6 +357,8 @@ class UnifiedToolRegistry:
         # Execute tool
         try:
             result = tool.handler(**normalized_args)
+            if capped and isinstance(result, dict):
+                result = {**result, "capped": capped}
             execution_time = (time.time() - start_time) * 1000
 
             return ToolExecutionResult(

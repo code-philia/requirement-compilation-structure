@@ -16,7 +16,8 @@ from infrastructure.shared.project.recovery import ApplicationRecovery, verify_a
 from infrastructure.stages.obligations import field_evidence
 from infrastructure.shared.agent.repair import recover_batches, repair_once
 from infrastructure.stages.regression import repair_regressions
-from infrastructure.stages.verifier import ReviewGate, review_task, review_summary, repair_feedback as review_feedback
+from infrastructure.stages.verifier import (ReviewGate, record_type_conflicts, review_task, review_summary,
+                                            repair_feedback as review_feedback)
 from infrastructure.config import CompilerConfig, load_compiler_config
 from infrastructure.stages.backend.primitive_links import requirement_apis
 from infrastructure.stages.frontend.primitive_links import FrontendLinks, frontend_consumers
@@ -457,6 +458,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         changed_paths = set()
         agent = None
         try:
+            verifier.begin(rid, retained=retained)
             agent, requires_layout, contracts = prepare_agent(rid, entry)
             repair_feedback = {key: previous[key] for key in ("status", "error", "build", "test_result")
                                if key in previous}
@@ -499,6 +501,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                     test_result = None
                     entry["build"] = build = check_build(requires_layout)
                     if build["status"] != "PASSED":
+                        record_type_conflicts(entry, build.get("stderr", ""))
                         layer, status = "build", "BUILD_FAILED"
                         feedback = _build_feedback(build)
                     else:

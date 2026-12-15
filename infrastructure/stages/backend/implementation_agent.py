@@ -31,8 +31,10 @@ reads and writes aligned with each primitive's obligations and wire its declared
   incremental edits and update affected call sites in the same batch.
 - Follow each confirmed reference according to its usage. Preserve shared read and write conventions,
   and apply an extension at the existing operation's entry point with its original route and identity.
-- Trace the existing route registration, handlers and database client first. Extend the
-  business module that owns the behavior. If a new module is needed, name it by its role.
+- Follow the supplied route registration and database client. For a new domain create
+  a separate named handler/service module under backend/src and register it once.
+  Existing cross-domain handlers are examples, not the default destination for new APIs.
+  Keep the original route owner for extensions. Name modules by responsibility, never batch.
 - For each API primitive, wire its actual HTTP entry point to the declared DB-access
   primitives. Implement preconditions before mutations and return the required results
   or errors. Preserve the transaction boundary when several writes must succeed together.
@@ -51,7 +53,8 @@ reads and writes aligned with each primitive's obligations and wire its declared
   or service modules. Leave database-owned SQL, frontend code and workspace build configuration
   to their respective stages.
 - Use http_test_sources for fixtures and expectations. For larger suites use http_test_index
-  to read the actual assertions and setup by range, including rejection paths. Case titles alone
+  and its request_lines (selected API IDs to call locations) to read the actual assertions
+  and setup by range, including rejection paths. Case titles alone
   cannot establish behavior. If a test was revised during repair, read the updated file.
   Test files and compiler-owned test helpers remain read-only across implementation rounds.
   Preserve their files and imports.

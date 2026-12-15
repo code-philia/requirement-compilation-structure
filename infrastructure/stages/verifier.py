@@ -1,15 +1,17 @@
-"""Read-only, source-based review. No language parser or application-specific rules."""
+"""Read-only review of the current application source and stage-local evidence."""
 from copy import deepcopy
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 
 from infrastructure.shared.agent import BaseAgent
 from infrastructure.shared.agent.files import EXCLUDED
 from infrastructure.stages.backend.context import authorization_context
+from infrastructure.stages.frontend.arco import invalid_static_props
 from infrastructure.stages.frontend.responsibilities import SCOPE_RULE, rule_context
-from infrastructure.stages.review_sources import SOURCE_LIMIT, collect_sources
+from infrastructure.stages.review_sources import SOURCE_LIMIT, change_pages, collect_sources
 from infrastructure.stages.obligations import DATA_RULES, EVIDENCE_RULES, field_evidence
 
 
@@ -32,6 +34,15 @@ insufficient evidence and DESIGN_CONFLICT for inconsistent design and requiremen
 Only use VIOLATED for a concrete contradiction. Also include path (exact source key),
 line (integer), quote (exact nonempty substring of that line without its number)
 and repair (minimal correction). Never infer a violation from an omitted file.
+If a requested implementation contradicts a supplied component or compiler constraint,
+report DESIGN_CONFLICT for that constraint. Do not prescribe an unsupported API.
+"""
+
+EXCERPTS = """
+The changed files are numbered excerpts. Gaps are omitted unchanged code or another
+page. removed_lines contains OLD text only. Never cite it as current evidence.
+Judge each check from the supplied current code, including its wiring and dependencies.
+Use UNKNOWN if a missing range, provider or another page is needed to decide.
 """
 LAYER = {
     "backend": """Review server behavior only. For requirement and step IDs, evaluate just
@@ -137,17 +148,47 @@ class ImplementationVerifier(BaseAgent):
         super().__init__(model=model, json_mode=True)
         self.layer = layer
         self.files = files
+        self.before = None
 
     def review(self, task, *, baseline=None):
         sources = collect_sources(self.files, task, limit=SOURCE_LIMIT)
         scope = {"supplied_files": list(sources), "omitted_count": len(self.files) - len(sources),
                  "source_chars": sum(map(len, sources.values()))}
-        if not sources:
-            return {**scope, "status": "UNKNOWN", "reason": "empty_source_scope", "findings": [], "turns": 0}
         missing = sorted(set(task["changed_paths"]) - sources.keys())
         if missing:
+            pages = change_pages(self.files, task, self.before, SOURCE_LIMIT)
+            if pages:
+                return self._review_pages(task, pages)
             return {**scope, "status": "UNKNOWN", "reason": "incomplete_changed_sources",
                     "missing": missing, "findings": [], "turns": 0}
+        if not sources:
+            return {**scope, "status": "UNKNOWN", "reason": "empty_source_scope", "findings": [], "turns": 0}
+        return {**scope, **self._evaluate(task, sources, baseline=baseline), "turns": 1}
+
+    def _review_pages(self, task, pages):
+        supplied = sorted({p for sources, _ in pages for p in sources})
+        scope = {"supplied_files": supplied, "omitted_count": len(self.files) - len(supplied),
+                 "source_chars": 0, "change_pages": len(pages), "turns": 0}
+        findings = {}
+        priority = {"UNKNOWN": 1, "DESIGN_CONFLICT": 2, "VIOLATED": 3}
+        for i, (sources, removed) in enumerate(pages, 1):
+            scope["turns"] += 1
+            scope["source_chars"] += sum(map(len, sources.values())) + sum(len(x["before"]) for x in removed)
+            result = self._evaluate(task, sources, page={"page": [i, len(pages)], "removed_lines": removed})
+            if result.get("reason"):
+                return {**scope, **result}
+            for item in result["findings"]:
+                old = findings.get(item["id"])
+                if not old or priority[old["status"]] < priority[item["status"]]:
+                    findings[item["id"]] = item
+        # Each page was validated against the complete checklist. Only unanimous passes count.
+        return {**scope, "status": max((f["status"] for f in findings.values()), key=priority.get,
+                                       default="SATISFIED"),
+                "findings": list(findings.values()),
+                "satisfied_ids": [key for key in task["check_ids"] if key not in findings]}
+
+    def _evaluate(self, task, sources, *, baseline=None, page=None):
+        scope = {}
         # Select by evidence priority first. Only reorder the wire payload so
         # consecutive reviews can share an unchanged prefix. Keep edits near the task.
         changed = set(task["changed_paths"])
@@ -157,8 +198,10 @@ class ImplementationVerifier(BaseAgent):
         local = repair_scope(task, self.files, sources, baseline)
         if local:
             scope["rechecked_ids"] = local["check_ids"]
-        response = self.model.generate_json(REVIEW + LAYER[self.layer] + (RECHECK if local else ""), {
-            "sources": {path: sources[path] for path in ordered}, "omitted_count": scope["omitted_count"],
+        prompt = REVIEW + LAYER[self.layer] + (RECHECK if local else "") + (EXCERPTS if page else "")
+        response = self.model.generate_json(prompt, {
+            "sources": {path: sources[path] for path in ordered}, "omitted_count": len(self.files) - len(sources),
+            **(page or {}),
             **{k: v for k, v in task.items() if k not in focus},
             **{k: task[k] for k in focus if k in task}, **local})
 
@@ -182,7 +225,7 @@ class ImplementationVerifier(BaseAgent):
                 result["satisfied_ids"] = [i for i in task["check_ids"] if i in passed]
         except ValueError as error:
             result = {"status": "UNKNOWN", "reason": "invalid_review", "diagnostic": str(error), "findings": []}
-        return {**scope, **result, "turns": 1}
+        return {**scope, **result}
 
     def validate(self, satisfied, findings, checks, sources):
         if not isinstance(satisfied, list) or not isinstance(findings, list):
@@ -202,6 +245,7 @@ class ImplementationVerifier(BaseAgent):
                 if (not isinstance(path, str) or type(n) is not int or not isinstance(quote, str)
                         or path not in sources or not quote.strip() or n < 1
                         or n > len(self.files[path].splitlines()) or quote not in self.files[path].splitlines()[n-1]
+                        or f"{n}: {self.files[path].splitlines()[n-1]}" not in sources[path].splitlines()
                         or not isinstance(item.get("repair"), str) or not item["repair"].strip()):
                     raise ValueError(f"{item['id']}: cite a supplied source line and specify the repair")
         if not all(isinstance(i, str) for i in ids) or len(ids) != len(set(ids)) or set(ids) != checks:
@@ -247,6 +291,43 @@ def review_task(tree, schema, rid, primitives, *, ui=None, triggers=None, assign
     return task
 
 
+def _requests_literal(item, literal):
+    word = rf"(?<![\w-]){re.escape(literal)}(?![\w-])"
+    return all(re.search(word, item[key]) for key in ("expected", "repair"))
+
+
+def record_type_conflicts(entry, diagnostics):
+    """Keep compiler evidence only for a literal requested by an attempted repair at that site."""
+    history = entry.get("verification_history", [])
+    if not history or not history[-1].get("repair"):
+        return
+    for issue in history[-1]["findings"]:
+        if issue["status"] != "VIOLATED":
+            continue
+        location = issue["path"].removeprefix("frontend/") + "(" + str(issue["line"]) + ","
+        for line in (diagnostics or "").splitlines():
+            if not line.startswith((location, "frontend/" + location)):
+                continue
+            match = re.search(r"""TS2322: Type '"([^"]+)"' is not assignable to type """, line)
+            if match and _requests_literal(issue, match[1]):
+                entry.setdefault("type_conflicts", {})[issue["id"]] = {
+                    "path": issue["path"], "line": issue["line"], "quote": issue["quote"],
+                    "literal": match[1], "diagnostic": line[line.index(location):][:500]}
+
+
+def _resolve_conflicts(result, conflicts):
+    """A rejected literal is not a reason to repeat the identical change after a build repair."""
+    for item in result["findings"]:
+        prior = conflicts.get(item["id"])
+        if (item["status"] == "VIOLATED" and prior
+                and all(prior[k] == item[k] for k in ("path", "line", "quote"))
+                and _requests_literal(item, prior["literal"])):
+            item.update(status="DESIGN_CONFLICT", observed=prior["diagnostic"])
+            item.pop("repair")
+    if result["status"] == "VIOLATED" and all(f["status"] != "VIOLATED" for f in result["findings"]):
+        result["status"] = "DESIGN_CONFLICT"
+
+
 class ReviewGate:
     """Bound review to one stage and reuse the verdict on an identical snapshot."""
     def __init__(self, output, layer, settings, *, model=None):
@@ -256,6 +337,20 @@ class ReviewGate:
         self.confirmed = {}
         self.subjects = {}
         self.pending = None
+        self.before = None
+
+    def begin(self, rid, *, retained=()):
+        """One immutable pre-implementation baseline, shared by every repair of this leaf."""
+        self.before = None
+        if self.settings.verifier_mode != "off":
+            try:
+                files = snapshot(self.root, self.layer)
+            except OSError:
+                # Optional evidence for oversized changes must not block implementation.
+                return
+            for path in retained:
+                files.pop(path, None)  # Existing interrupted work needs review in full.
+            self.before = (rid, files)
 
     def check(self, entry, task, changed, *, tree=None, consumers=None, can_repair=True):
         mode = self.settings.verifier_mode
@@ -280,7 +375,20 @@ class ReviewGate:
                     related[owner] = {"source": tree.requirements[owner], "shared_files": sorted(overlap),
                                       "shared_checks": sorted(shared), "obligation": review.get("obligation")}
             task = {**task, "accepted_consumers": related}
+            if self.layer == "frontend":
+                conflicts = {key: list(errors) for key, element in task.get("elements", {}).items()
+                             if (errors := tuple(invalid_static_props(element)))}
+                if conflicts:
+                    task["component_constraints"] = conflicts
+                if entry.get("type_conflicts"):
+                    task["rejected_repairs"] = entry["type_conflicts"]
             task["changed_paths"] = sorted(set(changed).intersection(files))
+            unavailable = sorted(p for p in changed if p.startswith(f"{self.layer}/src/") and p not in files)
+            if unavailable:
+                verdict = {"mode": mode, "status": "UNKNOWN", "reason": "incomplete_changed_sources",
+                           "missing": unavailable, "findings": [], "turns": 0, "repair": False}
+                history.append(verdict)
+                return verdict
             digest = sha256(json.dumps([task, files], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             previous = history[-1] if history else {}
             cached = self.cache.get(rid)
@@ -294,12 +402,16 @@ class ReviewGate:
                 context = {**task, "previous_findings": previous.get("findings", [])}
                 if files:
                     verifier = ImplementationVerifier(self.layer, files, model=self.model)
+                    if self.before and self.before[0] == rid:
+                        verifier.before = self.before[1]
                     if pending and previous.get("digest") == pending[0] and previous.get("repair"):
                         result = verifier.review(context, baseline=pending[1])
                     else:
                         result = verifier.review(context)
                 else:
                     result = {"status": "UNKNOWN", "reason": "empty_source_scope", "findings": []}
+                if task.get("rejected_repairs"):
+                    _resolve_conflicts(result, task["rejected_repairs"])
                 result = {**result, "digest": digest}
                 if result["status"] == "SATISFIED":
                     self.confirmed[digest] = result
@@ -315,7 +427,8 @@ class ReviewGate:
             old.get("repair") and old.get("digest") == digest for old in history
         )
         repair = bool(violations and mode == "repair" and can_repair and not repeated)
-        if repair and len(violations) == len(result["findings"]) and not related and result.get("supplied_files"):
+        if (repair and len(violations) == len(result["findings"]) and not related
+                and result.get("supplied_files") and not result.get("change_pages")):
             # Retain only the immediate candidate in memory, never in history or prompts.
             design = {k: v for k, v in task.items() if k != "changed_paths"}
             self.pending = (digest, (deepcopy(design), files, result["supplied_files"]))

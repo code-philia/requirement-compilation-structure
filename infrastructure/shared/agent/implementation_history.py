@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import re
+
+from infrastructure.utils.files import read_source
 
 
 def compact_implementation_history(messages):
@@ -120,17 +123,82 @@ def _weight(message):
     return len(json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode())
 
 
-def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYTES, inspected=None):
+_LANDMARK = re.compile(r"(?:^\s*(?:export |async |default )*(?:function|class|interface|def) \w+"
+                       r"|\b(?:test|it|request|expect)\(|\bassert\.|\b(?:get|post|put|delete|patch)\()")
+
+
+def _retain_reads(files, messages, start, end, notice, spare):
+    """Rebuild the range cache from actual visible, current text, never from inspected line numbers."""
+    files.read_excerpts.clear()
+    files.discovery_cache.clear()
+    reads = {call["id"] for message in messages[start:] for call in message.get("tool_calls", ())
+             if call.get("function", {}).get("name") == "read_file"}
+    if not reads:
+        return
+    current = {}
+    seen = set()
+    archived_reads = 0
+    for i in range(len(messages) - 1, start - 1, -1):
+        message = messages[i]
+        if message.get("tool_call_id") not in reads:
+            continue
+        if i < end:
+            if spare < 300 or archived_reads >= 16:
+                break
+            archived_reads += 1
+        data = json.loads(message["content"]).get("result")
+        if not isinstance(data, dict) or not data.get("content"):
+            continue
+        path, first, last = (data.get(key) for key in ("path", "start_line", "end_line"))
+        if not path or not first or not last or not files.can_read(path):
+            continue
+        if path not in current:
+            try:
+                text = read_source(files.path(path))
+            except (OSError, ValueError):
+                continue
+            current[path] = hashlib.sha256(text.encode()).hexdigest(), text.splitlines(keepends=True)
+        digest, lines = current[path]
+        if "".join(lines[first-1:last]) != data["content"]:
+            continue
+        if i >= end:
+            files.read_excerpts.setdefault(path, []).append(
+                {"sha256": digest, "start_line": first, "end_line": last})
+            seen.update((path, n) for n in range(first, last + 1))
+            continue
+        # Spend only unused space on exact assertion, call and definition lines.
+        # Excerpts are navigation aids, never treated as full cached ranges.
+        hints = []
+        for n in range(first, min(last, len(lines)) + 1):
+            line = lines[n-1].rstrip()
+            if (path, n) not in seen and len(line) <= 240 and _LANDMARK.search(line):
+                hints.append(f"{n}: {line}")
+                seen.add((path, n))
+            if len(hints) >= 12:
+                break
+        if hints:
+            note = f"\nSelected earlier lines from {path}\n" + "\n".join(hints)
+            cost = len(json.dumps(note, ensure_ascii=False).encode())
+            if cost <= spare:
+                notice["content"] += note
+                spare -= cost
+
+
+def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYTES, inspected=None,
+                    min_history=0):
     """Keep intent, the latest validation and a suffix of whole tool turns."""
     tool_cost = sum(map(_weight, definitions))
-    budget = limit - tool_cost
     sizes = list(map(_weight, messages))
+    if min_history:
+        limit = max(limit, tool_cost + sum(sizes[:2]) + min_history)
+    budget = limit - tool_cost
     if sum(sizes) <= budget:
         return messages
     budget -= sum(sizes[:2])
     latest = next((i for i in range(len(messages) - 1, 1, -1)
                    if messages[i]["role"] == "user" and isinstance(messages[i]["content"], str)
-                   and messages[i]["content"].lower().startswith("latest host validation failure")), None)
+                   and messages[i]["content"].lower().startswith(
+                       ("latest host validation failure", '{"latest_host_feedback"'))), None)
     pinned = messages[:2]
     if latest is not None:
         feedback = messages[latest]
@@ -144,7 +212,8 @@ def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYT
         budget -= _weight(feedback)
     paths = sorted(files.changed_paths)
     notice = {"role": "user", "content":
-        "Earlier tool turns archived. Saved edits supersede initial sources. Read current ranges as needed. "
+        "Earlier tool turns archived. Saved edits supersede initial sources. "
+        "Re-read any cached or reused lines no longer visible. "
         "Changed files: " + ", ".join(paths)}
     # Carry progress even when an entire exploration cycle falls out of the window.
     notes = []
@@ -192,9 +261,8 @@ def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYT
         budget -= cost
         end = i
     projected = [*pinned, notice, *messages[end:]]
-    if sum(map(_weight, projected)) + tool_cost > limit:
+    spare = limit - sum(map(_weight, projected)) - tool_cost
+    if spare < 0:
         raise ValueError("Implementation task and latest feedback exceed the request budget before tool history")
-    # A cache hit must never point to evidence the model can no longer see.
-    files.read_excerpts.clear()
-    files.discovery_cache.clear()
+    _retain_reads(files, messages, start, end, notice, min(6000, spare))
     return projected

@@ -350,6 +350,12 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             limit: Maximum results to return (default: 20)
             context: Lines of context around each match (default: 2)
         """
+        if glob == ".":
+            glob = "**/*"
+        elif isinstance(glob, str) and glob and not any(ch in glob for ch in "*?["):
+            directory = glob.rstrip("/") + "/"
+            if any(path.startswith(directory) for path in file_tools_instance.available_paths):
+                glob = directory + "**/*"
         call = {
             "tool": "search_files",
             "query": query,
@@ -395,16 +401,16 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
             ToolParameter(
                 name="limit",
                 type="integer",
-                minimum=1, maximum=100,
-                description="Page size from 1 to 100 (default: 20). Use next_offset for more matches.",
+                minimum=1, maximum=100, cap_excess=True,
+                description="Page size 1-100 (default 20). Continue with next_offset.",
                 required=False,
                 default=20
             ),
             ToolParameter(
                 name="context",
                 type="integer",
-                description="Number of context lines around each match (default: 2)",
-                enum=list(range(6)),
+                description="Nearby lines per match, 0-5 (default 2). Use 0 for locations.",
+                minimum=0, maximum=5, cap_excess=True,
                 required=False,
                 default=2
             )

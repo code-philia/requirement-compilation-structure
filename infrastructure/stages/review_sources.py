@@ -1,6 +1,8 @@
-"""Rank whole source files for an obligation review. Never decide behavior from the index."""
+"""Rank whole files and page oversized changes without deciding behavior from an index."""
 
+from bisect import bisect_right
 from collections import defaultdict
+from difflib import SequenceMatcher
 from pathlib import PurePosixPath
 import posixpath
 import re
@@ -68,7 +70,7 @@ def _task_files(files, task):
             yield path
 
 
-def collect_sources(files, task, limit=SOURCE_LIMIT):
+def collect_sources(files, task, limit=SOURCE_LIMIT, *, excerpts=None):
     """Keep complete numbered files. Use broad discovery if there is no reliable entry point."""
     changed = set(task["changed_paths"])
     shared = {path for consumer in task["accepted_consumers"].values() for path in consumer["shared_files"]}
@@ -123,7 +125,12 @@ def collect_sources(files, task, limit=SOURCE_LIMIT):
     for path in sorted(candidates, key=priority):
         if not files[path].strip():
             continue
-        numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(files[path].splitlines(), 1))
+        if excerpts is not None and path in changed:
+            if path not in excerpts:
+                continue
+            numbered = excerpts[path]
+        else:
+            numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(files[path].splitlines(), 1))
         # Changed files are the first tier. Expand only for those files and
         # their supporting context, never to fill spare space with other code.
         size = used + len(numbered)
@@ -145,3 +152,96 @@ def collect_sources(files, task, limit=SOURCE_LIMIT):
         sources[path] = numbered
         used = size
     return sources
+
+
+# Navigation only. Coverage is determined by the diff, never by symbol matching.
+_BOUNDARY = re.compile(
+    r"^(?:(?:export |default |async )*(?:function|class|const|interface|type|def)\s+([\w$]+)"
+    r"|[ \t]{0,4}[\w$.]+\.(?:get|put|post|patch|delete|authorized|route)\s*\()")
+
+
+def _changed_blocks(path, before, current, task):
+    """Keep every changed block and every removed line, plus useful nearby definitions."""
+    lines = current.splitlines()
+    old = before.splitlines()
+    starts = [0]
+    definitions = {}
+    for i, line in enumerate(lines):
+        if match := _BOUNDARY.match(line):
+            if i:
+                starts.append(i)
+            if match[1]:
+                definitions[match[1]] = len(starts) - 1
+    starts.append(len(lines))
+    blocks, removed = set(), []
+    for tag, a, b, c, d in SequenceMatcher(None, old, lines).get_opcodes():
+        if tag == "equal":
+            continue
+        if b > a:
+            removed.append({"path": path, "before_line": a + 1, "current_line": c + 1,
+                            "before": "\n".join(old[a:b])})
+        # Include both sides of a deletion or insertion at a block boundary.
+        first = bisect_right(starts, max(0, c - 1)) - 1
+        last = min(len(starts) - 2, bisect_right(starts, d) - 1)
+        blocks.update(range(first, last + 1))
+    if not blocks:
+        blocks.update(range(len(starts) - 1))
+    anchors = {0}
+    for item in task.get("previous_findings", []):
+        if item.get("path") == path and type(item.get("line")) is int:
+            anchors.add(min(len(starts) - 2, bisect_right(starts, max(0, item["line"] - 1)) - 1))
+    for item in task.get("primitives", []):
+        signature = item.get("signature")
+        if isinstance(signature, str) and (match := _FUNCTION.search(signature)) and match[1] in definitions:
+            anchors.add(definitions[match[1]])
+    for i in blocks:
+        for line in lines[starts[i]:starts[i+1]]:
+            anchors.update(definitions[name] for name in _FUNCTION.findall(line) if name in definitions)
+
+    def numbered(index):
+        return "\n".join(f"{i+1}: {lines[i]}" for i in range(starts[index], starts[index+1]))
+
+    return ([numbered(i) for i in sorted(blocks)], [numbered(i) for i in sorted(anchors - blocks)], removed)
+
+
+def change_pages(files, task, before, limit=SOURCE_LIMIT):
+    """Page complete changed blocks. Return no pages when exact coverage cannot be guaranteed."""
+    if before is None:
+        return []
+    required, support, removed = [], [], []
+    for path in task["changed_paths"]:
+        if not files.get(path, "").strip():
+            return []
+        blocks, anchors, deleted = _changed_blocks(path, before.get(path, ""), files[path], task)
+        required.extend((path, block) for block in blocks)
+        support.extend((path, block) for block in anchors)
+        removed.extend(deleted)
+    old_size = sum(len(item["before"]) for item in removed)
+    available = limit - old_size
+    if not required or available <= 0:
+        return []
+    pages = []
+    current, used = {}, 0
+    for path, block in required:
+        if len(block) > available:
+            return []
+        if current and used + len(block) + 1 > available - min(SUPPORT_LIMIT, available // 8):
+            pages.append(current)
+            current, used = {}, 0
+        current.setdefault(path, []).append(block)
+        used += len(block) + 1
+    pages.append(current)
+    result = []
+    for page in pages:
+        spare = available - sum(len(block) + 1 for blocks in page.values() for block in blocks)
+        for path, block in support:
+            if len(block) + 1 <= spare:
+                page.setdefault(path, []).append(block)
+                spare -= len(block) + 1
+        excerpts = {p: "\n".join(sorted(parts, key=lambda s: int(s.partition(":")[0])))
+                    for p, parts in page.items()}
+        sources = collect_sources(files, task, limit=available, excerpts=excerpts)
+        if excerpts.keys() - sources.keys():
+            return []
+        result.append((sources, removed))
+    return result

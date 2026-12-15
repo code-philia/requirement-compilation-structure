@@ -2,13 +2,16 @@
 
 import hashlib
 import json
-from pathlib import Path
 import re
+from functools import partial
+from pathlib import Path
 
 from infrastructure.stages.backend.testing import canonical_contract, project_test_requirement as _test_requirement
 from infrastructure.stages.obligations import BACKEND_RULES, schema_context
 from infrastructure.shared.agent import AgentTool, BaseAgent
-from infrastructure.shared.agent.context import inline_sources
+from infrastructure.shared.agent.context import inline_sources, request_sites
+from infrastructure.shared.agent.implementation_context import context_tool, encode, read_section
+from infrastructure.shared.agent.implementation_history import bounded_history
 from infrastructure.shared.agent.files import source_paths
 from infrastructure.shared.agent.tools import FileTools
 from infrastructure.shared.project.authentication import contract
@@ -18,6 +21,11 @@ from infrastructure.utils.files import save_bytes, save_json
 
 
 PROMPT = BACKEND_RULES + """
+These tests precede implementation. New routes may not exist yet. Start from the
+accepted contracts. Do not search for an unimplemented handler to infer expectations.
+Use prior_suites and existing_route_locations only for shared fixture details.
+For any needed dependency or workflow with read_context, fetch that section first.
+Policy rows use the supplied column order. All rows apply with their original scope.
 Author complete TypeScript node:test files in test_directory. Choose the filenames, test count,
 scenario grouping, fixtures and assertions. Cover each accepted API primitive with at least one
 successful real HTTP call. Use the requirement's Given/When/Then, pre/postconditions, input/output
@@ -31,9 +39,17 @@ assertions for shared API IDs. For documented input boundaries, authorization sc
 and rejected mutations assert the exact outcome and absence of unwanted writes.
 After successful mutations verify persisted state through a fresh read where observable.
 
-Import createContractTest from ../../support/contract.js in a direct child of test_directory
-(adjust the relative import only if needed). In each test use
-const {database, baseURL, account, request} = createContractTest(t, import.meta.url).
+For a direct child of test_directory, follow this list example. Adapt the ID, Given,
+session and assertion to the actual fixture and expected outcome.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createContractTest } from '../../support/contract.js'
+test('list the prepared items', async t => {
+  const { request } = createContractTest(t, import.meta.url)
+  const { body } = await request('api-items', { status: 200, query: { page: 1 } })
+  assert.deepEqual(body, { items: [], total: 0 })
+})
+createContractTest returns { database, baseURL, account, request }.
 request(apiId, options) uses the supplied RequestOptions shape (internal, do not import).
 Use body for JSON or rawBody for raw data. session supplies Cookie and X-CSRF-Token.
 It sends the real
@@ -62,7 +78,10 @@ When revisiting a suite, read any missing test sources before editing. Preserve 
 assertions and scenarios, adapting only what the accepted contract or evidence requires.
 support_helpers gives actual signatures from backend/tests/support/helpers.ts. Use these
 without rediscovery. Read relevant_seed_files only for missing fixture facts.
-Read backend/tests/support/contract.ts only for missing harness details.
+request accepts :id or {id} via params. Use only declared API IDs. A 2xx/3xx
+request records coverage. Each test opens the suite database with FK checks on.
+Start writing from this interface and request_options. Only read an exact missing
+harness detail. prior_suites excerpts are partial examples of existing calls.
 The host compiles strict TypeScript and runs node:test. Skip broad
 exploration of manifests, boot scripts, seed files and route implementations. Check a specific
 fixture or dependency only when its details matter. Batch independent reads. Batch related edits and
@@ -80,8 +99,8 @@ HELPERS_PATH = "backend/tests/support/helpers.ts"
 HELPER_PURPOSES = {
     "loginSession": "POST /api/auth/login, requires cookie and csrfToken",
     "sessionIdentity": "GET /api/auth/me for the active session",
-    "sessionRequest": "send an authenticated request with session cookies and CSRF",
-    "insertGiven": "insert a new fixture",
+    "sessionRequest": "returns raw Response, updates session cookies and CSRF",
+    "insertGiven": "returns inserted values plus generated id where supported. Supply required columns and FK parents first",
     "findGiven": "find one unambiguous fixture or undefined",
     "ensureGiven": "reuse or insert by non-null PK/UNIQUE, reject conflicting values",
     "ownGiven": "insert record_access for a fixture",
@@ -97,7 +116,7 @@ def helper_index(output):
         return {}
     signatures = {}
     source = path.read_text(encoding="utf-8")
-    for declaration in re.findall(r"^export (interface \w+.*?\{[^{}]*\})", source, re.M):
+    for declaration in re.findall(r"^export (interface \w+[^{\n]*\{[^{}]*\})", source, re.M):
         signatures[" ".join(declaration.split())] = "exported type"
     # The session helper splits its parameter list across lines.
     for line in re.sub(r",\n[ \t]+", ", ", source).splitlines():
@@ -105,6 +124,30 @@ def helper_index(output):
         if match and match[1] in HELPER_PURPOSES and line.endswith(" {"):
             signatures[line.removeprefix("export ").removesuffix(" {")] = HELPER_PURPOSES[match[1]]
     return signatures
+
+
+def suite_examples(files, suites, limit=1600):
+    """Include actual call sites only for previously verified, identical API contracts."""
+    for suite in suites:
+        for path in suite["files"]:
+            if not files.can_read(path) or not path.endswith(".test.ts"):
+                continue
+            target = files.path(path)
+            if not target.is_file() or target.stat().st_size > 1_000_000:
+                continue
+            content = target.read_text(encoding="utf-8")
+            lines = content.splitlines()
+            for aid, number in request_sites(content):
+                if aid not in suite["shared_apis"]:
+                    continue
+                start = max(number - 1, 1)
+                snippet = "\n".join(lines[start - 1:number + 3])
+                if len(snippet) <= limit:
+                    suite["example"] = {"path": path, "line": start, "excerpt": snippet}
+                    limit -= len(snippet)
+                    break
+            if "example" in suite:
+                break
 
 
 def shared_suites(prior, rid, apis):
@@ -132,14 +175,55 @@ def api_primitives(primitives):
     return [primitive for primitive in primitives if primitive["type"] == "api"]
 
 
+def author_evidence(requirement, sections):
+    """Keep local scenarios, direct dependencies and policy facts in view."""
+    task = dict(_test_requirement(requirement))
+    evidence = task.get("backend_evidence")
+    if evidence:
+        current = evidence.get("requirement", {})
+        direct = set(current.get("dependencies", []))
+        dependencies = evidence.get("dependency_context", [])
+        if len(encode(dependencies)) > 8000:
+            compact = []
+            for node in dependencies:
+                rid = node["id"]
+                if rid in direct:
+                    compact.append(node)
+                else:
+                    key = f"dependency/{rid}"
+                    sections[key] = node
+                    compact.append({"id": rid, "name": node["name"], "read_context": key})
+            evidence["dependency_context"] = compact
+        processes = evidence.get("processes", {})
+        if len(encode(processes)) > 6000:
+            local = [current, *evidence.get("ancestor_context", []),
+                     *(node for node in dependencies if node["id"] in direct)]
+            keep = {pid for node in local for pid in node.get("processes", [])}
+            evidence["processes"] = dict(processes)
+            for pid, row in processes.items():
+                if pid not in keep:
+                    key = f"process/{pid}"
+                    sections[key] = row
+                    evidence["processes"][pid] = {"name": row.get("name"), "read_context": key}
+    matrix = task.get("authorization_matrix", {})
+    policies = matrix.get("related_resource_policies", [])
+    if len(policies) > 10 and all(isinstance(row, dict) and row.keys() == policies[0].keys() for row in policies):
+        columns = list(policies[0])
+        task["authorization_matrix"] = {**matrix, "related_resource_policies": {
+            "columns": columns, "rows": [[row[c] for c in columns] for row in policies]}}
+    return task
+
+
 class BackendTestGenerationAgent(BaseAgent):
     compact_history = True
 
-    def __init__(self, output, schema, requirement_id, checks, *, model, links=None):
+    def __init__(self, output, schema, requirement_id, checks, *, model, links=None, route_locations=None):
         super().__init__(model=model)
         self.links = links
         self.requirement_id = requirement_id
         self.examples = []
+        self.sections = {}
+        self.route_locations = route_locations or {}
         self._contract_snapshot = None
         self.output = output
         self.schema = schema
@@ -157,7 +241,14 @@ class BackendTestGenerationAgent(BaseAgent):
     def build_system_prompt(self):
         return PROMPT
 
+    def request_messages(self, definitions):
+        messages = super().request_messages(definitions)
+        # A large business contract must fit intact, with room for a full test edit and diagnostics.
+        return bounded_history(messages, definitions, self.files, self.sections,
+                               limit=256_000, min_history=112_000)
+
     def build_user_prompt(self, task):
+        suite_examples(self.files, task.get("prior_suites", ()))
         tables = [f"backend/src/db/tables/{name}.sql" for name in task["database_entities"]]
         paths = self.files.available_paths
         existing = sorted(path for path in paths if path.startswith(self.directory + "/"))
@@ -183,6 +274,7 @@ class BackendTestGenerationAgent(BaseAgent):
                               and bool(re.fullmatch(r"[\w.-]+(?<!\.d)\.ts", Path(path).name))), discovery=True)
         self.files = files
         tools = create_file_tools_for_agent(files).get_agent_tools(["read_file", "edit_file", "list_files", "search_files"])
+        tools.append(context_tool(partial(read_section, self.sections)))
         if self.links:
             tools.extend(self.links.tools(self.requirement_id, allow_updates=False))
         tools.append(AgentTool("finish_tests", "Submit all runnable .test.ts files for this requirement.", {
@@ -234,8 +326,10 @@ class BackendTestGenerationAgent(BaseAgent):
             authentication = contract(self.output)
             self.examples = shared_suites(prior or {}, self.requirement_id, apis)
             self.start({**(repair if feedback else {}),
+                        "existing_route_locations": self.route_locations,
                         "support_helpers": helper_index(self.output), "prior_suites": self.examples,
-                        "requirement": _test_requirement(requirement), "accepted_api_primitives": apis, "test_directory": self.directory,
+                        "requirement": author_evidence(requirement, self.sections),
+                        "accepted_api_primitives": apis, "test_directory": self.directory,
                         **schema_context("database_entities", {
                             name: self.schema["entities"][name] for name in sorted(entity_names)
                             if name in self.schema["entities"]}),
