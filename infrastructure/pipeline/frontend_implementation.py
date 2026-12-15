@@ -189,6 +189,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                 f'UI Elements: {len(ui_primitives.get("elements", {}))}, '
                 f'Triggers: {len(trigger_primitives.get("triggers", {}))}')
 
+    backend_impl = {}
     # Check Backend implementation status before starting Frontend
     console.show('Frontend Implementation | Checking Backend',
                 'Verifying Backend implementation status')
@@ -282,7 +283,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         report["verifier"] = review_summary(report, settings)
         save_json(arc_dir / "frontend_implementation.json", report)
 
-    reused = {rid for rid, item in entries.items() if item["status"] == "COMPLETE"}
+    reused = {rid for rid, item in entries.items() if settings.stage_end_checks and item["status"] == "COMPLETE"}
     if settings.verifier_mode != "off":
         for rid in reused:
             verifier.subjects[rid] = set(frontend_review_task(rid, entries[rid])["check_ids"]) - {rid}
@@ -338,7 +339,15 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
                        **rule_context(ui_primitives, rid)}
         # Get UI elements for this requirement
         element_ids = ui_primitives.get("requirements", {}).get(rid, [])
-        warnings = design_warnings.get(rid, [])
+        warnings = list(design_warnings.get(rid, []))
+        server = backend_impl.get("requirements", {}).get(rid, {})
+        if (server.get("design_fallback") or rid in backend_impl.get("unverified_contracts", ())
+                or not apis_by_requirement.get(rid)):
+            hints = backend_sources.route_hints(server.get("changed_files", []))
+            if hints or server.get("design_fallback"):
+                warnings.append({"type": "incomplete_api_design", "route_candidates": hints,
+                                 "server_summary": (server.get("summary") or "")[:600],
+                                 "instruction": "Confirm actual handlers before use. Shared files may contain unrelated routes."})
         if (not element_ids or rid not in trigger_primitives.get("requirements", {})
                 or any(warning.get("type") == "ui_proposal_rejected" for warning in warnings)):
             entry["design_fallback"] = True
@@ -453,7 +462,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
             "status": "PENDING"
         }
 
-        shell_before = shell_sources() if app_shell else {}
+        shell_before = shell_sources() if app_shell and settings.stage_end_checks else {}
         retained = {path for path in previous.get("changed_files", []) if (output_dir / path).is_file()}
         changed_paths = set()
         agent = None
@@ -623,7 +632,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         if retained or changed_paths:
             entry["changed_files"] = sorted(retained | changed_paths)
         entries[rid] = entry
-        if app_shell and shell_sources() != shell_before:
+        if settings.stage_end_checks and app_shell and shell_sources() != shell_before:
             recheck_after_layout.update(owner for owner in layout_consumers - {rid}
                                         if report["requirements"].get(owner, {}).get("status") == "COMPLETE")
         # Keep interrupted regression work in the same checkpoint as the source edits.
@@ -644,7 +653,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
     recheck = [rid for rid in report["requirements"]
                if (rid in reused or rid in recheck_after_layout) and report["requirements"][rid]["status"] in
                                     {"COMPLETE", "TESTS_FAILED", "TEST_EXECUTION_FAILED"}]
-    if recheck:
+    if settings.stage_end_checks and recheck:
         test_failures = {}
         pending_reviews = {rid for rid in recheck if entries[rid].get("review_pending")}
 
@@ -718,7 +727,7 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         checkpoint()
 
     workspace_build_failed = False
-    if design_has_warnings or any(item.get("regression_repairs") for item in entries.values()):
+    if settings.stage_end_checks and (design_has_warnings or any(item.get("regression_repairs") for item in entries.values())):
         build = verify_frontend_build(output_dir, console, builds=builds)
         report["verification"] = {"workspace_build": build}
         workspace_build_failed = build["status"] != "PASSED"

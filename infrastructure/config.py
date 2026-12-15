@@ -19,6 +19,8 @@ class CompilerConfig:
     ui_binding_batch_size: int = 1
     requirement_batch_size: int = 1
     implementation_batch_turns: int = 80
+    stage_end_checks: bool = True
+    backend_http_tests: bool = True
 
     def repair_budgets(self) -> dict[str, int]:
         return {
@@ -38,7 +40,12 @@ def load_compiler_config() -> CompilerConfig:
         "design": ("design_repair_iterations",),
         "model": ("model_request_retries", "model_request_timeout_seconds"),
     }
-    values = {}
+    workflow = config.get("workflow", {})
+    if not isinstance(workflow, dict) or workflow.keys() - {"stage_end_checks", "backend_http_tests"}:
+        raise ValueError("Invalid [workflow] settings")
+    if any(type(value) is not bool for value in workflow.values()):
+        raise ValueError("[workflow] settings must be booleans")
+    values = dict(workflow)
     for section, names in sections.items():
         settings = config.get(section)
         if not isinstance(settings, dict):

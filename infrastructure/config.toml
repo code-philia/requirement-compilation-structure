@@ -1,5 +1,11 @@
 # Configuration for the plusplus requirement compiler.
 
+[workflow]
+# Local validation and repairs remain enabled. The last preview probe decides GREEN.
+stage_end_checks = false
+# Enable the backend HTTP suite author, runner and test repairs together.
+backend_http_tests = false
+
 [implementation]
 # Frontend and backend use the same limits. Each requirement counts each gate
 # separately across all visits in this stage invocation. Contract/layout changes do

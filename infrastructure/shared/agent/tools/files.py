@@ -88,8 +88,9 @@ def read_file(files, path, start_line=None, end_line=None):
     digest = hashlib.sha256(content.encode()).hexdigest()
     lines = content.splitlines(keepends=True)
     requested_end = min(end_line if end_line is not None else len(lines), len(lines))
-    if files.stage in {'backend', 'frontend', 'ui', 'backend_implementation', 'frontend_implementation'} or (
-            files.stage == "backend_tests" and not automatic):
+    if files.stage in PREVIEW_STAGES:
+        end_line = min(end_line if end_line is not None else len(lines), start_line + 159)
+    elif files.stage in {'backend', 'frontend', 'ui'}:
         end_line = min(end_line if end_line is not None else start_line + 399, start_line + 1999)
     last = min(end_line if end_line is not None else len(lines), len(lines))
     reference = None
@@ -213,8 +214,8 @@ def edit_file(files, path, operation, new_content, old_content=""):
     else:
         raise FileToolError("INVALID_OPERATION", "Use create, replace, prepend or append", path)
     files._pending[path] = updated
-    if (files.stage in {"backend_implementation", "frontend_implementation"} and len(updated) > 80_000
-            and len(updated) > len(current or "") + 1000):
+    if (files.stage in {"backend_implementation", "frontend_implementation", "backend_tests"}
+            and len(updated) > len(current or "") and (len(updated) > 30_000 or updated.count("\n") >= 500)):
         adaptation["next_action"] = ("Saved. This module is large. Put new independent behavior in a separate "
                                      "module and make only local wiring or related edits here.")
     return {"path": path, "operation": operation, **adaptation}

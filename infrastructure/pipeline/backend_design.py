@@ -59,7 +59,8 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
         console.show('Backend Design | Images',
                      f'Loaded {len(compressed_images)} compressed images')
 
-    batch_size = load_compiler_config().requirement_batch_size
+    settings = load_compiler_config()
+    batch_size = settings.requirement_batch_size
 
     # Initialize report
     report = {
@@ -217,33 +218,35 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
                 report["summary"]["failed"] += 1
             console.show(f'Backend Design | Stage 2 - Completion | {rid} - ERROR', str(error))
 
-        changes = report.get("changes", [])[change_cursor:]
-        change_cursor += len(changes)
-        affected = {owner for change in changes for owner in change["affected_requirements"]}
-        for owner in sorted(affected - {rid}):
-            if not visits.get(owner) or owner in completion_order[idx:]:
-                continue
-            if visits[owner] < 2:
-                completion_order.append(owner)
-            else:
-                report.setdefault("propagation_warnings", []).append({"requirement": owner,
-                    "error": "Design changed after the bounded consumer review pass"})
+        if settings.stage_end_checks:
+            changes = report.get("changes", [])[change_cursor:]
+            change_cursor += len(changes)
+            affected = {owner for change in changes for owner in change["affected_requirements"]}
+            for owner in sorted(affected - {rid}):
+                if not visits.get(owner) or owner in completion_order[idx:]:
+                    continue
+                if visits[owner] < 2:
+                    completion_order.append(owner)
+                else:
+                    report.setdefault("propagation_warnings", []).append({"requirement": owner,
+                        "error": "Design changed after the bounded consumer review pass"})
         # Save checkpoint
         save_json(arc_dir / 'backend_design.json', report)
 
-    _recover_missing_contracts(report, tree, links, schema, console)
-
-    report = _finalize_contracts(report, tree, schema, links, compressed_images, console)
+    if settings.stage_end_checks:
+        _recover_missing_contracts(report, tree, links, schema, console)
+        report = _finalize_contracts(report, tree, schema, links, compressed_images, console)
     missing = []
     report["requirement_apis"] = requirement_apis(report, missing)
     if missing:
         report.setdefault("propagation_warnings", []).extend(missing)
-    for rid, entry in report["requirements"].items():
-        if entry["status"] == "COMPLETE":
-            entry["obligation_verification"] = verify_owner(tree, rid, entry)
-    for rid, issues in design_issues(report, tree).items():
-        report.setdefault("propagation_warnings", []).append({
-            "requirement": rid, "error": "Unresolved final design checks", "issues": issues})
+    if settings.stage_end_checks:
+        for rid, entry in report["requirements"].items():
+            if entry["status"] == "COMPLETE":
+                entry["obligation_verification"] = verify_owner(tree, rid, entry)
+        for rid, issues in design_issues(report, tree).items():
+            report.setdefault("propagation_warnings", []).append({
+                "requirement": rid, "error": "Unresolved final design checks", "issues": issues})
     report['summary']['primitives_completed'] = sum(entry.get('status') == 'COMPLETE'
                                                     for entry in report['requirements'].values())
     report['summary']['failed'] = len(tree.leaves) - report['summary']['primitives_completed']
@@ -360,6 +363,7 @@ def declare_primitives(
         if len(api_routes) != len(set(api_routes)):
             return [{"error": "Declare only one API per method and normalized route"}]
         by_type = {kind: {p["id"] for p in primitives if p["type"] == kind} for kind in ("api", "db_access")}
+        errors = []
         if links:
             records = links.recall_records()
             for row in records:
@@ -381,23 +385,17 @@ def declare_primitives(
                                           "submitted_id": primitive["id"], "requirement_id": row["requirement_id"],
                                           "primitive_id": existing["id"], "signature": existing["signature"]})
                         break
-            if conflicts:
-                return conflicts
-        unknown_references = []
+            errors.extend(conflicts)
         for primitive in primitives:
             field, target = ("callees", "db_access") if primitive["type"] == "api" else ("callers", "api")
             if unknown := set(primitive.get(field, [])) - by_type[target]:
-                unknown_references.append({"primitive_id": primitive["id"], "error":
-                                           f"Unknown {field}: {', '.join(sorted(unknown))}"})
-        if unknown_references:
-            return unknown_references
+                errors.append({"primitive_id": primitive["id"], "error":
+                               f"Unknown {field}: {', '.join(sorted(unknown))}"})
         verification = verify_primitive_obligations(req_obligation, primitives)
-        if verification["passed"]:
-            return None
-        return [{"error": format_verification_report(verification),
-                 "instruction": "Redeclare only the affected primitives using their existing IDs. "
-                                "To remove an extraneous declaration, use remove_primitive_ids in finish_declaration "
-                                "and correct any affected caller/callee references."}]
+        if not verification["passed"]:
+            errors.append({"error": format_verification_report(verification),
+                           "instruction": "Correct all affected API and callee IDs together. Keep unchanged IDs."})
+        return errors or None
 
     rejected = None
     if proposal is not None:
@@ -408,11 +406,21 @@ def declare_primitives(
                 return {"status": "PRIMITIVES_DECLARED", "phase": "phase1", "primitives": agent.get_primitives(),
                         "primitive_references": agent.primitive_references,
                         "obligation_verification": verification, "fix_attempts": 0}
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
             # A malformed proposal may have stopped halfway through a reuse operation.
             agent.api_primitives.clear()
             agent.db_primitives.clear()
             agent.primitive_references = links.references(requirement_id) if links else []
+            if isinstance(proposal, dict) and isinstance(proposal.get("reuse"), list):
+                # Re-parse independent local declarations without a broken import.
+                try:
+                    apply_declaration(agent, {**proposal, "reuse": []})
+                    rejected = [{"error": str(error), "retry_reuse": proposal["reuse"],
+                                 "instruction": "Recheck these imports against current owners. Reuse valid ones."},
+                                *(review() or [])]
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    agent.api_primitives.clear()
+                    agent.db_primitives.clear()
 
     try:
         agent.start({"requirement_id": requirement_id})

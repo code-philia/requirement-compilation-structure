@@ -152,6 +152,9 @@ class PrimitiveDeclarationAgent(BaseAgent):
         if self.links:
             prompt["related_design"] = self.links.context(
                 self.requirement_id, self.get_primitives(), include_instruction=False)
+            if include_schema and (index := self.links.candidate_apis(self.requirement_id, req_obligation)):
+                prompt["candidate_apis"] = index
+                prompt["instructions"].append("candidate_apis maps IDs to [owner, signature]. Check behavior before reuse.")
         return prompt
 
     def build_tools(self) -> list[AgentTool]:

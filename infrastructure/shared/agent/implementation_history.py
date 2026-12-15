@@ -166,7 +166,7 @@ def _retain_reads(files, messages, start, end, notice, spare):
                 {"sha256": digest, "start_line": first, "end_line": last})
             seen.update((path, n) for n in range(first, last + 1))
             continue
-        # Spend only unused space on exact assertion, call and definition lines.
+        # Carry exact assertion, call and definition lines across compaction.
         # Excerpts are navigation aids, never treated as full cached ranges.
         hints = []
         for n in range(first, min(last, len(lines)) + 1):
@@ -228,11 +228,15 @@ def bounded_history(messages, definitions, files, sections, *, limit=REQUEST_BYT
     budget -= _weight(notice)
     end = len(messages)
     start = (latest + 1) if latest is not None else 2
+    reserve = min(6000, max(0, budget // 12))
     while end > start:
         i = end - 1
         while i > start and messages[i]["role"] == "tool":
             i -= 1
         cost = sum(sizes[i:end])
+        # Reserve a small amount for earlier evidence only after a complete exchange fits.
+        if cost <= budget and cost > budget - reserve and any(m["role"] == "assistant" for m in messages[end:]):
+            break
         if cost > budget:
             if not any(m.get("role") == "assistant" for m in messages[end:]):
                 # Preserve native calls and small results. Page only the largest tool

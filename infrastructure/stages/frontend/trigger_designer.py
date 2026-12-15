@@ -110,7 +110,7 @@ class TriggerDesigner:
             "steps": {}
         }
 
-    def design(self, arc_dir, *, batch_size=1):
+    def design(self, arc_dir, *, batch_size=1, final_checks=True):
         """Publish validated proposals or usable trigger definitions after retries."""
         failures = []
         if self.console:
@@ -150,6 +150,8 @@ class TriggerDesigner:
                 save_json(arc_dir / "trigger_framework_intermediate.json", self.trigger_framework)
 
         self.trigger_framework["failures"] = {item["requirement_id"]: item for item in failures}
+        if not final_checks:
+            return self.trigger_framework
         owners = (rid for rid in self.tree.leaves if self.ui_primitives["requirements"].get(rid))
         self.trigger_framework = repair_design(
             self.trigger_framework, owners, self._issues, self._repair,

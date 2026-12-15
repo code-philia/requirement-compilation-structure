@@ -466,7 +466,7 @@ def create_file_tools(file_tools_instance) -> list[ToolDefinition]:
     edit_file_tool = ToolDefinition(
         name="edit_file",
         description="Create a file that does not yet exist, insert at a file boundary, or replace one unique exact span. "
-                    "Send separate edit_file calls in one response for related changes. Large additions are allowed. "
+                    "Send separate edit_file calls in one response for related changes. Keep new responsibilities in focused modules. "
                     "Keep existing files intact outside the target span. Never submit a full file as old_content.",
         category="file",
         handler=edit_file_handler,

@@ -2,6 +2,11 @@
 
 IMPLEMENTATION_WORKFLOW = """
 Implementing primitives
+- Explicit source requirements and scenario outcomes take precedence over derived design.
+  Implement missing behavior in this layer even if no primitive covers it. For a conflict,
+  keep compatible contracts, existing consumers and authorization boundaries intact.
+  Adapt locally in code and mention the conflicting ID and decision in the summary.
+  Leave published design artifacts unchanged. Never claim a blocked outcome is implemented.
 - Keep the full requirement and scenarios in view. Implement all records in the current
   focus, including shared behavior. Other batches are linked by ID. When a section is referenced,
   use read_context with its exact name to inspect omitted evidence. Do not reimplement a shared dependency.
@@ -26,7 +31,9 @@ Working with files
   large shared file, prefer a small integration edit. Do not copy helpers, split a
   transaction, duplicate routes or reorganize working code just to reduce file size.
 - Start from the supplied contracts, diagnostics and current_sources. Treat supplied
-  source as a fresh read. If it covers an edit, submit that edit immediately. Use list_files to locate
+  source as a fresh read. focused_lines are partial source excerpts with 1-based positions.
+  When evidence is sufficient, edit immediately. Use at most three discovery calls
+  between saved edits. Use list_files to locate
   unknown paths and search_files for a named symbol. When several reads are independent,
   issue separate read_file calls in one response. Wait for the results before deciding edits
   that depend on those reads. Reuse unchanged excerpts from earlier results. For discovery,
@@ -39,7 +46,9 @@ Working with files
 - Match the local code and reuse existing helpers. Submit related edits as multiple edit_file
   calls in one response. Each call targets one file or one exact local span. For replace,
   copy old_content with its original spacing and include enough context to match once.
-  Large new functions and complete new files are fine. Preserve unrelated parts of existing
+  Aim for focused modules under ~400 lines or 25k characters. Keep shared entry points
+  for wiring. Split new responsibilities into named handlers, services or components
+  before extending a large file. Never name modules by batch. Preserve unrelated parts of existing
   files, including shared registrations and other requirements' behavior.
 - Source-only repairs must use existing dependencies. Otherwise, when implementation requires a
   new package, batch related packages with install_dependencies before importing

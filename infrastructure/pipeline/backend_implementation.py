@@ -52,7 +52,7 @@ def _test_accounts(output, raw):
 def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterations=None, *,
                       batch_size=1, max_test_generation_attempts=None, max_obligation_fix_iterations=None,
                       max_test_fix_iterations=None, compiler_config: CompilerConfig | None = None, builds=None):
-    """Generate the HTTP suite before implementation and apply a separate repair budget per gate."""
+    """Implement each leaf and apply a separate repair budget per enabled gate."""
     settings = compiler_config or load_compiler_config()
     invocation_limit = max_turns
     batch_turns = settings.implementation_batch_turns if max_turns is None else max_turns
@@ -109,11 +109,12 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             context["authorization_matrix"] = authorization_context(tree, rid)
         record = design["requirements"].get(rid, {})
         context["contract_status"] = ("confirmed" if record.get("status") == "COMPLETE" else
-                                      "partial" if record.get("primitives") else "missing")
+                                      "partial" if record.get("status") == "PARTIAL" else "missing")
         if context["contract_status"] != "confirmed":
             context["design_fallback"] = "Implement directly from this requirement and its scenarios. " \
-                "Use supplied HTTP contracts/tests where available and inspect existing APIs before adding routes. " \
-                "List unresolved assumptions in the summary. Treat all supplied contracts as read-only."
+                "Use compatible HTTP contracts where available and inspect existing APIs before adding routes. " \
+                "For required server behavior without a contract, implement and register a compatible real route. " \
+                "List its method and path in the summary. Treat published designs as read-only."
         return context
 
     budgets = settings.repair_budgets()
@@ -124,8 +125,11 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         budgets["obligation"] = max_obligation_fix_iterations
     if max_test_fix_iterations is not None:
         budgets["test"] = max_test_fix_iterations
-    budgets["test_authoring"] = budgets["test"]
-    accounts = _test_accounts(output, read_artifact(arc_dir, "requirements.json"))
+    if settings.backend_http_tests:
+        budgets["test_authoring"] = budgets["test"]
+        accounts = _test_accounts(output, read_artifact(arc_dir, "requirements.json"))
+    else:
+        budgets.pop("test", None)
     test_author = None
 
     def generate_tests(rid, primitives, entry, *, feedback=None):
@@ -181,9 +185,8 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                     "type": f"{name}_error", "diagnostics": result["output"][-8000:]}
         if failure := runtime_failure(entry):
             return failure
-        if failure := http_failure(rid, primitives, entry):
+        if settings.backend_http_tests and (failure := http_failure(rid, primitives, entry)):
             return failure
-        # Only spend a model call on a candidate that can run and pass its HTTP suite.
         verification = verify_all_obligations(
             verifier, tree, schema, rid, primitives, entry, report,
             can_repair=allow_repair and entry["repair_iterations"]["obligation"] < budgets["obligation"])
@@ -245,7 +248,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
 
     # Initialize implementation report
     report = {
-        'version': 'v2_http_verified_implementation',
+        'version': 'v2_http_verified_implementation' if settings.backend_http_tests else 'v2_implementation',
         'stage': STAGE,
         'repair_budgets': budgets,
         'agent_max_turns': max_turns,
@@ -292,10 +295,12 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         }
 
         try:
-            generate_tests(rid, primitives, entry)
+            suite = {}
+            if settings.backend_http_tests:
+                generate_tests(rid, primitives, entry)
+                suite["http_tests"] = entry["test_generation"]["files"]
             verifier.begin(rid)
             agent = make_agent(rid, primitives, max_turns=batch_turns)
-            suite = {"http_tests": entry["test_generation"]["files"]}
             result = agent.run({"requirement_id": rid, **suite}, console=console, max_turns=invocation_limit)
             repairs = repair_counts.setdefault(rid, dict.fromkeys(budgets, 0))
             entry["repair_iterations"] = repairs
@@ -309,7 +314,9 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
             result = recover_batches(agent, result, check=interrupted_build, counts=repairs,
                                      budgets=budgets, console=console, max_turns=max_turns)
             entry.update(result)
-            if result.get("pending_batches"):
+            if result.get("pending_batches") or (
+                    not settings.backend_http_tests and result["status"] in {"INCOMPLETE", "EXHAUSTED"}
+                    and not result.get("changed_files")):
                 entry["status"] = "INCOMPLETE"
             elif result["status"] in {"COMPLETE", "INCOMPLETE", "EXHAUSTED"}:
                 remaining = {layer: max(0, limit - repairs[layer]) for layer, limit in budgets.items()}
@@ -384,10 +391,15 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         }
         return all(item["passed"] for item in report["final_checks"].values())
 
-    console.show("Backend Implementation | Final Verification", "Running final compilation checks")
-    all_passed = final_build()
+    if settings.stage_end_checks:
+        console.show("Backend Implementation | Final Verification", "Running final compilation checks")
+        all_passed = final_build()
+    else:
+        # The last local checkpoint probes the cumulative workspace after all edits.
+        last = report["requirements"][order[-1]] if order else {}
+        all_passed = last.get("runtime", {}).get("status") == "PASSED"
     accepted = [rid for rid, item in report["requirements"].items() if item["status"] == "COMPLETE"]
-    if not all_passed and accepted:
+    if settings.stage_end_checks and not all_passed and accepted:
         last_rid = next((rid for rid in reversed(order)
                          if report["requirements"].get(rid, {}).get("changed_files")), accepted[-1])
         entry = report["requirements"][last_rid]
@@ -401,7 +413,8 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
                 agent.run({"type": "final_build_error", "iteration": attempt,
                            "failed_checks": {name: check["output"] for name, check in report["final_checks"].items()
                                              if not check["passed"]},
-                           "http_tests": entry["test_generation"]["files"]}, console=console, max_turns=max_turns)
+                           **({"http_tests": entry["test_generation"]["files"]} if settings.backend_http_tests else {})},
+                          console=console, max_turns=max_turns)
                 all_passed = final_build()
             except Exception as error:
                 report["final_fix_error"] = str(error)

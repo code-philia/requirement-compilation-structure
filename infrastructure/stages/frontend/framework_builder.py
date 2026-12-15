@@ -145,7 +145,7 @@ class UIFrameworkBuilder:
         }
 
 
-    def build(self, arc_dir, *, batch_size=1):
+    def build(self, arc_dir, *, batch_size=1, final_checks=True):
         """Build UI framework for all leaf requirements.
 
         Returns:
@@ -173,6 +173,8 @@ class UIFrameworkBuilder:
             if arc_dir and idx % 10 == 0:
                 save_json(arc_dir / "ui_framework_intermediate.json", self.framework)
 
+        if not final_checks:
+            return self.framework
         self.framework = repair_design(
             self.framework, self.tree.leaves, self._issues, self._repair,
             limit=MAX_DESIGN_REPAIRS, console=self.console, label="UI framework")

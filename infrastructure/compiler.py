@@ -216,7 +216,7 @@ class Compiler:
             print(f"[DEBUG SESSION WARNING] Could not initialize debugging: {error}", flush=True)
             self.debug_session = None
         try:
-            compiler_config = None
+            compiler_config = load_compiler_config()
             for name, function, _ in passes:
                 try:
                     missing = self._missing_prerequisites(name)
@@ -227,8 +227,6 @@ class Compiler:
                         self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause,
                                            predefined_login=self.predefined_login)
                     elif function in (implement_backend, implement_frontend):
-                        if compiler_config is None:
-                            compiler_config = load_compiler_config()
                         arguments = (self.input_dir, self.arc_dir) if function is implement_frontend else (self.arc_dir,)
                         options = {"previous_requirements": resume.requirements} if resume else {}
                         self._run(name, function, *arguments, pause=self.pause,
@@ -242,7 +240,8 @@ class Compiler:
                         "status": "FAILED", "error": str(error), "traceback": traceback.format_exc(),
                     }
                     print(f"[WARNING] {name}: {error}", flush=True)
-                if name in {"project_initialization", "build_database", "implement_backend", "implement_frontend"}:
+                if compiler_config.stage_end_checks and name in {
+                        "project_initialization", "build_database", "implement_backend", "implement_frontend"}:
                     try:
                         install_dependencies(self.output_dir)
                         runtime = ApplicationRecovery(self.output_dir, builds).checkpoint(name)

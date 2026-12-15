@@ -95,7 +95,8 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         builder = UIFrameworkBuilder(requirements, schema, backend, arc_dir, model, console)
         settings = load_compiler_config()
         batch_size = settings.requirement_batch_size
-        ui_framework = builder.build(arc_dir, batch_size=batch_size)
+        final_checks = settings.stage_end_checks
+        ui_framework = builder.build(arc_dir, batch_size=batch_size, final_checks=final_checks)
 
         # Save Phase 1 output
         save_json(arc_dir / "ui_framework.json", ui_framework)
@@ -103,35 +104,32 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                     f"Saved to: {arc_dir / 'ui_framework.json'}")
 
         validation = ui_framework.get("validation", {})
-        save_json(arc_dir / "ui_framework_validation.json", validation)
-        if not validation.get("valid", False):
-            console.show("Frontend Design | Phase 1 Validation WARNINGS",
-                        f"Errors: {len(validation.get('errors', []))}")
-            for error in validation.get("errors", [])[:5]:  # Show first 5 errors
-                console.show("Validation Error", "  - " + str(error))
-
-            # For now, continue even with errors (they might be minor)
-            # Severe errors will cause Phase 2 to fail
+        if final_checks:
+            save_json(arc_dir / "ui_framework_validation.json", validation)
+            if not validation.get("valid"):
+                console.show("Frontend Design | Phase 1 Validation WARNINGS", str(validation.get("errors", [])[:5]))
 
         # Phase 2: Obligation Propagation
         console.show("Frontend Design | Phase 2: Obligation Propagation", "Propagating data-flow obligations")
 
         propagator = UIObligationPropagator(ui_framework, requirements, schema, backend, model, console)
-        ui_primitives = propagator.propagate(arc_dir, batch_size=max(settings.ui_binding_batch_size, batch_size))
+        ui_primitives = propagator.propagate(arc_dir, batch_size=max(settings.ui_binding_batch_size, batch_size),
+                                            final_checks=final_checks)
 
         # Save Phase 2 output (final primitives)
         save_json(arc_dir / "ui_primitives.json", ui_primitives)
-        obligation_verification = ui_primitives["obligation_verification"]
+        obligation_verification = ui_primitives.get("obligation_verification", {})
         framework_failures = ui_framework.get("proposal_failures", {})
         pending_navigation = [issue for issue in validation.get("warnings", []) if issue["type"] == "pending_menu_target"]
         analysis_issues = [*framework_failures.values(), *pending_navigation,
                            *ui_primitives["analysis_issues"], *backend["diagnostics"]]
         console.show("Frontend Design | Phase 2 Complete" if not analysis_issues
                      else "Frontend Design | Phase 2 Warnings", f"Saved to: {arc_dir / 'ui_primitives.json'}")
-        console.show("Frontend Design | Obligation Verification",
-                     obligation_verification["status"])
+        if final_checks:
+            console.show("Frontend Design | Obligation Verification",
+                         obligation_verification["status"])
 
-        save_json(arc_dir / "ui_obligation_issues.json", obligation_verification["issues"])
+            save_json(arc_dir / "ui_obligation_issues.json", obligation_verification["issues"])
 
         # Legacy compatibility: Save ui_design.json for stages that expect it
         # (This can be removed once all stages are updated)
@@ -151,24 +149,20 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         from infrastructure.stages.frontend.trigger_primitives import verify_obligation_conservation
 
         designer = TriggerDesigner(ui_primitives, requirements, schema, backend, model, console)
-        trigger_framework = designer.design(arc_dir, batch_size=batch_size)
+        trigger_framework = designer.design(arc_dir, batch_size=batch_size, final_checks=final_checks)
 
         # Save trigger framework
         save_json(arc_dir / "trigger_primitives.json", trigger_framework)
         trigger_validation = trigger_framework.get("validation", {})
-        console.show("Frontend Design | Phase 3 Complete" if trigger_validation.get("valid") else "Frontend Design | Phase 3 Failed",
-                    f"Saved trigger report to: {arc_dir / 'trigger_primitives.json'}")
-        if not trigger_validation.get("valid", False):
-            console.show("Frontend Design | Trigger Validation Errors",
-                        f"Errors: {len(trigger_validation.get('errors', []))}")
-            for error in trigger_validation.get("errors", [])[:5]:
-                console.show("Trigger Validation Error", "  - " + str(error))
-
-        trigger_verification = verify_obligation_conservation(trigger_framework, backend, tree)
-        console.show("Frontend Design | Trigger Obligation Verification",
-                     trigger_verification["status"])
-
-        save_json(arc_dir / "trigger_obligation_issues.json", trigger_verification["issues"])
+        trigger_verification = {}
+        if final_checks:
+            trigger_verification = verify_obligation_conservation(trigger_framework, backend, tree)
+            save_json(arc_dir / "trigger_obligation_issues.json", trigger_verification["issues"])
+            console.show("Frontend Design | Trigger Obligation Verification", trigger_verification["status"])
+        else:
+            analysis_issues.extend(trigger_framework.get("failures", {}).values())
+            analysis_issues.extend({"requirement": rid, "type": "unresolved_bindings", "details": item["unresolved"]}
+                                   for rid, item in ui_primitives["obligations"].items() if item.get("unresolved"))
 
         # Legacy compatibility: Save trigger_design.json
         legacy_trigger_design = {
@@ -185,8 +179,10 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             "requirements": len(ui_primitives.get("requirements", {})),
             "elements_with_data": sum(1 for elem in ui_primitives.get("elements", {}).values()
                                        if elem.get("data")),
-            "api_actions": trigger_validation.get("stats", {}).get("api_actions", 0),
-            "ui_actions": trigger_validation.get("stats", {}).get("ui_actions", 0)
+            "api_actions": sum(action.get("kind") == "api" for trigger in trigger_framework["triggers"].values()
+                               for action in trigger.get("action", [])),
+            "ui_actions": sum(action.get("kind") == "ui" for trigger in trigger_framework["triggers"].values()
+                              for action in trigger.get("action", []))
         }
         console.show("Frontend Design | Statistics",
                     f"Pages: {stats['pages']}, "
@@ -203,10 +199,12 @@ def design_frontend(arc_dir: Path, pause: bool = False):
             and ui_primitives["elements"].get(page["root"], {}).get("type") == "page"
             for page in ui_primitives["pages"].values()
         )
-        usable_framework = validation.get("valid") and has_requirement_route
-        passed = (usable_framework and trigger_validation.get("valid") and not analysis_issues
-                  and obligation_verification["all_satisfied"] and trigger_verification["all_satisfied"])
-        if passed:
+        usable_framework = has_requirement_route and (not final_checks or validation.get("valid"))
+        if not final_checks:
+            status = "GREEN" if usable_framework and not analysis_issues else "READY_WITH_WARNINGS"
+            console.show("Frontend Design | Complete", f"Published local designs with {len(analysis_issues)} issues")
+        elif (usable_framework and trigger_validation.get("valid") and not analysis_issues
+              and obligation_verification["all_satisfied"] and trigger_verification["all_satisfied"]):
             status = "GREEN"
             console.show("Frontend Design | Complete", "Design artifacts passed validation")
         elif usable_framework:
@@ -219,14 +217,14 @@ def design_frontend(arc_dir: Path, pause: bool = False):
                       "See .arc/ui_framework_validation.json." if not validation.get("valid") else
                       "No route root is assigned to a leaf requirement.")
             console.show("Frontend Design | Failed", reason)
+        verification = {"analysis_issues": analysis_issues}
+        if final_checks:
+            verification.update(framework_validation=validation, obligation_verification=obligation_verification,
+                                trigger_validation=trigger_validation, trigger_verification=trigger_verification)
         summary = {
             "status": status,
             "statistics": stats,
-            "framework_validation": validation,
-            "obligation_verification": obligation_verification,
-            "analysis_issues": analysis_issues,
-            "trigger_validation": trigger_validation,
-            "trigger_verification": trigger_verification,
+            **verification,
             "outputs": {
                 "ui_framework": "ui_framework.json",
                 "ui_primitives": "ui_primitives.json",
@@ -237,18 +235,7 @@ def design_frontend(arc_dir: Path, pause: bool = False):
         }
         save_json(arc_dir / "frontend_design.json", summary)
 
-        # Return result for compiler
-        return {
-            "status": summary["status"],
-            "statistics": stats,
-            "verification": {
-                "framework_validation": validation,
-                "obligation_verification": obligation_verification,
-                "analysis_issues": analysis_issues,
-                "trigger_validation": trigger_validation,
-                "trigger_verification": trigger_verification,
-            },
-        }
+        return {"status": status, "statistics": stats, "verification": verification}
 
     except FileNotFoundError as e:
         console.show("Frontend Design | ERROR", f"Required input file not found: {e}")

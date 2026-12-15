@@ -3,7 +3,8 @@
 import json
 
 from .agent import AgentTool, BaseAgent
-from .implementation_history import REQUEST_BYTES, bounded_history
+from .implementation_history import REQUEST_BYTES, bounded_history, _weight
+from .workspace_focus import WorkspaceFocus
 
 
 BATCH_CHARS = 28_000
@@ -190,6 +191,26 @@ def _project_frontend(prompt, design, sections):
     return primary
 
 
+def _section_reference(key, value, detail):
+    ref = {"read_context": key}
+    if key == "preserve_consumers" and isinstance(value, list):
+        ref["owners"] = [[row["owner"], row["primitive"]] for row in value
+                         if isinstance(row, dict) and "owner" in row and "primitive" in row]
+    if key == "database_schema" and isinstance(value, dict):
+        ref["keys"] = list(value)
+        fields = {f for row in detail.get("primitives", []) for mode in ("read", "write")
+                  for f in row.get("data_obligation", {}).get(mode, [])}
+        types = {}
+        for field in sorted(fields):
+            table, _, column = field.partition(".")
+            metadata = value.get(table, {}).get("fields", {}).get(column, {})
+            if "type" in metadata:
+                types[field] = metadata["type"]
+        if types and _weight(types) <= 5000:
+            ref["focused_types"] = types
+    return ref
+
+
 class ImplementationContext:
     def __init__(self, task, *, limit=BATCH_CHARS, repair=False):
         prompt = dict(task)
@@ -220,7 +241,7 @@ class ImplementationContext:
                 for (_, key), record in batch.items():
                     self.sections[f"id/{key}"] = record
 
-    def prompt(self, *, reserve_history=False):
+    def prompt(self, *, reserve_history=False, target_bytes=None, excerpts=None):
         result = dict(self.primary)
         if len(self.batches) > 1:
             result["focus"] = "repair only" if self.repair else f"batch-{self.index + 1} of {len(self.batches)}"
@@ -234,22 +255,27 @@ class ImplementationContext:
         result.update(self.common)
         # Reserve space for tools, diagnostics and reads on unusually large leaves.
         # Keep the requirement, focused contracts and supplied file references intact.
+        if excerpts:
+            result["focused_lines"] = excerpts
+        pinned = target_bytes if target_bytes is not None else (
+            REQUEST_BYTES // 2 if reserve_history else REQUEST_BYTES * 2 // 3)
         text = encode({k: v for k, v in result.items() if k != "_images"})
-        pinned = REQUEST_BYTES // 2 if reserve_history else REQUEST_BYTES * 2 // 3
-        pressure = len(text.encode()) + len(result.get("_images", [])) * 4096 - pinned
-        if pressure > 0:
-            for key in ("database_schema", "backend_implementation", "related_consumers",
-                        "related_implementation", "existing_source_paths", "canonical_fields"):
-                scope = result["design_constraints"] if key == "canonical_fields" and self.frontend else result
-                if key not in scope:
-                    continue
-                size = len(encode(scope[key]).encode())
-                if size > 3000:
-                    self.sections[key] = scope[key]
-                    scope[key] = {"read_context": key}
-                    pressure -= size
-                    if pressure <= 0:
-                        break
+        pressure = _weight({"role": "user", "content": text}) + len(result.get("_images", [])) * 4096 - pinned
+        for key in ("database_schema", "backend_implementation", "related_consumers",
+                    "related_implementation", "existing_source_paths", "canonical_fields", "preserve_consumers",
+                    "related_design", "other_batches"):
+            if pressure <= 0:
+                break
+            scope = result["design_constraints"] if key == "canonical_fields" and self.frontend else result
+            if key not in scope:
+                continue
+            value = scope[key]
+            size = _weight({"content": encode(value)})
+            if size > 3000:
+                ref = _section_reference(key, value, detail)
+                self.sections[key] = value
+                scope[key] = ref
+                pressure -= size - _weight({"content": encode(ref)})
         return result
 
     def focus(self, feedback):
@@ -295,21 +321,41 @@ class ImplementationContext:
 
 class ImplementationAgent(BaseAgent):
     compact_history = True
+    workspace = None
 
     def prepare_context(self, prompt, *, repair):
         self.batch_summaries = []
         self.context = ImplementationContext(prompt, repair=repair)
         if repair:
             self.context.focus(prompt.get("repair_feedback", prompt.get("implementation_task", {})))
-        return self.context.prompt()
-
-    def start(self, input):
-        super().start(input)
+        self.workspace = WorkspaceFocus(self.file_tools)
+        self.workspace.bind(self.tools)
+        self.workspace.related.update(self.context.common.get("current_sources", {}))
+        self.workspace.related.update(self.context.common.get("source_roles", {}))
+        # Small projects often have a single owner and no requirement links yet.
+        paths = self.context.common.get("existing_source_paths", [])
+        if len(paths) <= 6:
+            self.workspace.related.update(paths)
         extra = " Also accepts batch-N and id/<primitive ID> listed in other_batches."
         self.tools["read_context"] = context_tool(self.context.read, extra if len(self.context.batches) > 1 else "")
-        return self.messages
+        return self._focused_prompt()
+
+    def _focused_prompt(self, reserve_history=False, feedback=None):
+        ctx = self.context
+        if self.workspace is None:
+            self.workspace = WorkspaceFocus(self.file_tools)
+        if feedback is not None:
+            self.workspace.focus_diagnostics(feedback)
+        tests = ctx.primary.get("implementation_task", {}).get("http_tests", [])
+        evidence = ctx.common.get("backend_implementation" if ctx.frontend else "related_implementation")
+        excerpts = self.workspace.excerpts(tests, ctx.batches[ctx.index], evidence)
+        fixed = _weight({"role": "system", "content": self.build_system_prompt()})
+        fixed += sum(_weight(tool.definition()) for tool in self.tools.values())
+        target = REQUEST_BYTES - fixed - (96_000 if reserve_history else 80_000) - 1024
+        return ctx.prompt(target_bytes=target, excerpts=excerpts)
 
     def request_messages(self, definitions):
+        self.workspace.restrict(definitions)
         messages = bounded_history(super().request_messages(definitions), definitions,
                                    self.file_tools, self.context.sections, inspected=self.context.inspected)
         # History compression itself can create a section on any turn.
@@ -318,7 +364,6 @@ class ImplementationAgent(BaseAgent):
         return messages
 
     def _track_files(self, calls, results):
-        wrote = False
         for call, record in zip(calls, results):
             if call.function.name not in ("edit_file", "read_file"):
                 continue
@@ -330,12 +375,10 @@ class ImplementationAgent(BaseAgent):
                 continue
             if call.function.name == "edit_file":
                 self.context.inspected.pop(path, None)
-                wrote = True
             elif "content" in data:
                 span = f"{data.get('start_line', 1)}-{data.get('end_line', '?')}"
                 spans = self.context.inspected.pop(path, [])
                 self.context.inspected[path] = list(dict.fromkeys([span, *spans]))[:3]
-        return wrote
 
     def _reset_history(self):
         self.messages = self.messages[:2]
@@ -368,7 +411,7 @@ class ImplementationAgent(BaseAgent):
 
     def resume_batch(self, feedback, *, console, max_turns):
         """Recover an interrupted submission without switching to repair-only focus."""
-        self._refresh_task()
+        self._refresh_task(feedback=feedback)
         self._reset_history()
         self.messages.append({"role": "user", "content":
             "Latest host validation failure. Continue the interrupted batch. Preserve saved edits. Fix build errors first, then complete "
@@ -383,6 +426,8 @@ class ImplementationAgent(BaseAgent):
         base = self.max_turns
         count = len(ctx.batches)
         bonus = 0 if ctx.repair else min(base * count, max(0, len(steps) - 1) * (base // 8))
+        if self.workspace is None:
+            self.workspace = WorkspaceFocus(self.file_tools)
         while True:
             index = ctx.index
             limit = base + bonus // count + int(index < bonus % count)
@@ -395,7 +440,7 @@ class ImplementationAgent(BaseAgent):
             if not ctx.repair:
                 ctx.turns.append(usage)
             idle = quiet = 0
-            seen_reads = set()
+            self.workspace.reset()
             for turn in range(limit):
                 usage["used"] = turn + 1
                 if max_turns is not None:
@@ -409,8 +454,12 @@ class ImplementationAgent(BaseAgent):
                         "This batch still needs submission. Continue with tools or call finish_implementation now."})
                     continue
                 idle = 0
+                version = self.workspace.version
                 results = self.execute_tools(message)
-                wrote = self._track_files(message.tool_calls, results)
+                self._track_files(message.tool_calls, results)
+                wrote = self.workspace.version != version
+                if wrote:
+                    usage.setdefault("first_edit_turn", turn + 1)
                 if self.implementation_complete:
                     return None
                 if ctx.index != index:
@@ -425,19 +474,12 @@ class ImplementationAgent(BaseAgent):
                         "Keep saved edits. Previous submission: " + self.batch_summaries[-1][:700]
                         + "\nChanged files: " + ", ".join(sorted(self.file_tools.changed_paths))[:1500]})
                     break
-                if wrote:
-                    seen_reads.clear()
                 quiet = 0 if wrote else quiet + 1
-                reads = {(call.function.name, getattr(call.function, "arguments", ""))
-                         for call in message.tool_calls if call.function.name in ("read_file", "search_files", "list_files")}
-                repeated = bool(reads) and reads <= seen_reads
-                seen_reads.update(reads)
-                if quiet >= 12 and repeated and not usage.get("refocused"):
-                    # Preserve the leaf and its assigned contracts. Move only pageable support
-                    # aside once per batch to make room for the actual working source.
+                self.workspace.quiet = quiet
+                if quiet == 3 and not usage.get("refocused"):
                     self._refresh_task(reserve_history=True)
                     usage["refocused"] = True
-                if quiet and (quiet % 6 == 0 or (quiet == 4 and repeated)):
+                if quiet == 3 or (quiet and quiet % 6 == 0):
                     usage["discovery_reminders"] = usage.get("discovery_reminders", 0) + 1
                     self.messages.append({"role": "user", "content": self._discovery_hint(quiet)})
             else:
@@ -446,17 +488,17 @@ class ImplementationAgent(BaseAgent):
     def next_batch(self, summary):
         if self.context.advance():
             self.batch_summaries.append(summary)
-            self._refresh_task()
+            self._refresh_task(feedback={})
             return {"next": f"Continue with batch-{self.context.index + 1} in the task."}
 
-    def _refresh_task(self, *, reserve_history=False):
+    def _refresh_task(self, *, reserve_history=False, feedback=None):
         # Initial source snapshots may no longer describe the current workspace.
         sources = self.context.common.get("current_sources", {})
         for path in self.file_tools.changed_paths.intersection(sources):
             sources[path] = "Edited during this task. Read current ranges as needed."
             self.file_tools.supplied_contents.pop(path, None)
             self.file_tools.supplied_indexes.pop(path, None)
-        prompt = self.context.prompt(reserve_history=reserve_history)
+        prompt = self._focused_prompt(reserve_history, feedback)
         prompt.pop("_images", None)
         text = encode(prompt)
         message = self.messages[1]
@@ -468,4 +510,4 @@ class ImplementationAgent(BaseAgent):
     def focus_repair(self, feedback):
         self.batch_summaries.clear()
         self.context.focus(feedback)
-        self._refresh_task()
+        self._refresh_task(feedback=feedback)

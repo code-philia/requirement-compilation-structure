@@ -1,11 +1,15 @@
 """Build grouped backend proposals using the existing native design records."""
 
+from copy import copy, deepcopy
+
+from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS
 from infrastructure.stages.backend.context import design_context
 from infrastructure.stages.backend.primitive_completion_agent import (
     AUTHORIZATION_INSTRUCTION, COMPLETION_PROPOSAL, PrimitiveCompletionAgent,
 )
 from infrastructure.stages.backend.primitive_declaration_agent import PrimitiveDeclarationAgent
 from infrastructure.stages.backend.primitive_links import ROUTE_RULES
+from infrastructure.stages.backend.primitive_obligation_verifier import verify_primitive_obligations
 from infrastructure.stages.obligations import BACKEND_RULES, schema_context, schema_inventory
 from infrastructure.stages.requirements.batches import request_proposals
 
@@ -26,6 +30,10 @@ An empty object means this leaf genuinely needs no backend operations. Keep dist
 behavior when two operations happen to use the same fields. Use the canonical schema.
 Group projections and joins of a single operation. Declare each shared database
 operation once with its callers. Keep distinct scopes and transitions separate.
+Before returning, check EACH leaf independently. Every requirement_obligation field
+is direct, including identity and scope fields. Cover each read/write in an API and
+its actual DB callee. Each API's effects equal the union of its callees' effects.
+Keep IDs stable for later leaves. Use only earlier IDs in reuse.
 """
 
 
@@ -80,7 +88,7 @@ list its local ID in reuse. Omit that record from completions. Example:
 """
         if any(task.get("authorization_matrix") for task in tasks.values()):
             prompt += "For leaves with authorization_matrix: " + AUTHORIZATION_INSTRUCTION
-    return request_proposals(
+    results = request_proposals(
         model, BACKEND_RULES + prompt + """
 If a leaf needs an image, a contract lookup or a correction to existing primitives,
 return null for just that leaf so its native tools can resolve it. Never guess.
@@ -89,6 +97,74 @@ return null for just that leaf so its native tools can resolve it. Never guess.
                        "authorization_matrix", "inherited_obligations", "available_apis"),
         text_limit=150_000,
     )
+    if not complete and results and MAX_DESIGN_REPAIRS:
+        repair_batch_effects(model, tree, schema, links, tasks, results)
+    return results
+
+
+def repair_batch_effects(model, tree, schema, links, tasks, results):
+    """One optional joint correction for independent field omissions, before publication."""
+    local = copy(links)
+    owners = dict(links.design["requirements"])
+    local.design = {**links.design, "requirements": owners}
+    repairs = {}
+    for rid, task in tasks.items():
+        proposal = results.get(rid)
+        if not proposal:
+            continue
+        agent = PrimitiveDeclarationAgent(rid, {}, schema, model=model, links=local)
+        try:
+            apply_declaration(agent, proposal)
+            primitives = agent.get_primitives()
+            check = verify_primitive_obligations(task["requirement_obligation"], primitives)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue  # The normal per-leaf path handles malformed or stale references.
+        owners[rid] = {"primitives": primitives}
+        if check["passed"]:
+            continue
+        differences = {pid: {k: v for k, v in row.items() if k != "passed"}
+                       for pid, row in check["api_checks"].items() if not row["passed"]}
+        if (any(row["unknown_callees"] for row in differences.values()) or
+                not proposal.get("api") or not proposal.get("db_access")):
+            continue
+        repairs[rid] = {"requirement": task["requirement"], "draft": proposal,
+                        "missing": check["requirement_check"]["missing_in_apis"], "api_differences": differences}
+    if len(repairs) < 2:
+        return
+    fixes = request_proposals(model, BACKEND_RULES + """
+Correct all reported omissions in one response. For each leaf return only additions
+by local primitive ID, e.g. {"api-get":{"read":["item.name"]},"db-get":{"read":["item.name"]}}.
+Use only read and write arrays of fields from missing or api_differences. Choose the
+actual responsible API and its callees. Never add unsupported access, change IDs,
+or edit reused primitives. If a link, removal or redesign is needed return null.
+""", tree, repairs, text_limit=150_000)
+    for rid, issue in repairs.items():
+        changes = (fixes or {}).get(rid)
+        if not isinstance(changes, dict) or not changes:
+            continue
+        candidate = deepcopy(results[rid])
+        rows = {r["primitive_id"]: r for kind in ("api", "db_access") for r in candidate.get(kind, [])}
+        if changes.keys() - rows.keys():
+            continue
+        effects = [issue["missing"], *(row[key] for row in issue["api_differences"].values()
+                                     for key in ("missing_in_callees", "extra_in_callees"))]
+        allowed = {mode: {f for effect in effects for f in effect[mode]} for mode in ("read", "write")}
+        try:
+            for pid, delta in changes.items():
+                if not isinstance(delta, dict) or delta.keys() - allowed.keys():
+                    raise ValueError("Invalid correction")
+                for mode, fields in delta.items():
+                    if not isinstance(fields, list) or set(fields) - allowed[mode]:
+                        raise ValueError("Unreported effect")
+                    key = mode + "_fields"
+                    rows[pid][key] = list(dict.fromkeys([*rows[pid][key], *fields]))
+            agent = PrimitiveDeclarationAgent(rid, {}, schema, model=model, links=local)
+            apply_declaration(agent, candidate)
+            if verify_primitive_obligations(tasks[rid]["requirement_obligation"], agent.get_primitives())["passed"]:
+                results[rid] = candidate
+                owners[rid] = {"primitives": agent.get_primitives()}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue  # Preserve the original draft and all per-leaf validation.
 
 
 def apply_declaration(agent, proposal):

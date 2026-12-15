@@ -100,7 +100,7 @@ def repair_regressions(
                     "scope": "Minimal source-only repair. Preserve passing behavior. "
                     "Do not change dependencies, tests, or published designs.",
                 }
-                if layer == "backend":
+                if layer == "backend" and "test_generation" in entry:
                     task["http_tests"] = entry["test_generation"]["files"]
                 result = agent.run(task, console=console, max_turns=max_turns, resume=len(attempts) > 1)
                 if result["status"] == "ERROR":

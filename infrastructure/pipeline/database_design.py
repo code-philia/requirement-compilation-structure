@@ -836,10 +836,12 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
         authorization_by_requirement, workflow_by_requirement, authentication
     )
 
-    try:
-        inserts.validate()
-    except Exception as error:
-        schema.setdefault("design_failures", []).append({"phase": "insert_validation", "error": str(error)})
+    # DatabaseBuildAgent validates the full IR when materializing startup assertions.
+    if load_compiler_config().stage_end_checks:
+        try:
+            inserts.validate()
+        except Exception as error:
+            schema.setdefault("design_failures", []).append({"phase": "insert_validation", "error": str(error)})
     inserts.save()
     sync_requirement_support(schema, inserts)
     save_json(arc_dir / "db_requirement_support.json", schema["requirement_support"])

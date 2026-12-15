@@ -21,7 +21,7 @@ from infrastructure.shared.tools import (
 
 
 IMPLEMENTATION_PROMPT = BACKEND_RULES + """
-Implement the assigned backend primitives in the generated application. Follow their route
+Implement the server behavior required by the source. For compatible primitives follow their route
 signatures, request and response contracts, preconditions and postconditions. Keep database
 reads and writes aligned with each primitive's obligations and wire its declared callees.
 
@@ -52,16 +52,20 @@ reads and writes aligned with each primitive's obligations and wire its declared
 - Read the schema and database client as evidence. Put new query helpers in writable API
   or service modules. Leave database-owned SQL, frontend code and workspace build configuration
   to their respective stages.
+- Submit the current edits with finish_implementation for host validation. In a
+  repair batch, start from the reported paths and errors and submit once the edits are
+  ready. Use check_backend_types only when a missing diagnostic blocks the repair.
+""" + IMPLEMENTATION_WORKFLOW
+
+
+HTTP_TEST_GUIDANCE = """
 - Use http_test_sources for fixtures and expectations. For larger suites use http_test_index
   and its request_lines (selected API IDs to call locations) to read the actual assertions
   and setup by range, including rejection paths. Case titles alone
   cannot establish behavior. If a test was revised during repair, read the updated file.
   Test files and compiler-owned test helpers remain read-only across implementation rounds.
   Preserve their files and imports.
-- Submit the current edits with finish_implementation for host validation. In a
-  repair batch, start from the reported paths and errors and submit once the edits are
-  ready. Use check_backend_types only when a missing diagnostic blocks the repair.
-""" + IMPLEMENTATION_WORKFLOW
+"""
 
 
 class BackendImplementationAgent(ImplementationAgent):
@@ -87,6 +91,7 @@ class BackendImplementationAgent(ImplementationAgent):
         self.output_dir = output_dir
         self.max_turns = load_compiler_config().implementation_batch_turns if max_turns is None else max_turns
         self.check_types = check_types
+        self.has_http_tests = False
         self.source_only = False
         self.source_context = source_context or {}
         self.design_links = design_links
@@ -97,10 +102,11 @@ class BackendImplementationAgent(ImplementationAgent):
         self.tool_adapter = None
 
     def build_system_prompt(self) -> str:
-        return IMPLEMENTATION_PROMPT
+        return IMPLEMENTATION_PROMPT + (HTTP_TEST_GUIDANCE if self.has_http_tests else "")
 
     def build_user_prompt(self, task: dict) -> dict:
         """Build implementation task prompt."""
+        self.has_http_tests = bool(task and task.get("http_tests"))
         file_scope = self.file_tools.scope_state()
         existing_files = file_scope.pop("existing_files")
         source = dict(self.source_context)

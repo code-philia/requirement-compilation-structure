@@ -30,7 +30,8 @@ POLICY_TABLES = {"user_session", "user_role", "role_permission"}
 LINK_INSTRUCTION = """Required entries identify an existing API ID, route or direct reference.
 Confirmed entries identify contracts accepted by an earlier design step. Check these contracts
 before redeclaring a route or changing behavior.
-During design, identify the critical obligation fields whose existing readers or writers can
+Use supplied records first. After three consecutive lookups, begin declaring, reusing
+or completing records before further searches. Identify critical fields whose prior readers or writers can
 constrain the new behavior. search_backend_primitives returns the existing primitive records
 directly, including all currently declared contract fields. For a login that reads a password
 hash, search for existing writers with write=["user.password_hash"]. To list primitives under a
@@ -206,6 +207,20 @@ class PrimitiveLinks:
         written_tables = {field.split(".", 1)[0] for field in write}
         return {field for field in read if field not in self.shared_reads
                 or field.split(".", 1)[0] in written_tables}, write
+
+    def candidate_apis(self, rid, obligation):
+        """Small single-leaf reuse index when the batch catalog is absent."""
+        wanted = set(obligation.get("read", [])) | set(obligation.get("write", []))
+        candidates = {}
+        for row in self.iter_recall_records():
+            api = row["primitive"]
+            if api["type"] != "api" or row["requirement_id"] == rid:
+                continue
+            read, write = self._business_effects(api)
+            if overlap := len(wanted & (read | write)):
+                candidates.setdefault(api["id"], (overlap, row["requirement_id"], api["signature"]))
+        ranked = sorted(candidates, key=lambda key: -candidates[key][0])
+        return {key: candidates[key][1:] for key in ranked[:RECALL_LIMIT]}
 
     def references(self, rid):
         return deepcopy(self.design.get("requirements", {}).get(rid, {}).get("primitive_references", []))

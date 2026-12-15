@@ -31,6 +31,9 @@ Keep each finding concise. Omit evidence fields for UNKNOWN.
 Account for every check_ids entry exactly once, either in satisfied or in findings.
 A finding has id, status, expected and observed (short strings). Use UNKNOWN for
 insufficient evidence and DESIGN_CONFLICT for inconsistent design and requirements.
+Judge requirement and step IDs from explicit source behavior even if a primitive is
+missing or wrong. Mark an incompatible derived ID DESIGN_CONFLICT. Never request
+a repair that reverses a source-correct implementation to match a flawed design.
 Only use VIOLATED for a concrete contradiction. Also include path (exact source key),
 line (integer), quote (exact nonempty substring of that line without its number)
 and repair (minimal correction). Never infer a violation from an omitted file.

@@ -74,9 +74,7 @@ def suite_source_index(files, paths, limit=2400):
     return result
 
 
-def implementation_sources(files, entry_points, feedback):
-    """Pin fresh local code near compiler diagnostics and likely edit points."""
-    directory = files.scope[0]
+def diagnostic_lines(directory, feedback):
     diagnostics = defaultdict(list)
     location = r"(?P<path>(?:frontend/|backend/)?src/[\w./@-]+)\((?P<line>\d+),\d+\)"
     for match in re.finditer(location, str(feedback).replace("\\", "/")):
@@ -84,6 +82,13 @@ def implementation_sources(files, entry_points, feedback):
         if path.startswith("src/"):
             path = f"{directory}/{path}"
         diagnostics[path].append(int(match["line"]))
+    return diagnostics
+
+
+def implementation_sources(files, entry_points, feedback):
+    """Pin fresh local code near compiler diagnostics and likely edit points."""
+    directory = files.scope[0]
+    diagnostics = diagnostic_lines(directory, feedback)
     related = sorted(path for path in files.related_files if path.endswith((".ts", ".tsx", ".js", ".jsx")))
     candidates = dict.fromkeys((*diagnostics, *entry_points, *related))
     sources, remaining = {}, 20000

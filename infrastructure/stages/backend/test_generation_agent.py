@@ -9,6 +9,7 @@ from pathlib import Path
 from infrastructure.stages.backend.testing import canonical_contract, project_test_requirement as _test_requirement
 from infrastructure.stages.obligations import BACKEND_RULES, schema_context
 from infrastructure.shared.agent import AgentTool, BaseAgent
+from infrastructure.shared.agent.workspace_focus import WorkspaceFocus
 from infrastructure.shared.agent.context import inline_sources, request_sites
 from infrastructure.shared.agent.implementation_context import context_tool, encode, read_section
 from infrastructure.shared.agent.implementation_history import bounded_history
@@ -32,7 +33,8 @@ successful real HTTP call. Use the requirement's Given/When/Then, pre/postcondit
 schemas and canonical database facts to choose valid inputs and independently expected outcomes.
 Use support_helpers directly for fixtures, session setup and response checks. Read prior_suites
 examples only for unfamiliar shared API patterns. Their case titles describe the suite as a whole.
-For large files a path alone returns a preview and selected line_index. Read needed setup,
+Group independent scenarios into focused, responsibility-named suites (~400 lines each).
+Reuse fixture helpers. Keep dependent steps together. Read needed setup,
 assertions and helper definitions by explicit start_line and end_line in the same response.
 Never import another suite or count its coverage toward this requirement. Preserve distinct scenario
 assertions for shared API IDs. For documented input boundaries, authorization scope,
@@ -242,17 +244,25 @@ class BackendTestGenerationAgent(BaseAgent):
         return PROMPT
 
     def request_messages(self, definitions):
+        self.workspace.restrict(definitions)
         messages = super().request_messages(definitions)
         # A large business contract must fit intact, with room for a full test edit and diagnostics.
         return bounded_history(messages, definitions, self.files, self.sections,
                                limit=256_000, min_history=112_000)
 
+    def start(self, input):
+        messages = super().start(input)
+        self.workspace.bind(self.tools)
+        return messages
+
     def build_user_prompt(self, task):
+        self.workspace = WorkspaceFocus(self.files)
         suite_examples(self.files, task.get("prior_suites", ()))
         tables = [f"backend/src/db/tables/{name}.sql" for name in task["database_entities"]]
         paths = self.files.available_paths
         existing = sorted(path for path in paths if path.startswith(self.directory + "/"))
         seeds = [f"backend/src/db/seeds/{name}.sql" for name in task["database_entities"]]
+        self.workspace.related.update([*existing, *tables, *seeds])
         suites = [path for path in existing if path.endswith(".test.ts")]
         options = re.search(r"interface RequestOptions \{[^{}]*\}", SUPPORT.read_text(encoding="utf-8"))
         if options:
@@ -343,12 +353,16 @@ class BackendTestGenerationAgent(BaseAgent):
         snapshot = {path: self.files.path(path).read_bytes() for path in source_paths(self.output, self.directory)
                     if self.files.can_write(path)}
         self.files.changed_paths.clear()
+        self.workspace.reset()
         accepted = False
         submitted = 0
         try:
             for _ in range(max_turns if attempts > 0 else 0):
+                version = self.workspace.version
                 message = self.step()
                 results = self.execute_tools(message, design_completion_tool="finish_tests")
+                if version == self.workspace.version:
+                    self.workspace.quiet += 1
                 submitted += sum(call.function.name == "finish_tests" for call in message.tool_calls or [])
                 if self.submission is not None:
                     contracts = {}

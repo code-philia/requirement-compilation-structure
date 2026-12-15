@@ -156,7 +156,7 @@ class UIObligationPropagator:
             for eid in ids:
                 self.element_owners.setdefault(eid, set()).add(owner)
 
-    def propagate(self, arc_dir, *, batch_size=1):
+    def propagate(self, arc_dir, *, batch_size=1, final_checks=True):
         """Propagate obligations for all requirements with retry."""
         if self.console:
             self.console.show("UI Obligation Propagator | Phase 2: Obligation Propagation",
@@ -194,10 +194,16 @@ class UIObligationPropagator:
             if arc_dir and idx % 10 == 0:
                 save_json(arc_dir / "ui_primitives_intermediate.json", self.ui_primitives)
 
-        self.ui_primitives = repair_design(
-            self.ui_primitives, (rid for rid in self.tree.leaves if self.ui_primitives["requirements"].get(rid)),
-            self._issues, self._repair, limit=MAX_DESIGN_REPAIRS, console=self.console, label="UI bindings")
+        if final_checks:
+            self.ui_primitives = repair_design(
+                self.ui_primitives, (rid for rid in self.tree.leaves if self.ui_primitives["requirements"].get(rid)),
+                self._issues, self._repair, limit=MAX_DESIGN_REPAIRS, console=self.console, label="UI bindings")
         refresh_ui_flows(self.ui_primitives, self.backend)
+        if not final_checks:
+            self.ui_primitives["analysis_issues"] = [
+                {"requirement": rid, "type": "obligation_analysis_failed", "diagnostics": row.get("diagnostics", [])}
+                for rid, row in self.ui_primitives["obligations"].items() if row.get("status") == "FAILED"]
+            return self.ui_primitives
         verification = self._verify_obligations()
         self.ui_primitives["obligation_verification"] = verification
         self.ui_primitives["analysis_issues"] = [

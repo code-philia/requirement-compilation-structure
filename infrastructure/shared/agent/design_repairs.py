@@ -50,7 +50,7 @@ class DesignRepairExhausted(AgentLoopExhausted):
 def run_design_tools(agent, completion_tool, *, target, response_contract, is_finished,
                      reset, max_turns, review=None, diagnostics=None, on_repair=None):
     """Keep one native conversation across rejected submissions and incremental edits."""
-    repairs = turns = 0
+    repairs = turns = searches = 0
     submission = {
         "mode": "edit_records_with_tools",
         "target": target,
@@ -83,16 +83,25 @@ def run_design_tools(agent, completion_tool, *, target, response_contract, is_fi
         turns += 1
 
         diagnostics = None
+        # A draft or a validation error supplies new evidence for a fresh lookup.
+        lookup = None
+        if searches >= 3:
+            lookup = agent.tools.pop("search_backend_primitives", None)
         try:
-            message = agent.step()
-        except (ValueError, IncompleteModelStreamError) as error:
-            diagnostics = [{"error": str(error)}]
-            continue
-        if not message.tool_calls:
-            diagnostics = [{"error": f"The response did not submit the design. Use native tools and call {completion_tool}."}]
-            continue
-
-        results = agent.execute_tools(message, design_completion_tool=completion_tool)
+            try:
+                message = agent.step()
+            except (ValueError, IncompleteModelStreamError) as error:
+                diagnostics = [{"error": str(error)}]
+                continue
+            if not message.tool_calls:
+                diagnostics = [{"error": f"The response did not submit the design. Use native tools and call {completion_tool}."}]
+                continue
+            results = agent.execute_tools(message, design_completion_tool=completion_tool)
+        finally:
+            if lookup:
+                agent.tools[lookup.name] = lookup
+        for call in message.tool_calls:
+            searches = searches + 1 if call.function.name == "search_backend_primitives" else 0
         rejected = []
         for call, record in zip(message.tool_calls, results):
             outcome = json.loads(record["content"])

@@ -148,6 +148,19 @@ class BackendApiSources:
             status = "SOURCE_CANDIDATE" if relative_routes else "NOT_LOCATED"
         return status, (routes or relative_routes)[:3]
 
+    def route_hints(self, paths, limit=12):
+        """Show literal registrations in this leaf's edited files when design evidence is missing."""
+        owned = set(paths)
+        hints = []
+        for routes in self.routes.values():
+            for route in routes:
+                if route["path"] in owned:
+                    line = route["source"].splitlines()[0].strip()
+                    hints.append(f"{route['path']}:{route['start_line']} {line[:160]}")
+                    if len(hints) >= limit:
+                        return hints
+        return hints
+
     def route_locations(self, apis):
         """Only navigation hints for the test author. No helper expansion or implementation bodies."""
         locations = {}
