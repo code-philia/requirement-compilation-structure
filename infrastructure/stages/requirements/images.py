@@ -149,20 +149,21 @@ def build_image_catalog(root, input_dir):
     return {"images": images, "requirements": requirements, "bindings": bindings}
 
 
-def compress_image(data, mime):
-    """Resize static references to 2048px and encode JPEG, retaining smaller originals."""
+def compress_image(data, mime, *, max_size=2048, quality=85):
+    """Resize static references and encode JPEG, retaining smaller originals."""
     with Image.open(BytesIO(data)) as source:
         if getattr(source, "is_animated", False):
             return data, mime
         image = ImageOps.exif_transpose(source)
         original_size = image.size
-        image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+        image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
         # Composite transparency against white so transparent UI text stays readable.
         rgba = image.convert("RGBA")
         rgb = Image.new("RGB", rgba.size, "white")
         rgb.paste(rgba, mask=rgba.getchannel("A"))
         buffer = BytesIO()
-        rgb.save(buffer, format="JPEG", quality=85, subsampling=0)
+        output_quality = quality if max(original_size) > max_size else max(quality, 85)
+        rgb.save(buffer, format="JPEG", quality=output_quality, subsampling=0)
         compressed = buffer.getvalue()
         if len(compressed) < len(data) or image.size != original_size:
             return compressed, "image/jpeg"
@@ -170,15 +171,28 @@ def compress_image(data, mime):
 
 
 def compress_references(catalog, input_dir):
-    """One compressed copy per unique screenshot, keyed by input-relative path."""
-    by_digest, result = {}, {}
+    """Compress one representative per screenshot name at full quality.
+
+    Later distinct screenshots with the same nonempty name use a smaller image profile.
+    Identical screenshot bytes still share one encoded payload regardless of reference.
+    """
+    by_digest, result, name_counts = {}, {}, {}
     for record in catalog["images"].values():
         reference, digest = record["reference"], record["sha256"]
         if reference in result:
             continue
+        name = record.get("name", "")
+        name_key = name.strip().casefold() if isinstance(name, str) else ""
+        repeated_name = bool(name_key and name_counts.get(name_key, 0))
+        if name_key:
+            name_counts[name_key] = name_counts.get(name_key, 0) + 1
         if digest not in by_digest:
             original = input_file(input_dir, reference).read_bytes()
-            data, mime = compress_image(original, mimetypes.guess_type(reference)[0])
+            if repeated_name:
+                data, mime = compress_image(original, mimetypes.guess_type(reference)[0],
+                                            max_size=1600, quality=80)
+            else:
+                data, mime = compress_image(original, mimetypes.guess_type(reference)[0])
             by_digest[digest] = {"sha256": digest, "mime": mime, "original_bytes": len(original),
                 "bytes": len(data), "data": base64.b64encode(data).decode("ascii")}
         result[reference] = by_digest[digest]
