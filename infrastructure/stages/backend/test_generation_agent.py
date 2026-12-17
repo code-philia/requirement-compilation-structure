@@ -29,8 +29,11 @@ For any needed dependency or workflow with read_context, fetch that section firs
 Policy rows use the supplied column order. All rows apply with their original scope.
 Author complete TypeScript node:test files in test_directory. Choose the filenames, test count,
 scenario grouping, fixtures and assertions. Cover each accepted API primitive with at least one
-successful real HTTP call. Use the requirement's Given/When/Then, pre/postconditions, input/output
-schemas and canonical database facts to choose valid inputs and independently expected outcomes.
+successful real HTTP call. Also preserve each distinct source-backed scenario outcome,
+including reads, rejected mutations and state transitions. One successful call per API is
+not complete workflow coverage. Use the requirement's Given/When/Then, pre/postconditions,
+input/output schemas and canonical database facts to choose valid inputs and independent
+expected outcomes.
 Use support_helpers directly for fixtures, session setup and response checks. Read prior_suites
 examples only for unfamiliar shared API patterns. Their case titles describe the suite as a whole.
 Group independent scenarios into focused, responsibility-named suites (~400 lines each).

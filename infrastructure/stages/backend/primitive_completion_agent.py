@@ -12,7 +12,16 @@ from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
 
 
-PRIMITIVE_COMPLETION_PROMPT = """
+WIRE_COVERAGE = """
+Trace each operation from caller to callee and back. Specify path, query and body
+placement, required values and server defaults. Make results usable by later actions by
+including stable identifiers, editable values, option keys and labels, totals or
+continuation data when needed. Keep list, detail and mutation results compatible.
+Preserve scope and validation. Describe rejection outcomes and unchanged state in the
+conditions. Keep internal fields private. Preserve signatures, obligations and consumers.
+"""
+
+PRIMITIVE_COMPLETION_PROMPT = WIRE_COVERAGE + """
 # PRIMITIVE COMPLETION: COMPLETE BACKEND PRIMITIVES
 
 Your task is to add Request/Response schemas and Pre/Post conditions to primitives declared in Declaration Stage.
@@ -42,9 +51,19 @@ For each primitive from Declaration Stage, add:
 
 ## Rules
 
-1. **Schema Consistency**: Request/Response schemas must align with data obligations
-2. **Completeness**: All primitives from Declaration Stage must be completed
-3. **Type Safety**: Use JSON schema types (string, number, boolean, object, array)
+1. **Wire and effect consistency**: Request/Response schemas must align with data
+   obligations, preconditions and postconditions. Requests expose the inputs the client
+   needs. Responses expose results required by the UI and later actions.
+2. **Completeness**: Complete every declared primitive. Specify source-backed validation,
+   authorization, success results and relevant rejection/error outcomes. Keep routes,
+   caller/callee links and accepted consumers consistent.
+3. **Types and boundaries**: Use JSON Schema types. Distinguish omitted, null, blank,
+   defaulted and server-generated values where the evidence distinguishes them.
+4. **Cross-stage links**: Use supplied UI bindings and triggers as a completeness signal,
+   without changing their design. If an API cannot represent a required field or result,
+   identify the primitive and missing wire field instead of silently dropping it.
+5. Use read_field_image when visible controls or states clarify which fields the caller
+   needs. Wait for the image result before submitting that contract.
 
 ## Tools
 
@@ -65,7 +84,7 @@ contract with source evidence using `update_related_primitive`.
 Call `finish_completion` when all primitives are completed.
 """
 
-COMPLETION_PROPOSAL = """Complete the declared backend primitives for the supplied requirement.
+COMPLETION_PROPOSAL = WIRE_COVERAGE + """Complete the declared backend primitives for the supplied requirement.
 Return {"completions":[{"primitive_id":"id from declaration","request_schema":{},
 "response_schema":{},"precondition":"condition before execution","postcondition":"successful outcome"}]}.
 Use JSON Schema for request/response, or input/output for DB-access primitives, using the

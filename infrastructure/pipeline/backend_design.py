@@ -20,6 +20,7 @@ from infrastructure.shared.agent.final_design import repair_design
 from infrastructure.stages.backend.final_design import design_issues, preserve_contracts, reuse_callees, verify_owner
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks, ROUTE_RULES, check_host_route, requirement_apis, route
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
+from infrastructure.stages.requirements.images import attach_images, requirement_image_records
 
 from infrastructure.stages.backend.batch_design import apply_declaration, backend_proposals
 from infrastructure.stages.backend.context import design_context, load_context, requirement_context
@@ -567,28 +568,12 @@ def complete_primitives(
 
 
 def get_requirement_images(tree, requirement_id: str, compressed_images: dict) -> list:
-    """Extract images for a requirement from compressed images."""
-    requirement_images = []
-    req_node = tree.raw.get(requirement_id, {})
-    description = req_node.get("description", {})
-
-    if isinstance(description, dict):
-        for field in ("image", "ui"):
-            entries = description.get(field, [])
-            if isinstance(entries, list):
-                for entry in entries:
-                    if isinstance(entry, dict):
-                        reference = entry.get("reference", "")
-                        if reference in compressed_images:
-                            img_data = compressed_images[reference]
-                            requirement_images.append({
-                                "reference": reference,
-                                "mime": img_data["mime"],
-                                "data": img_data["data"],
-                                "name": entry.get("name", "")
-                            })
-
-    return requirement_images
+    """Resolve direct and cited screenshots consistently with frontend design."""
+    records = requirement_image_records(tree, requirement_id)
+    names = {record["reference"]: record.get("name", "")
+             for record in records if record.get("reference")}
+    return [{**image, "name": names[image["reference"]]}
+            for image in attach_images(compressed_images, records)]
 
 
 def _fallback_contracts(proposal, links, rid):
@@ -652,6 +637,8 @@ def _recover_missing_contracts(report, tree, links, schema, console):
             for attempt in range(rounds):
                 proposal = model.generate_json(ROUTE_RULES + """
 Recover only this missing HTTP design from the requirement and existing database.
+Cover initial reads, lookups, mutations and subsequent reads needed for visible outcomes.
+Preserve identifiers and scope across operations. Leave UI-only actions local.
 Reuse accepted IDs, routes and schemas. Return JSON with api_contracts containing
 id, signature (METHOD /path), request and response JSON schemas, precondition and
 postcondition. For a UI-only requirement return api_contracts=[] and no_api_reason.

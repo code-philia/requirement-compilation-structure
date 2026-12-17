@@ -60,6 +60,11 @@ Write variables are the state actually changed by the action. If one display has
 API bindings, select the variable mapped to the API used in this flow.
 
 Describe the data sources for API inputs and how the UI handles success and failure.
+Trace in-scope controls even without scenario steps. Cover initial loads, selection,
+open/prefill, confirm, cancel and retry where applicable. Carry the selected ID and
+scope into the next action. On success update affected views or invalidate stale data.
+On failure preserve recoverable input and stop success-only actions. Distinguish local
+state changes from server calls. Never repeat a mutation just to refresh its result.
 """ + ACTION_RULE + """ Order validation before mutations.
 Each persistent step write needs its real API action linked to that step. Missing
 api_writes entries are unknown. Do not add mutations to read-only or negative paths.

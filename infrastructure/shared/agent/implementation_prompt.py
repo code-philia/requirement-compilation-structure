@@ -14,10 +14,13 @@ Implementing primitives
   the host replaces the focused records in the original task. Preserve previous work.
   The source in the task is the initial snapshot. Saved edits supersede it. Validation
   follows the last batch. On repair address only the reported failure.
-- Trace the given scenario from precondition through its trigger or entry point to its
-  observable outcome. For each assigned primitive, identify the code that implements it,
-  its inputs and outputs, and the calls that must actually run. Reuse existing behavior
-  when it already meets the contract; a declaration or comment alone does not implement it.
+- Trace each scenario from its precondition through the real entry point, trigger or
+  route, required calls and state changes to its observable outcome. Implement every
+  assigned record and shared effect needed by that path. Backend work must reach the
+  registered handler. Frontend work must connect the accepted route, control, trigger,
+  request, response/error and rendered state. Reuse existing behavior when it meets the
+  contract. A declaration, helper or comment alone is not implementation, and a
+  disconnected feature module does not complete the flow.
 - Carry read and write obligations through the chain. The combined effects of the relevant
   children must cover the parent's effects. A referenced callee's effects must fit within
   the caller's contract. Keep conditional effects behind their declared guards. If the design

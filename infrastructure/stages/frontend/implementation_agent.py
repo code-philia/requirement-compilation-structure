@@ -29,10 +29,16 @@ from .ui_primitives import parse_api_binding
 
 
 FRONTEND_IMPLEMENTATION_PROMPT = UI_RULES + SCOPE_RULE + """
-Implement the user-facing feature and scope described in requirement. Start with its
-business rules and Given/When/Then flow. Use the design constraints to wire routes,
-controls, state and real backend calls. Preserve the existing app shell, navigation
-and shared components.
+Implement the complete user-facing feature described by the requirement, scenarios and
+applicable shared rules. Connect menu links and direct routes to the mounted page under
+its actual providers. Carry the selected record and filters through navigation, dialog
+state and return paths. Ensure edits become visible to other affected views. Keep local
+interactions functional without unnecessary requests. Preserve the existing app shell.
+For each required outcome, connect the accepted page and control to its trigger, exact
+API request, response/error handling and rendered state. Implement mount and refresh
+reads, row selection, dialog prefill, confirmation, cancellation and post-save refresh
+where the accepted design and source evidence require them. Do not leave a designed
+control as decoration or a handler disconnected from its real event.
 """ + SCREENSHOT_GUIDANCE + """
 - Translate the observed region order, alignment, spacing and visual emphasis into the
   project's visual language. Render the observed states from real application data.
@@ -86,7 +92,8 @@ and shared components.
   other inputs and persisted records too. Follow requirement scope if a spec and the
   source requirement disagree, and report the discrepancy.
 - If design_warnings are supplied, preserve usable primitives and recover incomplete
-  data bindings or triggers from the scenario steps and confirmed API contracts.
+  data bindings or triggers from the scenario steps and confirmed API contracts. Treat
+  warnings as coverage gaps, not permission to drop the affected behavior.
   Inspect the listed contracts before wiring missing actions. An optional column with
   no verified response field may be omitted. Preserve fields and actions required by the scenario.
 - Use real component and API types. Resolve mismatches at their source using a typed

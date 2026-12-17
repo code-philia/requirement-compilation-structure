@@ -19,6 +19,19 @@ For each direction the union of API effects must cover direct requirement effect
 all its steps. Keep additional effects justified by other consumers or implementation
 needs. Each API's effects must equal the union of its DB access callees. A field
 read internally need not be exposed on the wire. Preserve existing consumer contracts.
+An API design is a behavior inventory, not only a write inventory. Trace the full
+description, every Given/When/Then, source-backed data actions and applicable rules.
+Declare an API for each distinct server behavior needed by the user flow, including
+initial display, option lookup, search, filter, sort, pagination, detail and refresh
+reads when the source requires server data. Empty-write APIs are valid. Local filtering,
+presentation, navigation and transient state need no API unless source evidence requires
+server-backed behavior. Do not make one API per control or step when an accepted API
+already supports the operation. Preserve identity and scope between list, detail, update
+and subsequent reads.
+Trace server behavior from initial display through action and subsequent reads. Preserve
+record identity, ownership, filters and status across producers and consumers. Read-only
+operations and distinct outcomes sharing fields still need coverage. Local presentation,
+navigation and observations of existing state alone require no server operation.
 """
 
 UI_RULES = DATA_RULES + """
@@ -26,6 +39,17 @@ UI user_write means the user enters a value, user_read means the user sees it.
 A search input may cause only a DB read. Trigger read/write name UI state variables,
 not DB fields. Trigger control obligations are the API IDs called by ordered actions.
 Keep input/output paths consistent with the contract. Preserve earlier consumers.
+Close each observable flow. For every required step trace the reachable page or state,
+the control or mount event, ordered trigger actions, request fields, result/error state
+and user-visible outcome. Each user input reaches its relevant trigger and request field.
+Each required server result reaches displayed or otherwise observable state. Page entry,
+refresh and explicit reload use a read action when source-backed data must be fetched.
+Include actions from description and relevant screenshot states when supported by source
+evidence. Do not turn a visual hint alone into hidden business logic.
+For each in-scope action trace entry, input, event, local or server effect and visible
+result. Check the reverse path too by identifying where each displayed value comes from
+and how users reach that state. Preserve selected identity and scope across views. Keep
+local values local. Express only this phase's part of the flow in its allowed output.
 """
 
 EVIDENCE_RULES = """
@@ -50,8 +74,12 @@ error codes and postconditions consistent across existing consumers.
 """
 UI_RULES += EVIDENCE_RULES + """
 Distinguish explicit constants, screenshot samples and runtime values. Screenshots
-guide layout, never freeze business values from examples. Use supported API bindings
-and derivations. Report missing sources instead of inventing values. Match input
+show visible structure, labels, controls and states. They can reveal a likely capability
+or missing state, but pixels alone do not establish hidden business rules, persistence,
+server behavior or an API contract. Corroborate behavior with requirement prose,
+scenarios, source data or accepted contracts. Screenshots guide layout, never freeze
+business values from examples. Use supported API bindings and derivations. Report
+missing sources instead of inventing values. Match input
 constraints to API required fields, defaults and nullability, accounting for values
 supplied by the system. Read-only acceptance tests clarify observable behavior.
 Record conflicting sources and impact. Never silently change tests or treat running

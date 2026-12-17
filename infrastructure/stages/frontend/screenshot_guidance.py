@@ -37,8 +37,11 @@ chrome. Use those images only to understand the shared layout.
 - States: compare views of the same page. Keep the base page and distinguish active
   tabs, expanded menus, drawers, dialogs and visible feedback as states. For an
   overlay, identify its title, content, actions and the region behind it. Infer its
-  opening action or navigation target only when supported by scenarios or source
-  metadata. Use requirements and API contracts for behavior and data.
+  opening action from matching labels, controls and before/after states. Treat clear
+  in-scope controls as functional even if prose omits the gesture. For example, a row
+  edit action and a populated dialog imply opening the selected record and binding its
+  values. Preserve evidenced save and cancel paths. Avoid guessing unrelated destinations,
+  permissions or storage rules from incidental icons or example data.
 
 Carry the relevant observations into the task output using its existing format.
 """

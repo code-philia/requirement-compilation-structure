@@ -29,6 +29,9 @@ Cover user-entered values, displayed results and state that must survive navigat
 refresh. Trace user inputs to actual request fields and persisted displays to actual
 response fields. The API primitive owns database reads and writes. Preserve the source
 meaning of identifiers, codes and values along this path.
+Trace option keys separately from labels, selected row identity into detail or edit,
+and prefilled fields from response to form to submission. Account for route parameters,
+filter state and pagination. Keep confirmation and draft state local until committed.
 Bind each editable input, textarea and select on its own element, including local
 filters and editable prefilled values. Map input to user_write, display to user_read,
 and collections to array bindings where appropriate. Every required value needs a binding or a concrete

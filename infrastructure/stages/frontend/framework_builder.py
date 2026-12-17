@@ -34,14 +34,15 @@ from .screenshot_guidance import SCREENSHOT_GUIDANCE, shared_layout_image_record
 
 
 # Phase 1 Prompt: UI Framework Construction
-FRAMEWORK_ANALYSIS_PROMPT = UI_RULES + ROOT_RULE + SCOPE_RULE + "\n" + """Design the UI structure needed to carry out the requirement's scenarios.
-Give users an entry to each required page or dialog and include the controls and feedback
-states needed to complete actions and see their results. Read requirement_description
-and the ordered Given/When/Then in scenarios. Use requests in api_contracts to align
-required input markers and validation. Use responses to decide which
-data-backed fields the UI exposes. Include search/filter controls, pagination, form
-actions, status and error states when required. Check description-only actions and
-alternate paths too. For reused pages explicitly reuse the controls needed here:
+FRAMEWORK_ANALYSIS_PROMPT = UI_RULES + ROOT_RULE + SCOPE_RULE + "\n" + """Design the UI structure needed to carry out the complete source-backed behavior.
+Before proposing elements, trace requirement_description, every ordered Given/When/Then,
+applicable incoming/outgoing shared rules and relevant screenshot states. Give users a
+reachable entry to each required page or dialog. Include the controls, data displays,
+empty/loading/success/error states and actions needed to perform each behavior and see
+its result. Include search/filter controls, pagination, form actions, feedback and
+alternate paths when supported by the source. Use requests in api_contracts to align
+input fields, required markers and validation. Check response fields and description-only
+actions too. For reused pages explicitly reuse the controls needed here:
 the page root alone does not assign its children to this requirement.
 """ + SCREENSHOT_GUIDANCE + """
 Express the observed hierarchy through the existing page roots, parent links, components
@@ -107,7 +108,10 @@ Other elements use the ID of an existing or newly proposed parent.
 Use Arco components or HTML where they cover the control. Omit mode for structure, use
 user_read for displayed data and user_write for user input. Use both for an editable display.
 Use one JSON object per leaf with only the documented proposal fields and no trailing text.
-For a repair, submit a complete proposal for the current requirement using this same format.
+Check that each action has a reachable source control and each required value has a
+place to appear. Represent row actions, dialog openers and exits, and links between
+views even when only the resulting state is pictured. For a repair, submit a complete
+proposal for this requirement using the same format.
 Static Arco prop choices (omit unneeded props): """ + json.dumps(STATIC_PROPS, separators=(",", ":"))
 
 

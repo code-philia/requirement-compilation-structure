@@ -11,7 +11,18 @@ from infrastructure.shared.models.text import TextModel
 from infrastructure.stages.database.obligations.records import check_symbols
 
 
-PRIMITIVE_DECLARATION_PROMPT = """
+OPERATION_COVERAGE = """
+Work backwards from each required display and next action. Include server data for
+initial load, options, search, sorting, paging, detail, prefill and refresh where
+applicable. Trace edits, confirmations and subsequent reads using the same record ID.
+Use legible controls and changes across screenshots to uncover omitted operations.
+Infer only what the interaction needs. A sample row or icon alone establishes no storage
+rule or permission. Reuse compatible operations for each calling leaf, including
+read-only consumers. Keep distinct scopes and transitions separate even when they use
+the same fields.
+"""
+
+PRIMITIVE_DECLARATION_PROMPT = OPERATION_COVERAGE + """
 # PRIMITIVE DECLARATION: DECLARE BACKEND PRIMITIVES
 
 Your task is to declare API and DB Access primitives with signatures and data obligations.
@@ -66,6 +77,12 @@ Each DB Access primitive must have:
 4. **Field Format**:
    - Use dot notation: `{table}.{field}` (e.g., `user.username`)
    - Only reference fields that exist in schema
+
+## Visual evidence
+
+Use read_field_image for relevant visual_references when the prose may omit controls,
+fields or states. Wait for the image before submission. Cross-check inferred operations
+against the source scope. Avoid inventing hidden business rules.
 
 ## Tools
 

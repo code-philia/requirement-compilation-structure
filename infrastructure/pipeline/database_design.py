@@ -16,7 +16,7 @@ from infrastructure.stages.database.obligations.records import check_symbols, no
 from infrastructure.stages.database.insert_ir import InsertIR, RULES as INSERT_RULES, STRING, STRINGS
 from infrastructure.stages.obligations import schema_context
 from infrastructure.stages.requirements.data import source_data_records
-from infrastructure.stages.requirements.images import input_file, attach_images, node_images
+from infrastructure.stages.requirements.images import input_file, attach_images, requirement_image_records
 from infrastructure.stages.requirements.batches import leaf_batches, module_outline, share_context
 from infrastructure.stages.requirements.tree import RequirementTree
 from infrastructure.utils.files import read_artifact, save_json
@@ -218,10 +218,17 @@ facts and this module. Reuse existing canonical tables across modules. Without a
 login starter, design any required credentials, sessions and ownership from source.
 A purely presentational module may finish without introducing any entities.
 
+Trace each leaf from initial display through actions to what another view or a later
+visit must retrieve. If controls, option sources or state transitions depend on referenced
+screenshots, use read_requirement_visuals for those leaves before finalizing. Model the
+underlying identities, relationships, scope and durable changes. Derive display-only
+values from their inputs and keep transient form state out of storage.
+
 Analyze:
-1. Requirements descriptions and scenarios
-2. ER references in requirements
-3. Current schema coverage
+1. All supplied requirement descriptions and scenario steps
+2. ER references and source data attached to those requirements
+3. Existing canonical schema coverage and cross-module relationships
+4. Source-backed identities, scopes, statuses and lifecycle transitions
 
 Identify gaps:
 - Missing entities (new business concepts)
@@ -490,8 +497,10 @@ Provide step_obligations for EVERY supplied step ID, including pure observations
 no DB access. Assign actual effects of the action and its resulting display, excluding
 Given setup. The final stored requirement includes the union of steps plus effects
 required by the description outside the scenarios. In data_actions name distinct business
-operations concisely, including those sharing fields or lacking a scenario. Do not
-repeat field lists. Explain persistence decisions in reason. Mark uses_request_session
+operations with their source, including description-only reads and actions sharing
+fields. Distinguish initial loads, option lookups, scoped changes and fresh reads from
+observations of already available data. Preserve the record identity and scope needed
+by later consumers. Explain persistence decisions in reason. Mark uses_request_session
 explicitly. The compiler adds only these shared guard reads at requirement scope:
 {self.schema.get("request_session_read", [])}. If empty, include all required session
 and identity lookups directly in step and requirement reads.
@@ -707,8 +716,9 @@ def build_er_schema(input_dir, arc_dir, pause=False, max_turns=None):
     analyzed = {ref: {key: value for key, value in item.items() if key != "data"}
                 for ref, item in stored.items() if isinstance(item, dict)}
     visuals = {}
+    tree = RequirementTree(raw)
     for node in nodes:
-        refs = [image["reference"] for image in node_images(node)]
+        refs = [image.get("reference") for image in requirement_image_records(tree, node["id"])]
         visuals[node["id"]] = {ref: analyzed[ref] for ref in refs if ref in analyzed}
 
     evidence = compile_evidence(raw, input_dir)

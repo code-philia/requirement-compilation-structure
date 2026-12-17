@@ -34,8 +34,10 @@ RECORD = {"type": "object", "properties": {
 
 SCHEMA_RULES = """Maintain one logical database schema, NOT SQL or application code.
 When available, the complete original ER Mermaid source is supplied directly in each er_sources entry's content.
-Use it as evidence, not an executable contract. No file lookup, path arguments or
-paginated reads are needed. Source paths are citation labels only.
+Use it as evidence, not an executable contract. Screenshots and sample rows do not alone
+prove persistence requirements or canonical stored values. Model persisted entities only
+when supported by ER, requirements, source data or required server behavior. No file
+lookup, path arguments or paginated reads are needed. Source paths are citation labels only.
 Resolve contradictory relationships, duplicate concepts, missing keys, FK collisions,
 cardinality and optionality using the evidence; record each nontrivial decision and its
 source references. Do not run a deterministic Mermaid-to-schema conversion. Preserve
@@ -72,9 +74,12 @@ necessary canonical-name bindings in source_refs. Write a specific description p
 Gather enough evidence then publish definitions promptly. Batch independent reads and
 updates; do not repeatedly retrieve already supplied definitions. Native tools only.
 Explicit source_data/SEED accounts and startup facts are modeling evidence alongside ER.
-When authentication is required, even if ER omits credentials, model a secure persisted credential representation and
-ALL source role/unit bindings. Never narrow roles to unrelated business labels or omit
-an administrator declared by source data/catalog. Do not put plaintext passwords into
+When authentication is explicitly required, even if ER omits credentials, model a secure
+persisted credential representation and ALL source role/unit bindings. Distinguish
+application-owned registration/login from optional starter/bootstrap authentication.
+Do not add persisted identity infrastructure merely because the generated app needs a
+preview login. Never narrow roles to unrelated business labels or omit an administrator
+declared by source data/catalog. Do not put plaintext passwords into
 schema defaults. Later seed implementation must be able to preserve all supplied facts.
 """
 

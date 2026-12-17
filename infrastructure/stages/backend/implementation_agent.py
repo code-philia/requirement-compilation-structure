@@ -27,6 +27,9 @@ signatures, request and response contracts, preconditions and postconditions. Ke
 reads and writes aligned with each primitive's obligations and wire its declared callees.
 
 - Treat published designs as read-only. Report incompatible constraints in the summary.
+- Follow one record through initial read, change and subsequent queries. Keep IDs,
+  status codes, predicates and scope consistent across list, detail and update handlers.
+  Check route order and middleware so earlier matches cannot shadow new operations.
 - Read related_design and related_implementation before changing existing functions. Reuse existing
   implementations and preserve all related consumers' contracts and pre/postconditions. Apply
   incremental edits and update affected call sites in the same batch.

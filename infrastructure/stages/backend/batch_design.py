@@ -7,14 +7,14 @@ from infrastructure.stages.backend.context import design_context
 from infrastructure.stages.backend.primitive_completion_agent import (
     AUTHORIZATION_INSTRUCTION, COMPLETION_PROPOSAL, PrimitiveCompletionAgent,
 )
-from infrastructure.stages.backend.primitive_declaration_agent import PrimitiveDeclarationAgent
+from infrastructure.stages.backend.primitive_declaration_agent import OPERATION_COVERAGE, PrimitiveDeclarationAgent
 from infrastructure.stages.backend.primitive_links import ROUTE_RULES
 from infrastructure.stages.backend.primitive_obligation_verifier import verify_primitive_obligations
 from infrastructure.stages.obligations import BACKEND_RULES, schema_context, schema_inventory
 from infrastructure.stages.requirements.batches import request_proposals
 
 
-DECLARATION_PROPOSAL = """
+DECLARATION_PROPOSAL = OPERATION_COVERAGE + """
 Declare the backend APIs and database accesses required by each leaf. Use stable
 api-{domain}-{action} and db-{entity}-{action} IDs. HTTP signatures must be METHOD /path.
 Cover data_actions, description-only behavior and every step's persisted effects. available_apis
@@ -65,6 +65,8 @@ def backend_proposals(model, tree, schema, links, members, images_for, *, comple
         else:
             agent = PrimitiveDeclarationAgent(rid, source, schema, **options)
             task = agent.declaration_input(include_schema=False)
+            if images:
+                task["_images"] = images
             if available:
                 task["available_apis"] = available
         task.pop("instructions")
@@ -90,7 +92,8 @@ list its local ID in reuse. Omit that record from completions. Example:
             prompt += "For leaves with authorization_matrix: " + AUTHORIZATION_INSTRUCTION
     results = request_proposals(
         model, BACKEND_RULES + prompt + """
-If a leaf needs an image, a contract lookup or a correction to existing primitives,
+Only attached images are visible. Match their leaf ID prefixes to the requirement.
+If a leaf needs an image not attached, a contract lookup or a correction to existing primitives,
 return null for just that leaf so its native tools can resolve it. Never guess.
 """, tree, tasks,
         shared_fields=("database_schema", "field_metadata_defaults", "schema_encoding",

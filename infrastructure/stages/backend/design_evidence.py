@@ -30,9 +30,11 @@ def visual_tools(agent):
         agent.pending_images.append({**records[reference], "id": reference})
         return {"attached_after_tools": reference}
 
-    return [AgentTool("read_field_image", "Inspect a referenced screenshot only when field semantics, "
-                      "required markers or types need visual evidence. Read before submitting a contract. "
-                      "Example values alone do not define constraints.",
+    return [AgentTool("read_field_image", "Inspect controls, displayed fields, form structure, required markers "
+                      "or states when screenshots may clarify a needed operation or wire field. Use it to discover "
+                      "candidate behavior, then corroborate with requirements, scenarios, source data or accepted "
+                      "contracts. A screenshot alone cannot define hidden rules, persistence, authorization or an "
+                      "API contract. Read before submitting a contract that depends on visual evidence.",
                       {"type": "object", "properties": {"reference": {"type": "string", "enum": list(records)}},
                        "required": ["reference"], "additionalProperties": False}, read)]
 

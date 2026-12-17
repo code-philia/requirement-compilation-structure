@@ -61,6 +61,9 @@ Use the reviewed exact numeric storage, keys, FKs, uniqueness and required field
 silently drop data/constraints. Keep schema and SQL consistent. Apply the reviewed IR,
 including its evidence-backed completions. Avoid global default tenant adoption, user/role tables absent from the reviewed schema,
 or destructive startup rebuilds. If an existing output needs a schema update, use a data-preserving migration before seed loading.
+Trace the supplied loader order through packaged SQL, initialization and the runtime
+client. Keep keys, stored literals and database location consistent across startup and
+restart. Preserve existing records and avoid duplicate seeds.
 The host owns initializer/seed loader lists. Implement SQL and minimal build/client wiring.
 Use write_sql(entity, kind="table"|"seed", sql=COMPLETE_SQL) for all table/seed SQL.
 There is no path, operation or old_content to choose. Existing placeholder files are

@@ -55,8 +55,10 @@ Apply the single-leaf instructions independently to each item, in document order
 Each leaf inherits shared fields. Merge shared and leaf-specific entries of the same
 map by ID. Never borrow another leaf's private contracts, controls or evidence.
 Return one JSON object keyed by the exact leaf IDs.
-Each value follows the single-leaf output format. Emit no module entries, commentary,
-duplicated evidence, or extra wrapper.
+Each value follows the single-leaf output format and independently accounts for that
+leaf's description, scenarios, source data and evidence. Shared context is reusable
+evidence, not a reason to omit leaf-specific behavior. Emit no module entries,
+commentary, duplicated evidence, or extra wrapper.
 """
 
 
