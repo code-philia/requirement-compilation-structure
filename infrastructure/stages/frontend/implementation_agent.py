@@ -13,7 +13,7 @@ from infrastructure.stages.backend.primitive_links import CONTRACT_FIELDS
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool
 from infrastructure.shared.agent.implementation_context import ImplementationAgent
-from infrastructure.shared.agent.context import implementation_sources, related_files
+from infrastructure.shared.agent.context import compact_source_tree, implementation_sources, related_files
 from infrastructure.shared.agent.files import editable_application_path
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
@@ -301,7 +301,7 @@ class FrontendImplementationAgent(ImplementationAgent):
             roles = {f"frontend/src/{name}": role for name, role in SOURCE_ROLES.items()
                      if f"frontend/src/{name}" in remaining}
             prompt["source_roles"] = roles
-            prompt["existing_source_paths"] = sorted(remaining.difference(roles))
+            prompt["source_tree"] = compact_source_tree(remaining.difference(roles))
             inline_specs = {spec["path"]: spec["source"] for spec in self.acceptance_specs if "source" in spec}
             self.file_tools.supplied_contents.update(inline_specs)
             self.file_tools.supplied_content_references.update({
@@ -349,7 +349,8 @@ class FrontendImplementationAgent(ImplementationAgent):
         if self.shared_layout:
             roots.append(SHELL_COMPONENT)
         yield from roots
-        yield "frontend/src/navigation.ts"
+        yield from ("frontend/src/navigation.ts", "frontend/src/main.tsx", "frontend/src/auth/client.ts",
+                    "frontend/src/auth/SessionProvider.tsx")
         yield from _state_imports(self.file_tools, [*roots, "frontend/src/main.tsx"])
         if any(element.get("user_write") or "user_write" in (element.get("mode") or [])
                or element.get("type") == "select" for element in self.ui_elements.values()):

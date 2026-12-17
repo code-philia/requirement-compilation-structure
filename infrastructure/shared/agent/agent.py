@@ -184,8 +184,8 @@ class BaseAgent:
             result.update(details)
             guidance = {
                 "FILE_ALREADY_EXISTS": "Read that file and edit the affected span. Retry create only for a new path.",
-                "OLD_CONTENT_NOT_FOUND": "Read the current range and copy its exact text for old_content.",
-                "OLD_CONTENT_NOT_UNIQUE": "Add neighboring lines to old_content until it identifies one span.",
+                "OLD_CONTENT_NOT_FOUND": "Use candidate_locations if shown. Read that range and copy its exact text.",
+                "OLD_CONTENT_NOT_UNIQUE": "Use candidate_locations to distinguish matches. Add nearby lines for one exact span.",
                 "WRITE_NOT_ALLOWED": "Find a writable owner in the task scope or report the upstream blocker.",
                 "READ_NOT_ALLOWED": "Use the file scope or list_files to find an authorized source.",
             }.get(details.get("code"))

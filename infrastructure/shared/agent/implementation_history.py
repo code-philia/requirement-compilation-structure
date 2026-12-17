@@ -84,9 +84,18 @@ def compact_implementation_history(messages):
             for call in message["tool_calls"]:
                 if call["id"] in committed:
                     path, written = committed[call["id"]]
-                    if repairs and written == last_write.get(path):
+                    if written == last_write.get(path):
                         projected_calls.append(call)
                         continue
+                    if last_write.get(path, -1) > written:
+                        function = call["function"]
+                        arguments = json.loads(function["arguments"])
+                        for key in ("old_content", "new_content", "sql"):
+                            if isinstance(arguments.get(key), str) and len(arguments[key]) > 120:
+                                arguments[key] = "[Superseded by a later saved edit.]"
+                        encoded = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+                        if len(encoded) < len(function["arguments"]):
+                            call = {**call, "function": {**function, "arguments": encoded}}
                     function = call["function"]
                     arguments = json.loads(function["arguments"])
                     for key in ("old_content", "new_content", "sql"):
@@ -113,7 +122,7 @@ def compact_implementation_history(messages):
 
 # Conservative wire-text budget, not an endpoint-specific tokenizer. Account for
 # screenshots separately from base64 transport. Never split a native tool exchange.
-REQUEST_BYTES = 192_000
+REQUEST_BYTES = 256_000
 
 
 def _weight(message):

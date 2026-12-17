@@ -7,7 +7,8 @@ from infrastructure.config import load_compiler_config
 from infrastructure.stages.backend.primitive_links import reference_local_contracts
 from infrastructure.shared.agent import AgentTool, AgentLoopExhausted
 from infrastructure.shared.agent.implementation_context import ImplementationAgent
-from infrastructure.shared.agent.context import implementation_sources, inline_sources, suite_source_index
+from infrastructure.shared.agent.context import (compact_source_tree, implementation_sources,
+                                                  inline_sources, suite_source_index)
 from infrastructure.shared.agent.implementation_prompt import IMPLEMENTATION_WORKFLOW
 from infrastructure.shared.agent.npm_tools import npm_dependency_tool
 from infrastructure.shared.agent.tools import FileTools
@@ -109,6 +110,7 @@ class BackendImplementationAgent(ImplementationAgent):
         self.has_http_tests = bool(task and task.get("http_tests"))
         file_scope = self.file_tools.scope_state()
         existing_files = file_scope.pop("existing_files")
+        file_scope.pop("related_files", None)
         source = dict(self.source_context)
         if related := source.get("related_design"):
             source["related_design"] = reference_local_contracts(related, self.primitives, "primitives")
@@ -118,7 +120,7 @@ class BackendImplementationAgent(ImplementationAgent):
             "requirement_source": source,
             "primitives": self.primitives,
             "file_scope": file_scope,
-            "existing_files": existing_files,
+            "source_tree": compact_source_tree(p for p in existing_files if p.startswith("backend/src/")),
             "current_sources": implementation_sources(self.file_tools, (
                 "backend/src/api/register.ts", "backend/src/api/endpoint.ts",
                 "backend/src/api/types.ts", "backend/src/api/protected.ts",
@@ -137,7 +139,7 @@ class BackendImplementationAgent(ImplementationAgent):
         if self.source_context.get("authorization_matrix"):
             helper = protected_api_contract(self.output_dir)["enabled"]
             prompt["authorization_integration"] = (
-                "Read backend/src/auth/authorization-matrix.generated.ts first. For each business route controlled "
+                "Use the supplied authorization matrix or read missing policy ranges. Enforce each controlled business route "
                 "by the source matrix, enforce matrixPolicy with a trusted server-side principal. "
                 + ("Use api.authorized(method, path, matrixPolicy(resource, action), handler). " if helper else
                    "Wire the matrix resolver to source-defined identity in the route middleware. "

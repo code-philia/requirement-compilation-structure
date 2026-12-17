@@ -89,7 +89,7 @@ def read_file(files, path, start_line=None, end_line=None):
     lines = content.splitlines(keepends=True)
     requested_end = min(end_line if end_line is not None else len(lines), len(lines))
     if files.stage in PREVIEW_STAGES:
-        end_line = min(end_line if end_line is not None else len(lines), start_line + 159)
+        end_line = min(end_line if end_line is not None else len(lines), start_line + 299)
     elif files.stage in {'backend', 'frontend', 'ui'}:
         end_line = min(end_line if end_line is not None else start_line + 399, start_line + 1999)
     last = min(end_line if end_line is not None else len(lines), len(lines))
@@ -204,8 +204,33 @@ def edit_file(files, path, operation, new_content, old_content=""):
             first = current.find(old_content)
             count = 0 if first < 0 else (2 if current.find(old_content, first + 1) >= 0 else 1)
             if count != 1:
+                lines = current.splitlines()
+                locations = []
+                if count:
+                    cursor = 0
+                    while len(locations) < 3:
+                        found = current.find(old_content, cursor)
+                        if found < 0:
+                            break
+                        line = current.count("\n", 0, found) + 1
+                        first, last = max(1, line - 2), min(len(lines), line + old_content.count("\n") + 2)
+                        excerpt = "\n".join(f"{n}: {lines[n-1][:180]}" for n in range(first, last + 1))
+                        locations.append({"start_line": first, "end_line": last, "content": excerpt[:900]})
+                        cursor = found + max(1, len(old_content))
+                else:
+                    anchor = old_content.splitlines()[0].strip() if old_content.splitlines() else ""
+                    if anchor:
+                        ranked = sorted(enumerate(lines, 1),
+                            key=lambda item: SequenceMatcher(None, anchor, item[1].strip()).ratio(), reverse=True)
+                        for line, similarity in ranked[:3]:
+                            if similarity < 0.35:
+                                break
+                            first, last = max(1, line - 2), min(len(lines), line + 2)
+                            locations.append({"start_line": first, "end_line": last,
+                                              "content": "\n".join(f"{n}: {lines[n-1][:180]}" for n in range(first, last + 1))})
                 raise FileToolError("OLD_CONTENT_NOT_FOUND" if count == 0 else "OLD_CONTENT_NOT_UNIQUE",
-                    f"Expected exactly one old_content match, found {count}; read the relevant lines and retry", path)
+                    f"Expected exactly one old_content match, found {count}; inspect the candidate lines and retry",
+                    path, candidate_locations=locations)
             updated = current.replace(old_content, new_content, 1)
         else:
             if old_content:

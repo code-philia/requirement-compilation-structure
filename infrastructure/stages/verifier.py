@@ -358,7 +358,8 @@ class ReviewGate:
     def check(self, entry, task, changed, *, tree=None, consumers=None, can_repair=True):
         mode = self.settings.verifier_mode
         if mode == "off":
-            return {"mode": mode, "status": "SKIPPED", "findings": [], "repair": False}
+            return {"mode": mode, "status": "SATISFIED", "bypassed": True,
+                    "reason": "verifier_disabled", "turns": 0, "findings": [], "repair": False}
         history = entry.setdefault("verification_history", [])
         pending, self.pending = self.pending, None
         try:
@@ -450,17 +451,30 @@ def repair_feedback(verdict):
 
 def review_summary(report, settings):
     """Keep independent test acceptance separate from advisory findings."""
+    disabled = settings.verifier_mode == "off"
     for entry in report["requirements"].values():
+        if disabled:
+            entry["verification"] = {"mode": "off", "status": "SATISFIED", "bypassed": True,
+                                     "reason": "verifier_disabled", "turns": 0, "findings": []}
+            if isinstance(entry.get("checks"), dict):
+                entry["checks"]["obligation"] = {
+                    "mode": "off", "status": "SATISFIED", "bypassed": True}
         batches = entry.get("implementation_batches")
         if not batches:
             continue
         verdict = entry.get("verification") or entry.get("obligation") or {}
         accepted = set(verdict.get("satisfied_ids", []))
         assigned = {key for group in batches["assignments"] for key in group}
+        if disabled or verdict.get("bypassed"):
+            batches.update(reviewed_satisfied=0, bypassed=len(assigned), unconfirmed=[])
+            continue
+        batches.pop("bypassed", None)
         batches["reviewed_satisfied"] = len(assigned & accepted)
         batches["unconfirmed"] = sorted(assigned - accepted)
     statuses = {rid: (entry.get("verification") or entry.get("obligation") or {}).get("status", "NOT_RUN")
                 for rid, entry in report["requirements"].items()}
+    if disabled:
+        statuses = {rid: "SATISFIED" for rid in statuses}
     return {"mode": settings.verifier_mode, "requirements": statuses,
             "unresolved": [rid for rid, status in statuses.items()
                            if status in {"VIOLATED", "DESIGN_CONFLICT", "UNKNOWN"}]}

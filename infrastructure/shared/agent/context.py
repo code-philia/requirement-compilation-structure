@@ -4,11 +4,40 @@ import hashlib
 import re
 from collections import defaultdict
 
-from infrastructure.shared.agent.source_index import LARGE_SOURCE, line_index
+from infrastructure.shared.agent.source_index import line_index
 from infrastructure.utils.files import read_artifact, read_source, save_json
 
 
 FILE_LINKS = "requirement_files.json"
+
+
+def compact_source_tree(paths, limit=14_000):
+    """Group visible paths by directory in bounded, stable rows."""
+    groups = defaultdict(list)
+    for path in sorted(paths):
+        parent, _, name = path.rpartition("/")
+        groups[parent or "."].append(name)
+    rows, used, omitted = [], 0, 0
+    for parent, names in groups.items():
+        prefix = parent + "/ "
+        chunk = prefix
+        for name in names:
+            item = (", " if chunk != prefix else "") + name
+            if used + len(chunk) + len(item) > limit:
+                omitted += 1
+                continue
+            if len(chunk) + len(item) > 900:
+                rows.append(chunk)
+                used += len(chunk) + 1
+                chunk = prefix
+                item = name
+            chunk += item
+        if chunk != prefix:
+            rows.append(chunk)
+            used += len(chunk) + 1
+    if omitted:
+        rows.append(f"... {omitted} paths omitted; use list_files/search_files for a narrow lookup")
+    return rows
 
 
 def inline_sources(files, paths, *, field, limit):
@@ -85,22 +114,25 @@ def diagnostic_lines(directory, feedback):
     return diagnostics
 
 
-def implementation_sources(files, entry_points, feedback):
+def implementation_sources(files, entry_points, feedback, *, recent=()):
     """Pin fresh local code near compiler diagnostics and likely edit points."""
     directory = files.scope[0]
     diagnostics = diagnostic_lines(directory, feedback)
     related = sorted(path for path in files.related_files if path.endswith((".ts", ".tsx", ".js", ".jsx")))
-    candidates = dict.fromkeys((*diagnostics, *entry_points, *related))
-    sources, remaining = {}, 20000
-    index_budget = 2400
+    files.implementation_entries = tuple(entry_points)
+    candidates = dict.fromkeys((*diagnostics, *recent, *files.implementation_entries, *related))
+    sources, remaining = {}, 36_000
+    index_budget = 4_000
     for path in candidates:
-        if path not in files.available_paths or not path.startswith(f"{directory}/src/"):
+        if remaining < 1:
+            break
+        if path not in files.available_paths or not path.startswith(f"{directory}/src/") or not files.can_read(path):
             continue
         target = files.path(path)
         if not target.is_file():
             continue
         content = read_source(target)
-        if len(content) <= min(5000, remaining):
+        if len(content) <= min(9000, remaining):
             sources[path] = {"content": content, "writable": files.can_write(path)}
             files.supplied_contents[path] = content
             files.supplied_content_references[path] = f"current_sources[{path}]"
@@ -130,9 +162,9 @@ def implementation_sources(files, entry_points, feedback):
                 files.read_excerpts.setdefault(path, []).extend(
                     {"sha256": digest, "start_line": item["start_line"], "end_line": item["end_line"]}
                     for item in excerpts)
-        elif len(content) > LARGE_SOURCE and min(remaining, index_budget) >= 300:
+        elif min(remaining, index_budget) >= 300:
             # Avoid a discovery round for a large page, shell or handler.
-            entry = _index_source(files, path, content, "current_sources", min(800, remaining, index_budget))
+            entry = _index_source(files, path, content, "current_sources", min(1200, remaining, index_budget))
             if entry:
                 sources[path] = {**entry, "writable": files.can_write(path)}
                 remaining -= len(entry["line_index"])

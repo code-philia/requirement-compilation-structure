@@ -41,7 +41,7 @@ TOOL_REGISTRY = {
         {"tool": "read_file", "path": "backend/src/db/initialize.ts", "start_line": 1, "end_line": 40}), "read"),
     "edit_file": (edit_file, definition("edit_file", "Create a new file, replace one unique exact text span, "
         "or prepend/append to an existing file. Paths are relative to the project working directory. "
-        "replace needs a local old_content span copied from supplied/read source. "
+        "replace needs a local old_content span copied exactly from supplied or freshly read source. On a mismatch, use candidate locations returned by the tool, read that exact range and retry. "
         "Issue separate edit_file calls for related files or spans in the same response. "
         "Large new chunks are allowed. Preserve unrelated code and avoid whole-file replacement.",
         {"path": STRING, "operation": {"type": "string", "enum": ["create", "replace", "prepend", "append"]},

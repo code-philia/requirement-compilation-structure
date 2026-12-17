@@ -34,7 +34,7 @@ class WorkspaceFocus:
             schema = tool.parameters
             if name == "read_file":
                 reason = {"type": "string", "description":
-                          "Name the missing symbol or diagnostic for a targeted extra read (explicit range, <=120 lines)."}
+                          "Name the missing symbol or diagnostic for a targeted extra read (explicit range, <=180 lines)."}
                 schema = {**schema, "properties": {**schema["properties"], "reason": reason}}
             tools[name] = replace(tool, parameters=schema, handler=partial(self.call, tool))
 
@@ -46,8 +46,9 @@ class WorkspaceFocus:
         for definition in definitions:
             spec = definition["function"]
             if spec["name"] == "read_file":
+                spec["description"] = spec["description"].replace("up to 2000 lines", "up to 300 lines")
                 spec["description"] += (" Use supplied evidence first. Up to 6 related paths and 10 reads "
-                    "before a saved edit, 160 lines each. Two extra targeted reads with reason. "
+                    "before a saved edit, 300 lines each. Two extra targeted reads with reason. "
                     "Never make placeholder edits to unlock reads.")
                 if self.quiet >= 5 or self.reads >= 10:
                     spec["description"] += " Only targeted reads with reason remain."
@@ -60,7 +61,7 @@ class WorkspaceFocus:
                 if not self.retry_used and error.feedback["code"] in {
                         "OLD_CONTENT_NOT_FOUND", "OLD_CONTENT_NOT_UNIQUE", "FILE_ALREADY_EXISTS"}:
                     self.retry_path = args["path"]
-                    error.feedback["retry"] = "One exact read of this path (<=120 lines with reason) remains available."
+                    error.feedback["retry"] = "One exact read of this path (<=180 lines with reason) remains available."
                 raise
             for change in self.files.last_changes:
                 before, after = change["before"], change["after"]
@@ -95,8 +96,8 @@ class WorkspaceFocus:
             if self.extra >= 2 and (not path or path != self.retry_path):
                 raise ValueError("Read allowance used. Apply supported changes or report the exact blocker.")
             if not (isinstance(reason, str) and reason.strip() and type(first) is int
-                    and type(last) is int and 0 <= last - first < 120):
-                raise ValueError("For missing evidence name the symbol in reason and give a range of up to 120 lines.")
+                    and type(last) is int and 0 <= last - first < 180):
+                raise ValueError("For missing evidence name the symbol in reason and give a range of up to 180 lines.")
             if self.extra >= 2:
                 self.retry_path = None
                 self.retry_used = True
@@ -105,6 +106,12 @@ class WorkspaceFocus:
         else:
             self.paths.add(path)
             self.reads += 1
+        maximum = 180 if reason else 300
+        effective_first = first if first is not None else 1
+        if last is not None and last - effective_first + 1 > maximum:
+            raise ValueError(f"Read at most {maximum} lines per call; split the requested range.")
+        if first is not None and last is None:
+            args["end_line"] = first + maximum - 1
         return tool.handler(**args)
 
     def focus_diagnostics(self, feedback):
@@ -115,7 +122,7 @@ class WorkspaceFocus:
                     self.related.add(path)
                     self.diagnostics.extend((path, n) for n in numbers[:3])
 
-    def excerpts(self, tests, batch, evidence=None, limit=7000):
+    def excerpts(self, tests, batch, evidence=None, limit=12_000):
         """Use current source coordinates, never inferred coverage or cached edit text."""
         self.related.update(tests)
         ids = {key for kind, key in batch if kind in {"primitives", "api_contracts"}}

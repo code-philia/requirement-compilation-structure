@@ -30,8 +30,9 @@ Working with files
   cohesive feature module, import it and connect it to the real entry point. In a
   large shared file, prefer a small integration edit. Do not copy helpers, split a
   transaction, duplicate routes or reorganize working code just to reduce file size.
-- Start from the supplied contracts, diagnostics and current_sources. Treat supplied
-  source as a fresh read. focused_lines are partial source excerpts with 1-based positions.
+- Start from the supplied contracts, diagnostics, source_tree and current_sources. Treat supplied
+  source as a fresh read. Sources refresh after each batch and repair. focused_lines are
+  partial source excerpts with 1-based positions.
   When evidence is sufficient, edit immediately. Use at most three discovery calls
   between saved edits. Use list_files to locate
   unknown paths and search_files for a named symbol. When several reads are independent,
@@ -43,7 +44,9 @@ Working with files
   and end_line. reuse_earlier_lines points to unchanged earlier ranges. A path alone
   gives a preview. Include callers, guards and shared state
   needed to preserve behavior. Never infer absence from a partial result.
-- Match the local code and reuse existing helpers. Submit related edits as multiple edit_file
+- Match local code and reuse existing helpers. For paths in source_tree, check current_sources
+  first. Read a range only when the needed declaration or caller is missing. Do not rediscover
+  supplied paths. Submit related edits as multiple edit_file
   calls in one response. Each call targets one file or one exact local span. For replace,
   copy old_content with its original spacing and include enough context to match once.
   Aim for focused modules under ~400 lines or 25k characters. Keep shared entry points

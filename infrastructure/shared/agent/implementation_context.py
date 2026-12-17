@@ -7,8 +7,8 @@ from .implementation_history import REQUEST_BYTES, bounded_history, _weight
 from .workspace_focus import WorkspaceFocus
 
 
-BATCH_CHARS = 28_000
-PAGE_CHARS = 12_000
+BATCH_CHARS = 36_000
+PAGE_CHARS = 16_000
 
 
 def encode(value):
@@ -261,9 +261,9 @@ class ImplementationContext:
             REQUEST_BYTES // 2 if reserve_history else REQUEST_BYTES * 2 // 3)
         text = encode({k: v for k, v in result.items() if k != "_images"})
         pressure = _weight({"role": "user", "content": text}) + len(result.get("_images", [])) * 4096 - pinned
-        for key in ("database_schema", "backend_implementation", "related_consumers",
-                    "related_implementation", "existing_source_paths", "canonical_fields", "preserve_consumers",
-                    "related_design", "other_batches"):
+        for key in ("existing_source_paths", "other_batches", "related_design",
+                    "related_implementation", "preserve_consumers", "related_consumers",
+                    "backend_implementation", "canonical_fields"):
             if pressure <= 0:
                 break
             scope = result["design_constraints"] if key == "canonical_fields" and self.frontend else result
@@ -271,7 +271,7 @@ class ImplementationContext:
                 continue
             value = scope[key]
             size = _weight({"content": encode(value)})
-            if size > 3000:
+            if size > 5000:
                 ref = _section_reference(key, value, detail)
                 self.sections[key] = value
                 scope[key] = ref
@@ -493,11 +493,19 @@ class ImplementationAgent(BaseAgent):
 
     def _refresh_task(self, *, reserve_history=False, feedback=None):
         # Initial source snapshots may no longer describe the current workspace.
-        sources = self.context.common.get("current_sources", {})
-        for path in self.file_tools.changed_paths.intersection(sources):
-            sources[path] = "Edited during this task. Read current ranges as needed."
+        recent = sorted(self.file_tools.changed_paths)
+        for path in recent:
+            self.workspace.related.discard(path)
             self.file_tools.supplied_contents.pop(path, None)
+            self.file_tools.supplied_content_references.pop(path, None)
             self.file_tools.supplied_indexes.pop(path, None)
+            self.file_tools.read_excerpts.pop(path, None)
+        entries = getattr(self.file_tools, "implementation_entries", ())
+        if entries:
+            from .context import implementation_sources
+            self.context.common["current_sources"] = implementation_sources(
+                self.file_tools, entries, feedback or {}, recent=recent)
+            self.workspace.related.update(self.context.common["current_sources"])
         prompt = self._focused_prompt(reserve_history, feedback)
         prompt.pop("_images", None)
         text = encode(prompt)
