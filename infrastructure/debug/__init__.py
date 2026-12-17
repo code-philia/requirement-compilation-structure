@@ -138,6 +138,24 @@ class CompilerDebugSession:
             meta = dict(run=self.run_id, stage=stage, step=step, requirements=ids,
                         status=status, logs=logs, batches=list(dict.fromkeys(shared)),
                         details=details)
+            # Keep the subject useful in `git log --oneline`: requirements first,
+            # then the compiler stage and its concrete step. Preserve the full
+            # requirement list in the body when a batch would make the subject long.
+            subject_ids = ids
+            if len(", ".join(ids)) > 72:
+                subject_ids = ids[:3]
+                suffix = f", +{len(ids) - len(subject_ids)} more"
+            else:
+                suffix = ""
+            scope = ", ".join(subject_ids) + suffix if ids else "workspace"
+            subject = f"{scope} | {stage}/{step}"
+            if len(subject) > 200:
+                subject = subject[:197].rstrip() + "..."
+            description = message.replace("\n", " ").strip()
+            if description.startswith(f"[{stage}]"):
+                description = description[len(stage) + 2:].strip()
+            body = [description] if description and description != subject else []
+            body.append(json.dumps(meta, ensure_ascii=False))
             # .git/info/exclude owns generated and bulky paths. Passing those
             # ignored paths as explicit exclusions makes `git add` fail with
             # ignored-path warnings on some Git versions.
@@ -145,8 +163,8 @@ class CompilerDebugSession:
             artifacts = [p.relative_to(root).as_posix() for p in (root / ".arc").glob("*.json")]
             if artifacts:
                 git(root, "add", "-f", "--", *artifacts)
-            git(root, "commit", "-q", "--allow-empty", "-m", message.replace("\n", " "),
-                "-m", "Plusplus: " + json.dumps(meta, ensure_ascii=False))
+            git(root, "commit", "-q", "--allow-empty", "-m", subject,
+                "-m", "\n\n".join(body))
             self.start = end
             if step == "design_batch":
                 sha = git(root, "rev-parse", "HEAD")
