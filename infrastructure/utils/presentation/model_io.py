@@ -11,6 +11,8 @@ from contextvars import ContextVar
 
 import httpx
 
+from infrastructure.debug import get_debug_session, get_debug_call_context
+
 from infrastructure.shared.models.streaming import complete, streaming_enabled
 from infrastructure.utils.presentation.agent import AgentLogger
 from infrastructure.utils.presentation.console import current_activity, preview, show_panel, WaitingStatus
@@ -57,12 +59,16 @@ def _record(event: str, **data) -> None:
     """Append untruncated values; never record authentication headers."""
     call = _call.get()
     session = session_info()
-    if not session or not session.get("model_log", True):
+    audit = get_debug_session()
+    if not session or (not session.get("model_log", True) and
+                       (not audit or event in {"http_request", "http_response"})):
         return
     record = {"timestamp": datetime.now(timezone.utc).isoformat(),
         "stage": session["stage"], "call_id": call["id"] if call else None,
         "activity": call["activity"] if call else current_activity(),
         "agent": call["logger"].name if call else None, "event": event, **_redact_images(data)}
+    if audit:
+        record.update(run=audit.run_id, **get_debug_call_context())
     with session["lock"]:
         with (session["output"] / "model_calls.jsonl").open("a", encoding="utf-8", newline="\n") as log:
             log.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -138,7 +144,7 @@ def _http_response(response: httpx.Response) -> None:
                 text = str(body["error"].get("message", ""))
             else:
                 text = response.text
-        prefix.with_name(prefix.name + ".model.ouput").write_text(text, encoding="utf-8", newline="\n")
+        prefix.with_name(prefix.name + ".model.output").write_text(text, encoding="utf-8", newline="\n")
     _record("http_response", status_code=response.status_code,
         request_id=response.headers.get("x-request-id"), body=response.text)
 
@@ -387,7 +393,7 @@ def invoke(client, arguments: dict, *, logger: AgentLogger | None = None):
             for choice in raw.get("choices", []))
         prefix = _call.get().get("stream_log_prefix")
         if prefix is not None:
-            prefix.with_name(prefix.name + ".model.ouput").write_text(content, encoding="utf-8", newline="\n")
+            prefix.with_name(prefix.name + ".model.output").write_text(content, encoding="utf-8", newline="\n")
         usage = raw.get("usage") or {}
         model_finished(call_id, arguments.get("model"), usage, elapsed, image_count=image_count)
         usage_recorded = True

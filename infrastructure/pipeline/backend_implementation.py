@@ -26,6 +26,7 @@ from infrastructure.shared.project.authorization_matrix import MATRIX_FILES
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 from infrastructure.pipeline.backend_design import load_backend_design
+from infrastructure.debug import get_debug_session, set_debug_call_context
 
 
 STAGE = 'implement_backend'
@@ -276,6 +277,7 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
     report["dependency_error"] = dependency_error
     repair_counts = {}
     for idx, rid in enumerate(order, 1):
+        set_debug_call_context(stage=STAGE, step="implementation", requirement_ids=(rid,))
         test_author = None
         console.show(
             f'Backend Implementation | {rid} ({idx}/{len(order)})',
@@ -382,6 +384,10 @@ def implement_backend(arc_dir: Path, pause=False, max_turns=None, max_fix_iterat
         report['summary']['failed'] = sum(item.get('status') != 'COMPLETE' for item in report['requirements'].values())
         # Save checkpoint after each requirement
         save_json(arc_dir / 'backend_implementation.json', report)
+        debug = get_debug_session()
+        if debug:
+            debug.checkpoint(f"[{STAGE}] Requirement {rid}", stage=STAGE,
+                             requirement_id=rid, status=entry["status"])
 
     def final_build():
         results = {"typecheck": check_types(), "build": cached.build()}

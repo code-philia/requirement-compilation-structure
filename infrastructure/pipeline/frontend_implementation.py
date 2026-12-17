@@ -34,6 +34,7 @@ from infrastructure.stages.frontend.integration_repair import (
 )
 from infrastructure.stages.requirements.images import requirement_image_records
 from infrastructure.stages.requirements.tree import RequirementTree
+from infrastructure.debug import get_debug_session, set_debug_call_context
 from infrastructure.utils.files import read_artifact, save_json
 from infrastructure.utils.presentation.console import DemoConsole
 
@@ -447,8 +448,13 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         return agent, requires_layout, contracts
 
     for idx, rid in enumerate(tree.leaves, 1):
+        set_debug_call_context(stage=STAGE, step="implementation", requirement_ids=(rid,))
         previous = previous_requirements.get(rid, {})
         if previous.get("status") in REUSABLE:
+            debug = get_debug_session()
+            if debug:
+                debug.checkpoint(f"[{STAGE}] Requirement {rid} reused", stage=STAGE,
+                                 requirement_id=rid, status="REUSED")
             continue
         reused.discard(rid)
         requirement_name = tree.requirements[rid].get("name", rid)
@@ -645,10 +651,18 @@ def implement_frontend(input_dir: Path, arc_dir: Path, pause: bool = False, max_
         if "interruption" in report:
             report["status"] = "COMPLETED_WITH_FAILURES"
             checkpoint()
+            debug = get_debug_session()
+            if debug:
+                debug.checkpoint(f"[{STAGE}] Requirement {rid}", stage=STAGE,
+                                 requirement_id=rid, status=entry["status"])
             console.show("Frontend Implementation | Paused",
                          "Model HTTP 402. Restore provider balance and use --resume-frontend.")
             return report
         checkpoint()
+        debug = get_debug_session()
+        if debug:
+            debug.checkpoint(f"[{STAGE}] Requirement {rid}", stage=STAGE,
+                             requirement_id=rid, status=entry["status"])
 
     recheck = [rid for rid in report["requirements"]
                if (rid in reused or rid in recheck_after_layout) and report["requirements"][rid]["status"] in

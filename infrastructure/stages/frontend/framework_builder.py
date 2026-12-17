@@ -29,6 +29,7 @@ from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.stages.requirements.images import read_compressed, attach_images, requirement_image_records
 from infrastructure.utils.files import save_json
+from infrastructure.debug import get_debug_session, set_debug_call_context
 
 from .screenshot_guidance import SCREENSHOT_GUIDANCE, shared_layout_image_records
 
@@ -160,6 +161,7 @@ class UIFrameworkBuilder:
                             f"Processing {len(self.tree.leaves)} leaf requirements")
 
         for idx, (rid, proposed) in enumerate(design_proposals(self.tree, batch_size, self._batch), 1):
+            set_debug_call_context(stage="design_frontend", step="ui_structure", requirement_ids=(rid,))
             requirement = self.tree.requirements[rid]
 
             if self.console:
@@ -174,8 +176,13 @@ class UIFrameworkBuilder:
                     "requirement_id": rid, "diagnostics": [str(error)]}
 
             # Save intermediate result
-            if arc_dir and idx % 10 == 0:
+            if arc_dir:
                 save_json(arc_dir / "ui_framework_intermediate.json", self.framework)
+                debug = get_debug_session()
+                if debug:
+                    debug.checkpoint(f"[design_frontend] UI structure {rid}",
+                                     stage="design_frontend", requirement_id=rid,
+                                     phase="ui_structure")
 
         if not final_checks:
             return self.framework
@@ -210,6 +217,7 @@ class UIFrameworkBuilder:
         return issues
 
     def _repair(self, framework, rid, issues, feedback):
+        set_debug_call_context(stage="design_frontend", step="ui_structure_repair", requirement_ids=(rid,))
         builder = copy(self)
         builder.framework = framework
         context = builder._retrieve_context(rid)

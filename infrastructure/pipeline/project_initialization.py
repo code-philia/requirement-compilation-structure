@@ -9,7 +9,7 @@ from infrastructure.stages.requirements.images import build_image_catalog, compr
 from infrastructure.utils.files import save_json, save_text
 from infrastructure.utils.presentation.console import DemoConsole
 from infrastructure.shared.project.initialize import DEFAULT_STACK, initialize_project
-from infrastructure.shared.debugging_integration import get_debug_session
+from infrastructure.debug import get_debug_session
 
 
 def project_initialization(input_dir: Path, output_dir: Path, pause: bool = False, stack: str = DEFAULT_STACK,
@@ -30,8 +30,7 @@ def project_initialization(input_dir: Path, output_dir: Path, pause: bool = Fals
         if output_dir.is_relative_to(input_dir):
             raise ValueError("Output directory must not be inside the requirements directory")
         shutil.copytree(input_dir, output_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests"))
-    # Git repository initialization is now handled by DebugSession in compiler.py
-    # initialize_repository(output_dir)  # Removed - debugging module handles this
+    # The compiler's package-local debug session owns workspace Git checkpoints.
     created = initialize_project(output_dir, stack, port, predefined_login=predefined_login)
     created.extend(publish(output_dir, requirements, enabled=predefined_login))
     arc_dir = output_dir / ".arc"

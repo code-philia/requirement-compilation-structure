@@ -2,6 +2,8 @@
 
 import json
 
+from infrastructure.debug import batch_scope
+
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError
 
@@ -112,7 +114,8 @@ def request_proposals(model, prompt, tree, tasks, *, shared_fields=(), text_limi
     if attachments:
         payload["_images"] = attachments
     try:
-        result = model.generate_json(prompt + BATCH_RULE, payload)
+        with batch_scope(tasks):
+            result = model.generate_json(prompt + BATCH_RULE, payload)
     except (ValueError, IncompleteModelStreamError, ModelRequestError) as error:
         print(f"Batch request failed for {list(tasks)}, retrying individually: {error}", flush=True)
         return {}

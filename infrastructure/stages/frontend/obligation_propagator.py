@@ -15,6 +15,7 @@ from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS, propo
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
+from infrastructure.debug import get_debug_session, set_debug_call_context
 
 # Obligation Analysis Prompt
 DATA_KEYS = ("var", "api", "db", "access", "constraints", "dtype", "derivation")
@@ -167,6 +168,7 @@ class UIObligationPropagator:
 
         proposals = design_proposals(self.tree, batch_size, self._batch)
         for idx, (rid, proposed) in enumerate(proposals, 1):
+            set_debug_call_context(stage="design_frontend", step="ui_bindings", requirement_ids=(rid,))
             requirement = self.tree.requirements[rid]
 
             if self.console:
@@ -179,6 +181,13 @@ class UIObligationPropagator:
                 if self.console:
                     self.console.show(f"Obligation Propagator | SKIP | {rid}",
                                     "No UI elements assigned")
+                if arc_dir:
+                    save_json(arc_dir / "ui_primitives_intermediate.json", self.ui_primitives)
+                    debug = get_debug_session()
+                    if debug:
+                        debug.checkpoint(f"[design_frontend] UI bindings {rid}",
+                                         stage="design_frontend", requirement_id=rid,
+                                         phase="ui_bindings", status="SKIPPED")
                 continue
 
             try:
@@ -194,8 +203,13 @@ class UIObligationPropagator:
             # Store obligation analysis
             self.ui_primitives["obligations"][rid] = obligation_analysis
 
-            if arc_dir and idx % 10 == 0:
+            if arc_dir:
                 save_json(arc_dir / "ui_primitives_intermediate.json", self.ui_primitives)
+                debug = get_debug_session()
+                if debug:
+                    debug.checkpoint(f"[design_frontend] UI bindings {rid}",
+                                     stage="design_frontend", requirement_id=rid,
+                                     phase="ui_bindings")
 
         if final_checks:
             self.ui_primitives = repair_design(
@@ -245,6 +259,7 @@ class UIObligationPropagator:
         return issues
 
     def _repair(self, ui, rid, issues, feedback):
+        set_debug_call_context(stage="design_frontend", step="ui_bindings_repair", requirement_ids=(rid,))
         worker = copy(self)
         worker.ui_primitives = ui
         ids = ui["requirements"][rid]

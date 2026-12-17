@@ -21,6 +21,7 @@ from infrastructure.stages.backend.final_design import design_issues, preserve_c
 from infrastructure.stages.backend.primitive_links import PrimitiveLinks, ROUTE_RULES, check_host_route, requirement_apis, route
 from infrastructure.stages.frontend.backend_api_sources import BackendApiSources
 from infrastructure.stages.requirements.images import attach_images, requirement_image_records
+from infrastructure.debug import get_debug_session, set_debug_call_context
 
 from infrastructure.stages.backend.batch_design import apply_declaration, backend_proposals
 from infrastructure.stages.backend.context import design_context, load_context, requirement_context
@@ -93,6 +94,7 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
 
     proposals = design_proposals(tree, batch_size, batch)
     for idx, (rid, proposed) in enumerate(proposals, 1):
+        set_debug_call_context(stage="design_backend", step="declaration", requirement_ids=(rid,))
         console.show(
             f'Backend Design | Stage 1 - Declaration | {rid} ({idx}/{len(tree.leaves)})',
             'Declaring API and DB Access primitives'
@@ -106,6 +108,11 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
                 'error': tree.database_design_errors[rid]
             }
             report['summary']['failed'] += 1
+            save_json(arc_dir / 'backend_design.json', report)
+            debug = get_debug_session()
+            if debug:
+                debug.checkpoint(f"[design_backend] Declaration {rid}", stage="design_backend",
+                                 requirement_id=rid, phase="declaration", status="SKIPPED")
             continue
 
         # Get requirement context and images
@@ -136,6 +143,10 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
 
         # Save checkpoint
         save_json(arc_dir / 'backend_design.json', report)
+        debug = get_debug_session()
+        if debug:
+            debug.checkpoint(f"[design_backend] Declaration {rid}", stage="design_backend",
+                             requirement_id=rid, phase="declaration")
 
     console.show('Backend Design | Stage 1 - Declaration Complete',
                  f'Declared primitives for {report["summary"]["primitives_declared"]}/{report["summary"]["total"]} requirements')
@@ -149,6 +160,7 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
     visits = {}
     change_cursor = len(report.get("changes", []))
     for idx, rid in enumerate(completion_order, 1):
+        set_debug_call_context(stage="design_backend", step="completion", requirement_ids=(rid,))
         visits[rid] = visits.get(rid, 0) + 1
         # Revisited consumers use the latest contracts through native tools.
         proposed = None
@@ -164,6 +176,11 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
                 f'Backend Design | Stage 2 - Completion | {rid} ({idx}/{len(tree.leaves)}) - SKIPPED',
                 'Stage 1 - Declaration not completed'
             )
+            save_json(arc_dir / 'backend_design.json', report)
+            debug = get_debug_session()
+            if debug:
+                debug.checkpoint(f"[design_backend] Completion {rid}", stage="design_backend",
+                                 requirement_id=rid, phase="completion", status="SKIPPED")
             continue
 
         console.show(
@@ -180,6 +197,10 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
             req_entry.update(status="COMPLETE", phase="phase2", completion_fix_attempts=0)
             report["summary"]["primitives_completed"] += 1
             save_json(arc_dir / "backend_design.json", report)
+            debug = get_debug_session()
+            if debug:
+                debug.checkpoint(f"[design_backend] Completion {rid}", stage="design_backend",
+                                 requirement_id=rid, phase="completion")
             continue
 
         # Stage 2 - Completion: Complete primitives
@@ -233,6 +254,10 @@ def design_backend(arc_dir: Path, pause=False, *, input_dir=None):
                         "error": "Design changed after the bounded consumer review pass"})
         # Save checkpoint
         save_json(arc_dir / 'backend_design.json', report)
+        debug = get_debug_session()
+        if debug:
+            debug.checkpoint(f"[design_backend] Completion {rid}", stage="design_backend",
+                             requirement_id=rid, phase="completion")
 
     if settings.stage_end_checks:
         _recover_missing_contracts(report, tree, links, schema, console)

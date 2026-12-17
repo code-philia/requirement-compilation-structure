@@ -12,7 +12,6 @@ from contextvars import ContextVar
 from time import monotonic
 
 from infrastructure.utils.presentation.stages import stage_label
-from infrastructure.shared.debugging_integration import get_debug_session
 
 
 _session = ContextVar("compiler_log_session", default=None)
@@ -65,17 +64,26 @@ def configure_console() -> None:
 
 
 @contextmanager
+def run_log(output_dir):
+    """Cover dependency installation, runtime checks and final reporting between passes."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / "compiler.log").open("a", encoding="utf-8", newline="\n") as log:
+        lock = RLock()
+        with redirect_stdout(TeeStream(sys.stdout, log, lock)), redirect_stderr(TeeStream(sys.stderr, log, lock)):
+            yield
+
+
+@contextmanager
 def console_log(output_dir: Path, *, debug_model_io: bool = False, model_log: bool = True, stage: str | None = None):
     """Mirror a pass to compiler.log; explicit stage names support in-process compilation."""
     from infrastructure.utils.presentation.console import show_panel, show_dashboard
     from infrastructure.utils.presentation.artifacts import ARTIFACTS
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Git repository initialization is now handled by DebugSession in compiler.py
     configure_console()
     with (output_dir / "compiler.log").open("a", encoding="utf-8", newline="\n") as log:
         lock = RLock()
-        stdout = TeeStream(sys.stdout, log, lock)
-        stderr = TeeStream(sys.stderr, log, lock)
+        stdout = sys.stdout if isinstance(sys.stdout, TeeStream) else TeeStream(sys.stdout, log, lock)
+        stderr = sys.stderr if isinstance(sys.stderr, TeeStream) else TeeStream(sys.stderr, log, lock)
         with redirect_stdout(stdout), redirect_stderr(stderr):
             timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
             script = stage or Path(sys.argv[0]).name
@@ -90,22 +98,13 @@ def console_log(output_dir: Path, *, debug_model_io: bool = False, model_log: bo
             token = _session.set({"output": output_dir, "stage": stage_label(script), "lock": lock, "log": log,
                 "debug_model_io": debug_model_io, "model_log": model_log, "artifacts": artifacts, "model_stats": {}})
             started = monotonic()
-            model_logs = f"Full model I/O: {output_dir / 'model_calls.jsonl'}" if model_log else "Detailed model I/O logs: disabled"
+            model_logs = f"Full model I/O: {output_dir / 'model_calls.jsonl'}" if model_log else "SDK I/O in model_calls.jsonl, verbose display disabled"
             show_panel(f"[START] {stage_label(script)}", f"{timestamp}\nScript: {script}\nLogs: {output_dir / 'compiler.log'}\n{model_logs}")
             show_dashboard(stage_label(script), artifacts)
-            outcome, failure = "COMPLETED", None
-            # Use debugging module checkpoint
-            debug_session = get_debug_session()
-            if debug_session:
-                debug_session.checkpoint(
-                    "[stage] Begin stage execution",
-                    task="stage", action="Begin stage execution", status="RUNNING", script=script
-                )
+
             try:
                 yield
             except BaseException as error:
-                outcome = "INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED"
-                failure = {"error": str(error), "error_type": type(error).__name__}
                 if not isinstance(error, SystemExit):
                     traceback.print_exc(file=log)
                 show_panel(f"[FAILED] {stage_label(script)}", f"Stopped after {monotonic() - started:.1f}s", tone="error")
@@ -113,14 +112,6 @@ def console_log(output_dir: Path, *, debug_model_io: bool = False, model_log: bo
             else:
                 show_panel(f"[DONE] {stage_label(script)}", f"Completed in {monotonic() - started:.1f}s", tone="success")
             finally:
-                # Use debugging module checkpoint
-                debug_session = get_debug_session()
-                if debug_session:
-                    debug_session.checkpoint(
-                        "[stage] Finish stage execution",
-                        task="stage", action="Finish stage execution", status=outcome,
-                        script=script, error=failure, seconds=round(monotonic() - started, 2)
-                    )
                 stdout.flush()
                 stderr.flush()
                 _session.reset(token)

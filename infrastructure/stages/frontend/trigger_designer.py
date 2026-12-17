@@ -22,6 +22,7 @@ from infrastructure.shared.agent.design_repairs import MAX_DESIGN_REPAIRS, propo
 from infrastructure.shared.models.streaming import IncompleteModelStreamError
 from infrastructure.shared.models.text import ModelRequestError, TextModel
 from infrastructure.utils.files import save_json
+from infrastructure.debug import get_debug_session, set_debug_call_context
 
 
 TRIGGER_EXAMPLE = {
@@ -123,6 +124,7 @@ class TriggerDesigner:
                               f"Processing {len(self.tree.leaves)} leaf requirements")
 
         for index, (rid, proposed) in enumerate(design_proposals(self.tree, batch_size, self._batch), 1):
+            set_debug_call_context(stage="design_frontend", step="triggers", requirement_ids=(rid,))
             requirement = self.tree.requirements[rid]
             if self.console:
                 self.console.show(f"Trigger Designer | {index}/{len(self.tree.leaves)} | {rid}", requirement["name"])
@@ -131,6 +133,13 @@ class TriggerDesigner:
             if not element_ids:
                 self.trigger_framework["requirements"][rid] = []
                 self.trigger_framework["steps"].update({sid: [] for sid in self.tree.own_steps[rid]})
+                if arc_dir:
+                    save_json(arc_dir / "trigger_framework_intermediate.json", self.trigger_framework)
+                    debug = get_debug_session()
+                    if debug:
+                        debug.checkpoint(f"[design_frontend] Triggers {rid}",
+                                         stage="design_frontend", requirement_id=rid,
+                                         phase="triggers", status="SKIPPED")
                 continue
 
             try:
@@ -148,11 +157,23 @@ class TriggerDesigner:
                                           "Retained usable triggers after exhausting retries",
                                  "diagnostics": errors, "repair_attempts": MAX_DESIGN_REPAIRS})
             if candidate is None:
+                if arc_dir:
+                    save_json(arc_dir / "trigger_framework_intermediate.json", self.trigger_framework)
+                    debug = get_debug_session()
+                    if debug:
+                        debug.checkpoint(f"[design_frontend] Triggers {rid}",
+                                         stage="design_frontend", requirement_id=rid,
+                                         phase="triggers", status="FAILED")
                 continue
             self.trigger_framework = candidate
 
-            if arc_dir and index % 10 == 0:
+            if arc_dir:
                 save_json(arc_dir / "trigger_framework_intermediate.json", self.trigger_framework)
+                debug = get_debug_session()
+                if debug:
+                    debug.checkpoint(f"[design_frontend] Triggers {rid}",
+                                     stage="design_frontend", requirement_id=rid,
+                                     phase="triggers")
 
         self.trigger_framework["failures"] = {item["requirement_id"]: item for item in failures}
         if not final_checks:
@@ -184,6 +205,7 @@ class TriggerDesigner:
         return issues
 
     def _repair(self, framework, rid, issues, feedback):
+        set_debug_call_context(stage="design_frontend", step="triggers_repair", requirement_ids=(rid,))
         designer = copy(self)
         designer.trigger_framework = framework
         ids = self.ui_primitives["requirements"][rid]

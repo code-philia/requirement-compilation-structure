@@ -16,11 +16,11 @@ from infrastructure.pipeline.frontend_implementation import implement_frontend
 from infrastructure.pipeline.frontend_resume import plan_frontend_resume
 from infrastructure.pipeline.stages import canonical_stage
 from infrastructure.utils.presentation.console import show_panel
-from infrastructure.utils.presentation.logging import console_log
+from infrastructure.utils.presentation.logging import console_log, run_log
 from infrastructure.utils.files import save_json
 from infrastructure.utils.presentation.events import begin_run, finish_run, begin_stage, finish_stage, timestamp
-from infrastructure.shared.debugging_integration import CompilerDebugSession
-from infrastructure.shared.debugging_analysis import generate_diagnostic_report, print_diagnostic_report
+from infrastructure.debug import CompilerDebugSession, get_debug_call_context, offsets, set_debug_call_context
+from infrastructure.debug.report import publish_report
 
 
 PIPELINE = (
@@ -59,10 +59,6 @@ class Compiler:
         self.report["stages"][stage] = {"status": "RUNNING", "started_at": timestamp()}
         save_json(self.arc_dir / "compilation.json", self.report)
 
-        # Log stage start
-        if self.debug_session:
-            self.debug_session.log_stage_start(stage)
-
         try:
             with console_log(self.output_dir, stage=stage,
                     model_log=self.model_log, debug_model_io=self.model_log):
@@ -72,15 +68,6 @@ class Compiler:
             self.report["stages"][stage] = {"status": "INTERRUPTED", "error": str(error),
                 **finish_stage(stage_event, "INTERRUPTED")}
             save_json(self.arc_dir / "compilation.json", self.report)
-            # Use debugging module checkpoint
-            if self.debug_session:
-                self.debug_session.checkpoint(
-                    f"[{stage}] stage report: Record interrupted pass (INTERRUPTED)",
-                    stage=stage, task="stage report", action="Record interrupted pass",
-                    status="INTERRUPTED", details=self.report["stages"][stage]
-                )
-            if self.debug_session:
-                self.debug_session.log_stage_end(stage, "INTERRUPTED")
             raise
         except Exception as error:
             result = {"status": "FAILED", "error": str(error),
@@ -101,24 +88,6 @@ class Compiler:
                 if key in result:
                     self.report["stages"][stage][key] = result[key]
         save_json(self.arc_dir / "compilation.json", self.report)
-        # Use debugging module checkpoint
-        if self.debug_session:
-            self.debug_session.checkpoint(
-                f"[{stage}] stage report: Publish pass result ({status})",
-                stage=stage, task="stage report", action="Publish pass result",
-                status=status, details=self.report["stages"][stage]
-            )
-
-        # Log stage end
-        if self.debug_session:
-            self.debug_session.log_stage_end(stage, status)
-
-        # This allows rollback to any stage without status checking
-        if stage in ("project_initialization", "build_database", "design_backend", "implement_backend", "design_frontend", "implement_frontend"):
-            # Use debugging module checkpoint for stage completion
-            if self.debug_session:
-                self.debug_session.checkpoint_stage_completion(stage, status, self.report["stages"][stage])
-
         return result
 
     def _missing_prerequisites(self, stage):
@@ -191,6 +160,11 @@ class Compiler:
                 else:
                     print("[WARNING] Stage rollback not yet implemented in debugging module", flush=True)
             passes = (STAGE_MAP[selected],) if stage is not None else PIPELINE[index:]
+        start = offsets(self.output_dir)
+        with run_log(self.output_dir):
+            return self._execute(passes, selected, stage, from_stage, restored, resume, start)
+
+    def _execute(self, passes, selected, stage, from_stage, restored, resume, start):
         self.report = {"status": "RUNNING", "stages": {}}
         show_panel("Requirement compiler | Pipeline",
             f"Input: {self.input_dir}\nOutput: {self.output_dir}\nPasses: {len(passes)}\nDetailed model logs: {'enabled' if self.model_log else 'disabled'}")
@@ -208,7 +182,7 @@ class Compiler:
         try:
             self.debug_session = CompilerDebugSession(
                 workspace=self.output_dir,
-                input_dir=self.input_dir,
+                start=start,
                 task_id=run_id
             )
             self.debug_session.__enter__()
@@ -218,10 +192,16 @@ class Compiler:
         try:
             compiler_config = load_compiler_config()
             for name, function, _ in passes:
+                if self.debug_session:
+                    self.debug_session.stage = name
+                    self.debug_session.pending.clear()
+                    set_debug_call_context(stage=name, step=name)
                 try:
                     missing = self._missing_prerequisites(name)
                     if missing:
                         self._blocked(name, missing)
+                        if self.debug_session:
+                            self.debug_session.checkpoint(f"[{name}] Blocked", step="stage", status="BLOCKED")
                         continue
                     if function is project_initialization:
                         self._run(name, function, self.input_dir, self.output_dir, port=self.port, pause=self.pause,
@@ -257,6 +237,10 @@ class Compiler:
                             self._invalidate_restored_acceptance(runtime)
                         except Exception as error:
                             self.report["stages"][name]["error"] = str(error)
+                if self.debug_session:
+                    status = self.report["stages"][name]["status"]
+                    save_json(self.arc_dir / "compilation.json", self.report)
+                    self.debug_session.checkpoint(f"[{name}] Stage completion ({status})", step="stage", status=status)
             self.current_stage = None
             if passes[-1][0] == "implement_frontend":
                 # Only the last pass can attest to the final workspace, including a restored one.
@@ -294,42 +278,18 @@ class Compiler:
             self.report["status"] = "INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED"
             raise
         finally:
-            self.report.update(finish_run(run_token, self.report["status"]))
-            save_json(self.arc_dir / "compilation.json", self.report)
-            # Commit only after all final metadata is written, on every exit path.
-            # Otherwise finished_at/duration leave a dirty report that blocks the
-            # next stage's checkpoint restore.
-            incomplete = [name for name, result in self.report["stages"].items()
-                if result["status"] in {"FAILED", "COMPLETED_WITH_FAILURES", "BLOCKED", "INTERRUPTED"}]
-            # Use debugging module checkpoint
-            if self.debug_session:
+            try:
+                self.report.update(finish_run(run_token, self.report["status"]))
+                save_json(self.arc_dir / "compilation.json", self.report)
                 try:
-                    self.debug_session.checkpoint(
-                        f"[compiler] pipeline: Publish final compilation report ({self.report['status']})",
-                        stage="compiler", task="pipeline", action="Publish final compilation report",
-                        status=self.report["status"], stages=self.report["stages"],
-                        incomplete_stages=incomplete, finished_at=self.report.get("finished_at")
-                    )
+                    publish_report(self.output_dir, self.debug_session)
                 except Exception as error:
-                    print(f"[DEBUG SESSION WARNING] Final checkpoint unavailable: {error}", flush=True)
-
-            # Close debugging session and generate diagnostic report
-            if self.debug_session:
-                try:
+                    print(f"[DEBUG WARNING] Report unavailable: {error}", flush=True)
+                if self.debug_session:
+                    context = get_debug_call_context() if self.current_stage else {}
+                    self.debug_session.checkpoint("[compiler] Final report", status=self.report["status"],
+                        stage=self.current_stage or "compiler", step="final",
+                        requirement_ids=context.get("requirement_ids", ()))
+            finally:
+                if self.debug_session:
                     self.debug_session.__exit__(None, None, None)
-
-                    # Generate automatic diagnostic report
-                    report = generate_diagnostic_report(
-                        workspace=self.output_dir,
-                        output_path=self.arc_dir / "diagnostic_report.json"
-                    )
-
-                    # Print report to console
-                    print_diagnostic_report(report, verbose=False)
-
-                    if report.get("anomaly_count", 0) > 0:
-                        print(f"\n[DEBUG] JSON报告: {self.arc_dir / 'diagnostic_report.json'}", flush=True)
-                        print(f"[DEBUG] Markdown报告: {self.arc_dir / 'diagnostic_report.md'}", flush=True)
-
-                except Exception as error:
-                    print(f"[DEBUG SESSION WARNING] Error during session cleanup or analysis: {error}", flush=True)

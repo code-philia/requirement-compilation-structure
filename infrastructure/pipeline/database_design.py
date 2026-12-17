@@ -9,7 +9,7 @@ import re
 from infrastructure.stages.obligations import DATA_RULES, EVIDENCE_RULES
 from infrastructure.config import load_compiler_config
 from infrastructure.shared.agent import AgentTool
-from infrastructure.shared.debugging_integration import get_debug_session
+from infrastructure.debug import get_debug_session, set_debug_call_context
 from infrastructure.stages.database.design_agent import DatabaseDesignAgent, SCHEMA_RULES, schema_issues
 from infrastructure.shared.project.authentication import contract, schema_entities, database_auth_context
 from infrastructure.stages.database.obligations.records import check_symbols, normalize_record, normalize_inference
@@ -282,6 +282,7 @@ def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir, *, 
     for members in leaf_batches(tree, settings.requirement_batch_size):
         batch_nodes = [tree.raw[rid] for rid in members]
         console.show("Schema Refinement | Batch", ", ".join(members))
+        set_debug_call_context(stage="build_database", step="schema_refinement", requirement_ids=tuple(members))
         agent = SchemaRefinementAgent(
             schema=schema,
             sources=sources,
@@ -301,6 +302,11 @@ def refine_schema_by_modules(schema, sources, raw, visuals, stored, arc_dir, *, 
         except Exception as error:
             schema.setdefault("design_failures", []).append({"requirements": members, "error": str(error)})
         save_json(arc_dir / "db_schema.json", schema)
+        debug = get_debug_session()
+        if debug:
+            debug.checkpoint("[build_database] Schema refinement batch",
+                             stage="build_database", requirement_ids=members,
+                             phase="schema_refinement")
 
     schema["er_design"]["phase"] = "refined"
     return schema
@@ -641,6 +647,7 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
     settings = load_compiler_config()
     for members in leaf_batches(tree, settings.requirement_batch_size):
         members = [rid for rid in members if rid not in inserts.document["requirement_reviews"]]
+        set_debug_call_context(stage="build_database", step="obligation_recording", requirement_ids=tuple(members))
         if len(members) > 1:
             console.show("Obligation Recording | Batch", ", ".join(members))
             agent = ObligationRecordingAgent(schema, tree.raw[members[0]], visuals, stored, inserts,
@@ -653,9 +660,17 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
             except Exception as error:
                 agent.discard_invalid_edits()
                 console.show("Obligation Recording | Individual fallback", str(error))
+            recorded = [rid for rid in members if rid in inserts.document["requirement_reviews"]]
+            debug = get_debug_session()
+            if debug and recorded:
+                debug.checkpoint("[build_database] Batch requirement reviews",
+                                 stage="build_database", requirement_ids=recorded,
+                                 phase="obligation_recording")
         for rid in members:
             if rid in inserts.document["requirement_reviews"]:
                 continue
+            set_debug_call_context(stage="build_database", step="obligation_recording",
+                                   requirement_ids=(rid,))
             console.show(f"Obligation Recording | {rid}", "Recording database effects")
             agent = ObligationRecordingAgent(schema, tree.raw[rid], visuals, stored, inserts,
                                              authorization_by_requirement, workflow_by_requirement)
@@ -666,6 +681,12 @@ def record_obligations_by_modules(schema, raw, visuals, stored, inserts,
             except Exception as error:
                 agent.discard_invalid_edits()
                 schema.setdefault("design_failures", []).append({"requirement_id": rid, "error": str(error)})
+            if rid in inserts.document["requirement_reviews"]:
+                debug = get_debug_session()
+                if debug:
+                    debug.checkpoint(f"[build_database] Requirement {rid} review",
+                                     stage="build_database", requirement_id=rid,
+                                     phase="obligation_recording")
     return inserts
 
 
