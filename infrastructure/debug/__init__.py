@@ -138,9 +138,10 @@ class CompilerDebugSession:
             meta = dict(run=self.run_id, stage=stage, step=step, requirements=ids,
                         status=status, logs=logs, batches=list(dict.fromkeys(shared)),
                         details=details)
-            git(root, "add", "-A", "--", ".", ":(exclude).clone", ":(exclude).debug",
-                ":(exclude).arc/model_logs", ":(exclude).arc/runtime_recovery",
-                *(f":(exclude){name}" for name in LOGS))
+            # .git/info/exclude owns generated and bulky paths. Passing those
+            # ignored paths as explicit exclusions makes `git add` fail with
+            # ignored-path warnings on some Git versions.
+            git(root, "add", "-A", "--", ".")
             artifacts = [p.relative_to(root).as_posix() for p in (root / ".arc").glob("*.json")]
             if artifacts:
                 git(root, "add", "-f", "--", *artifacts)
