@@ -73,6 +73,12 @@ explicit assumption for inferred constraints in preconditions. Keep response fie
 error codes and postconditions consistent across existing consumers.
 """
 UI_RULES += EVIDENCE_RULES + """
+Treat explicit UI component types and `role=...` annotations in requirements or
+scenarios as binding contracts. Preserve the named control's accessible role, exact
+name, state, and interaction. A visual resemblance or a component library name does
+not establish the rendered role. Match screenshots for appearance and layout, using
+the written requirement for explicit types and behavior when evidence conflicts.
+Apply this contract to the work of the current phase and retain it in repairs.
 Distinguish explicit constants, screenshot samples and runtime values. Screenshots
 show visible structure, labels, controls and states. They can reveal a likely capability
 or missing state, but pixels alone do not establish hidden business rules, persistence,

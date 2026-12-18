@@ -29,6 +29,11 @@ chrome. Use those images only to understand the shared layout.
   preserve meaningful nesting, order and alignment. For menus, identify orientation,
   group/submenu boundaries and the active item. Position alone is weak evidence of
   sharing. Use the visible hierarchy, scenarios and accepted shared regions together.
+- Appearance: match the reference's visual style at the corresponding viewport and
+  state. Preserve proportions, density, spacing, typography, colors, borders, icons
+  and emphasis where visible. Adapt shared React components and CSS to that evidence.
+  Use reference text and hierarchy to resolve ambiguous appearance, and keep explicit
+  written component types, roles and behaviors when the image suggests a different one.
 - Content: read legible headings, menu and tab labels, field labels, table headers,
   button text and feedback in the source language. Notice meaningful row actions,
   control groups and pagination. Treat sample rows, names, counts and account values

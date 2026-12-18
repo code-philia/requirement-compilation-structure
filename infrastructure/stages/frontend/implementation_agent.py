@@ -40,8 +40,16 @@ reads, row selection, dialog prefill, confirmation, cancellation and post-save r
 where the accepted design and source evidence require them. Do not leave a designed
 control as decoration or a handler disconnected from its real event.
 """ + SCREENSHOT_GUIDANCE + """
-- Translate the observed region order, alignment, spacing and visual emphasis into the
-  project's visual language. Render the observed states from real application data.
+- Build the UI with React and CSS. Match the reference's region order, alignment,
+  spacing and visual style. Render the observed states from real application data.
+- Use native semantic HTML where it yields the required role (e.g. button, link with
+  href, search input, checkbox, or select). For a composite widget, expose the role
+  and required state on the actual interactive element, with its matching focus and
+  keyboard behavior. Render named landmarks and dialogs on their real content.
+  Do not put roles on proxy elements or relabel a mismatched widget to pass a selector.
+  Preserve applicable native semantics and use ARIA where needed. Check the expected
+  role and exact name together, scoped to the relevant region or row if repeated.
+  Keep this contract when repairing any appearance or behavior issue.
 - For new code and repairs, give each focusable field the exact accessible name from
   props.label or, if missing, its evidenced purpose. Link its visible label via htmlFor
   and a unique id, a wrapping label or aria-labelledby. If needed, forward aria-label
@@ -59,9 +67,10 @@ control as decoration or a handler disconnected from its real event.
   Preserve required revalidation, explicit refresh and distinct reads. After successful
   mutations update or invalidate affected state. Discard stale responses on resource or
   identity changes and isolate data by user.
-- In this React/Arco workspace, Table receives rows through data, and Menu uses
-  onClickMenuItem for the selected key and mode="vertical" for a vertical menu. Follow
-  existing Arco usage for additional properties.
+- Use an existing library widget only when its rendered semantics, behavior and
+  styling satisfy the source. If its DOM or default styling prevents a faithful
+  implementation, use a native element or a focused custom React component. Keep
+  the approved UI IDs, behavior, API connections and shared visual style.
 - Use the element tree and each element's data, user_read and user_write to wire the flow.
   Trace user input into the declared state, and map API response fields back to the
   state that drives the required visible result. When a shared display has multiple API sources,

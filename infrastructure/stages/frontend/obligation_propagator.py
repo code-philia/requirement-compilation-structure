@@ -26,6 +26,9 @@ DATA_RULE = ("Allowed data entry keys: " + ", ".join(DATA_KEYS) +
 OBLIGATION_ANALYSIS_PROMPT = UI_RULES + SCOPE_RULE + """Bind the assigned UI elements to data needed by the requirement and its scenarios.
 Read requirement_description and the ordered Given/When/Then in scenarios first.
 Use ui_elements, backend_apis and database_schema to realize the required behavior.
+Bind the actual typed controls already assigned in the design. Preserve each
+explicit role and accessible name. Model required values, selection, checked state,
+or feedback on the element that users interact with or perceive.
 Cover user-entered values, displayed results and state that must survive navigation or
 refresh. Trace user inputs to actual request fields and persisted displays to actual
 response fields. The API primitive owns database reads and writes. Preserve the source

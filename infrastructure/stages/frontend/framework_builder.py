@@ -94,7 +94,7 @@ Return a JSON object:
   "new_pages": [{"id":"PAGE-LOGIN","name":"Login","route":"/login","root":"UI-LOGIN-ROOT"}],
   "new_elements": [
     {"id":"UI-LOGIN-USERNAME","type":"input","parent":"UI-LOGIN-ROOT",
-     "component":{"library":"arco","name":"Input"},"prop":{"label":"Username"},"mode":["user_write"]}
+     "component":{"library":"html","name":"input"},"prop":{"label":"Username","role":"textbox","inputType":"text"},"mode":["user_write"]}
   ],
   "reuse_pages": ["PAGE-HOME"],
   "reuse_elements": ["UI-HEADER-SIGNOUT"]
@@ -106,7 +106,12 @@ of new or reused pages with the requirement. A route starts with / and its root 
 element without a parent. The compiler creates a default HTML main for new_pages[].root.
 Declare that ID in new_elements only if the root needs custom props or a component.
 Other elements use the ID of an existing or newly proposed parent.
-Use Arco components or HTML where they cover the control. Omit mode for structure, use
+For each explicit role, map the named item to its actual element and record the
+expected role in prop.role (an output contract, not an instruction to add redundant
+ARIA). Preserve prop.accessibleName when the name is specified. Capture meaningful
+visual details in static props. Choose native HTML, custom React, or an available
+library component according to the role, behavior and screenshot. Reuse an accepted
+control only if it satisfies that contract. Omit mode for structure, use
 user_read for displayed data and user_write for user input. Use both for an editable display.
 Use one JSON object per leaf with only the documented proposal fields and no trailing text.
 Check that each action has a reachable source control and each required value has a

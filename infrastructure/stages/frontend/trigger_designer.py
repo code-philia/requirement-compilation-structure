@@ -49,6 +49,10 @@ Start from requirement_description and each ordered Given/When/Then in scenarios
 Treat references as context for the step. Use ui_elements and backend_apis to connect
 the required user action to its actual inputs, outputs and observable result.
 
+Attach actions to the actual named control. Keep its explicit role and activation
+behavior, including keyboard submission, selection, or dialog dismissal where
+required. Bind form submission once. If a required control is missing or incompatible,
+surface the gap instead of substituting one with a different role.
 Also cover actions required only by the description or incoming rules. Keep them
 at requirement scope without adding them to unrelated steps. For each action-bearing
 scenario step, identify the actual source element and event

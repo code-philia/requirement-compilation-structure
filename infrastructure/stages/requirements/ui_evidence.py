@@ -18,10 +18,10 @@ Recipes describe observed user actions and popup/row identity, not executable co
 production business records. Do not replay original IDs, copy observed table values,
 or inherit unrelated menus/features. Missing/uncollected states remain coverage gaps;
 never remove a required feature because its screenshot was not collected. Source
-framework/library detections describe the old application; generate React/Arco.
-Source-library DOM roles and CSS classes are observed hints. Preserve names and roles
-explicitly required by business prose/scenarios, while translating observed controls
-into equivalent accessible Arco interactions. Do not require private Element Plus DOM.
+framework/library detections describe the old application. Generate React and match
+the source screenshots. Observed DOM roles and CSS classes are hints. Preserve the
+component types, accessible names and roles explicitly required by prose or scenarios.
+Implement their behavior using suitable React components and semantic HTML.
 '''
 
 
