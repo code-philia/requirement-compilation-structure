@@ -191,9 +191,21 @@ class UIFrameworkBuilder:
 
     def _issues(self, framework):
         issues = {rid: [failure] for rid, failure in framework["proposal_failures"].items()}
+        homepage = "REQ-L-HOME-01"
         for rid in self.tree.leaves:
             if not framework["requirements"].get(rid) and rid not in issues:
                 issues[rid] = [{"type": "missing_ui_assignment"}]
+            elif rid == homepage and not any(
+                rid in page.get("requirements", [])
+                for page in framework.get("pages", {}).values()
+            ):
+                issues.setdefault(rid, []).append(
+                    {
+                        "type": "homepage_missing_page",
+                        "requirement_id": rid,
+                        "instruction": "Give the homepage leaf accepted ownership of a page.",
+                    }
+                )
         validation = validate_ui_framework(framework, self.tree.requirements)
         for issue in validation["errors"] + validation["warnings"]:
             element = framework["elements"].get(issue.get("element_id"), {})

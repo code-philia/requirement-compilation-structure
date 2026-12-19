@@ -314,6 +314,21 @@ def validate_ui_framework(framework: dict, requirements: dict) -> dict:
             current = elements[current].get("parent")
         visited.update(chain)
 
+    # The reserved homepage leaf must own an accepted page, not merely reuse elements
+    # on someone else's page.
+    homepage = "REQ-L-HOME-01"
+    if homepage in requirements and not any(
+        homepage in page.get("requirements", [])
+        for page in framework.get("pages", {}).values()
+    ):
+        errors.append(
+            {
+                "type": "homepage_missing_page",
+                "requirement_id": homepage,
+                "instruction": "Give the homepage leaf accepted ownership of a page.",
+            }
+        )
+
     # Check requirement associations
     for req_id, elem_list in framework.get("requirements", {}).items():
         if req_id not in requirements:
